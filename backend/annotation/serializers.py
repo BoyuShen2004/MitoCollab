@@ -138,10 +138,12 @@ class AnnotationTaskSerializer(serializers.ModelSerializer):
         return timing.safely(timing.task_time, obj) or dict(self._UNKNOWN_TIME)
 
     def get_review_history(self, obj) -> list[dict]:
+        rows = list(obj.submissions.all())
+        rounds = AnnotationSubmission.round_numbers(rows)
         return [
             {
                 "id": row.id,
-                "round_number": row.round_number,
+                "round_number": rounds[row.pk],
                 "annotator_username": row.annotator.get_username() if row.annotator else "",
                 "submitted_at": row.submitted_at,
                 "superseded_at": row.superseded_at,
@@ -154,7 +156,7 @@ class AnnotationTaskSerializer(serializers.ModelSerializer):
             # fresh queryset and ignore the caller's prefetch cache, turning
             # every list view into one submissions query per task (plus one per
             # review row). List views prefetch this chain; see ProjectTasksView.
-            for row in obj.submissions.all()
+            for row in rows
         ]
 
     class Meta:

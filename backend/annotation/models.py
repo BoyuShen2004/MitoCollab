@@ -191,22 +191,47 @@ class AnnotationSubmission(models.Model):
             and self.review_status == SubmissionReviewStatus.PENDING
         )
 
+    @staticmethod
+    def round_numbers(submissions) -> dict[int, int]:
+        """``{pk: round_number}`` for one task's submissions, in memory.
+
+        Same rule as :attr:`round_number`, but computed from rows the caller
+        already holds, so a list view that prefetched ``task.submissions``
+        does not pay one count query per row.
+        """
+        counts: dict[str, int] = {}
+        numbers: dict[int, int] = {}
+        for row in sorted(submissions, key=lambda r: (r.source, r.submitted_at, r.pk)):
+            counts[row.source] = counts.get(row.source, 0) + 1
+            numbers[row.pk] = counts[row.source]
+        return numbers
+
     @property
     def round_number(self) -> int:
-        """1-based review round, counted by walking the supersedes chain.
+        """1-based round: this submission's position among the task's
+        submissions in the same channel, oldest first.
+
+        It used to be counted by walking the ``supersedes`` chain, but a new
+        submission only links to a previous one that is still *pending*. After
+        a manager requested a revision or rejected a round, the chain was
+        broken and the resubmission was numbered round 1 again, although the
+        user guide describes it as round 2. Counting the task's submissions
+        keeps every earlier round in the count, whether it was superseded or
+        decided.
 
         Deliberately a property rather than a stored counter: it cannot drift
-        from the chain it describes. Callers rendering long histories should
+        from the rows it describes. Callers rendering long histories should
         prefer ``AnnotationTask.submission_count``, which is O(1).
         """
-        n, seen, cur = 1, {self.pk}, self.supersedes
-        while cur is not None:
-            n += 1
-            if cur.pk in seen:  # defensive: a cycle must not hang a page render
-                break
-            seen.add(cur.pk)
-            cur = cur.supersedes
-        return n
+        rows = AnnotationSubmission.objects.filter(
+            task_id=self.task_id, source=self.source
+        )
+        if self.pk is None or self.submitted_at is None:
+            return rows.count() + 1
+        return rows.filter(
+            models.Q(submitted_at__lt=self.submitted_at)
+            | models.Q(submitted_at=self.submitted_at, pk__lte=self.pk)
+        ).count()
 
     def __str__(self) -> str:
         return f"Submission #{self.pk} for task #{self.task_id}"
