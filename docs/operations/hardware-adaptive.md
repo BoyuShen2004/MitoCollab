@@ -26,8 +26,8 @@ count aggressively on one GPU: each worker can load another model copy.
 ### 1. Clone and create the development environment file
 
 ```bash
-git clone https://github.com/BoyuShen2004/mito-data-studio.git
-cd mito-data-studio
+git clone https://github.com/BoyuShen2004/MitoCollab.git
+cd MitoCollab
 cp config/env/docker-dev.env.example .env.docker.dev
 ```
 
@@ -114,7 +114,7 @@ The agent should report exact commands, detected hardware, effective settings,
 container status, and any unmet prerequisite.
 
 ```text
-Work only in the development checkout of Mito Data Studio. Do not modify or
+Work only in the development checkout of mitoCollab. Do not modify or
 deploy the maintainer-specific production checkout unless explicitly asked.
 
 Goal: prepare and validate the hardware-adaptive Docker development stack.

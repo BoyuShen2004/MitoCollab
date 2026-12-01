@@ -88,7 +88,7 @@ export default function LoginPage() {
       {release && <span className="login-release" aria-label="Release version">{releaseLabel(release)}</span>}
       <main className="login-form-panel">
         <header className="login-brand">
-          <h1>Mito Data Studio</h1>
+          <h1>mitoCollab</h1>
           <p>3-D microscopy annotation and review</p>
         </header>
         <div className="login-card">

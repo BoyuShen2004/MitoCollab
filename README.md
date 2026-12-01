@@ -1,6 +1,6 @@
-# Mito Data Studio
+# mitoCollab
 
-Mito Data Studio is a web application for registering microscopy volumes,
+mitoCollab is a web application for registering microscopy volumes,
 assigning mitochondria annotation work, editing instance labels, and reviewing
 results. It provides requester, manager, and annotator workflows in one Django
 and React application.
@@ -18,8 +18,8 @@ and PostgreSQL; queued work needs a separately started dispatcher. Python, Node,
 and conda are not required on the host for the web stack.
 
 ```bash
-git clone https://github.com/BoyuShen2004/mito-data-studio.git
-cd mito-data-studio
+git clone https://github.com/BoyuShen2004/MitoCollab.git
+cd MitoCollab
 cp config/env/docker.env.example .env.docker
 ops/docker/detect-hardware.sh --apply .env.docker
 ```

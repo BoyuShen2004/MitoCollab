@@ -1,6 +1,6 @@
 # Start here as a new team member
 
-Mito Data Studio brings microscopy images, mitochondria annotation, assignment,
+mitoCollab brings microscopy images, mitochondria annotation, assignment,
 review and measurement into one web workbench. Images record intensity;
 integer instance IDs identify voxels belonging to the same object. The
 application supports collaboration; biological correctness still requires

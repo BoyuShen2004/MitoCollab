@@ -10,12 +10,12 @@ Requirements: Git LFS, conda or mamba, Node (provided by the conda environment),
 and about 10 GB of free space. A compatible NVIDIA GPU is optional.
 
 ```bash
-git clone https://github.com/BoyuShen2004/mito-data-studio.git
-cd mito-data-studio
+git clone https://github.com/BoyuShen2004/MitoCollab.git
+cd MitoCollab
 git lfs install
 git lfs pull
 conda env create -f environment.yml
-conda activate mito-data-studio
+conda activate mitocollab
 docker compose -f docker-compose.dev.yml up -d
 make setup
 make dev
@@ -65,7 +65,7 @@ make check-git                       # reject staged runtime data, DBs, and secr
 ## Daily work
 
 ```bash
-conda activate mito-data-studio
+conda activate mitocollab
 docker compose -f docker-compose.dev.yml up -d
 make dev
 ```

@@ -4,4 +4,4 @@ from pathlib import Path
 
 from .settings import *  # noqa: F403
 
-STATIC_ROOT = Path("/tmp/mito-data-studio-staticfiles")
+STATIC_ROOT = Path("/tmp/mitocollab-staticfiles")

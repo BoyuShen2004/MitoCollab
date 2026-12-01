@@ -1,4 +1,4 @@
-# Mito Data Studio documentation
+# mitoCollab documentation
 
 This is the documentation entry point for the repository. New team members
 should learn the annotation workflow before exploring the code. Using an

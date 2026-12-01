@@ -410,7 +410,7 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int) -> list[str]:
         "## How length is measured",
         "",
         "Each mitochondrion is turned into a one-voxel-wide centreline skeleton with the TEASAR algorithm, "
-        "using the kimimaro library with the lab's parameters (the same code and parameters Mito Data Studio "
+        "using the kimimaro library with the lab's parameters (the same code and parameters mitoCollab "
         "uses for single volumes; TEASAR scale 1.5, const 500 nm). The voxel size above is passed in, so the "
         "skeleton is in nm. Length is the **cable length**: the sum of the lengths of all skeleton edges, so "
         f"branches count. Pieces smaller than {DUST_SIZE} voxels are ignored by the skeletoniser, so a very "

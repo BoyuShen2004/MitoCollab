@@ -6,7 +6,7 @@ experiment, dataset, ethics, and validation records exist.
 
 ## Software system
 
-Mito Data Studio was implemented as a browser-based three-dimensional
+mitoCollab was implemented as a browser-based three-dimensional
 microscopy annotation and review system. The backend used Django and Django REST
 Framework, while the client used React and TypeScript. PostgreSQL stored users,
 projects, datasets, task state, permissions, submissions, review decisions,
