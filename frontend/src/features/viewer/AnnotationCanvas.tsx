@@ -2468,6 +2468,13 @@ export default function AnnotationCanvas({
       // A second click while the first request is still running joins it
       // instead of racing it into a duplicate write of the same plane.
       if (saveInFlightRef.current) return saveInFlightRef.current;
+      // An unreviewed Track result sits in the pending buffer as a preview.
+      // Saving now would write AI output the annotator has not accepted into
+      // the working label, so the preview must be confirmed or rejected first.
+      if (trackPreviewUndoRef.current) {
+        showError("Confirm or Reject the Track preview before saving.");
+        return false;
+      }
       const [h, w] = shapeRef.current;
       if (h === 0 || w === 0) return false;
       // Stash the loaded slice (by its real z) before flushing the pending set.
@@ -2663,6 +2670,10 @@ export default function AnnotationCanvas({
     if (!editable) return;
     const flushSafeDraft = () => {
       if (pendingSlicesRef.current.size === 0 || saveInFlightRef.current) return;
+      // Never autosave an unreviewed Track preview: it is not part of the
+      // label until Confirm. saveLabels refuses it too, but quietly skipping
+      // here avoids an error popup every 30 seconds.
+      if (trackPreviewUndoRef.current) return;
       if (roiOnlyRef.current) {
         const hasUnsafeOutside = pendingSlicesRef.current.snapshots().some(
           (snapshot) =>

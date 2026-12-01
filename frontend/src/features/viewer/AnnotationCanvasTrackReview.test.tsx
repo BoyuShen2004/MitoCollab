@@ -20,6 +20,7 @@ const track = vi.hoisted(() => ({
   trackTaskBatch: vi.fn(),
   reviewTrackingPreview: vi.fn(),
   putTrackingPrompt: vi.fn(),
+  putLabelIds: vi.fn(),
   fetchObjectUrl: vi.fn(),
 }));
 
@@ -40,6 +41,7 @@ vi.mock("../../api/viewer", async (importOriginal) => ({
   putTrackingPrompt: track.putTrackingPrompt,
   trackTaskBatch: track.trackTaskBatch,
   reviewTrackingPreview: track.reviewTrackingPreview,
+  putLabelIds: track.putLabelIds,
 }));
 
 const meta = {
@@ -140,6 +142,7 @@ describe("Track propagate review", () => {
       version: 1,
       items,
     }));
+    track.putLabelIds.mockResolvedValue({ max_label_id: 9, next_label_id: 10, revision: "r2" });
   });
 
   it("enables Confirm/Reject once a propagate has produced a result", async () => {
@@ -183,5 +186,23 @@ describe("Track propagate review", () => {
     expect(restored[0].status).toBe("ready");
     expect(track.reviewTrackingPreview).not.toHaveBeenCalled();
     await waitFor(() => expect(propagateButton().disabled).toBe(false));
+  });
+
+  it("does not save or autosave an unreviewed preview, and saves it after Confirm", async () => {
+    mount();
+    await propagateQueuedClass();
+
+    // Backgrounding the tab triggers the same flush as the 30-second autosave.
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    visibility.mockRestore();
+    // An explicit Save is refused while the preview is unreviewed.
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(track.putLabelIds).not.toHaveBeenCalled();
+
+    await userEvent.click(confirmButton());
+    await waitFor(() => expect(confirmButton().disabled).toBe(true));
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(track.putLabelIds).toHaveBeenCalled());
   });
 });
