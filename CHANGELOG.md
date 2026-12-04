@@ -11,6 +11,34 @@ follows semantic versioning for tagged releases.
   spot-checking seams. Uses tensorstore, already required; no new
   dependencies. The delivery README names the layer when one was exported.
   See `docs/engineering/stitching.md`.
+- Add `stitch_carry_decisions` for stitching re-runs: after tiles are added or
+  relabelled, it carries every earlier human seam decision that is still valid
+  into the new run, reports the invalidated ones with reasons
+  (`carry_report.csv`) and lists the candidates that still need review
+  (`needs_review.csv`, for `stitch_review --only`). Tiles of different sizes
+  sharing a seam were already supported and are now tested. Decisions now
+  record which version of each tile they were made on (two new last columns
+  of `decisions.csv`, `fingerprint_a` and `fingerprint_b`), and `stitch_objects`
+  refuses to run when a tile changed since `stitch_ids` or since a decision
+  was made. Decision files exported earlier need `--allow-unfingerprinted`.
+  No new dependencies. See `docs/engineering/stitching.md`.
+- Measurements (`stitch_measure`, `measure_volume` and the per-volume
+  measurement): objects cut off at the edge of the data are now skeletonised
+  whole. kimimaro's border handling rooted their skeleton on the cut face,
+  which with the 500 nm invalidation left part of the object without a path.
+  **`length_um` changes for objects that touch the data edge** (on one real
+  tile: +16.5 % in total over 233 such objects, median +28 %, a few shorter);
+  every other object is unchanged. TEASAR parameters and the vendored wrapper
+  are untouched. `tortuosity` is now also given for `centre_curve` objects.
+  Method version `morphology/6`. See `docs/engineering/stitching.md`.
+- `stitch_measure` and `measure_volume`: new trial option `--teasar-const NM`
+  (default 500, unchanged results). A lower value skeletonises shorter side
+  arms. The value is logged, recorded in `measure_run.json` and stated in the
+  delivery README when it is not 500. `stitch_measure --compare-teasar-const NM`
+  also writes `measurements_teasar<NM>.csv` (every object skeletonised again at
+  that const, same columns), and the new `stitch_const_review` builds an
+  offline review page for the core objects whose skeleton differs between the
+  two. No new dependencies. See `docs/engineering/stitching.md`.
 - Stitching and `measure_volume`: `length_smoothed_um`,
   `longest_path_smoothed_um`, `end_to_end_um` and `tortuosity` are now
   measured tip to tip. Each skeleton end is replaced by the object's own

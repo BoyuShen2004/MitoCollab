@@ -53,7 +53,9 @@ tiles only.
 - Final runs should use the approved official labels.
 
 Changing the label source changes the label IDs, so rerun every phase from 1.
-Decisions from one set of tiles do not carry over to another.
+Decision files from one run do not match another run's candidates;
+`stitch_carry_decisions` carries over the ones that are still valid (see
+[Re-runs](#re-runs)).
 
 **Region-only run on the proofread labels (phases 1-6, before phase 7):**
 
@@ -311,6 +313,29 @@ together; agreeing duplicates are fine.
   - pairs given different decisions anywhere in the inputs.
 
   The same decision repeated is fine.
+- **Tile fingerprints.** A decision is about two labels as they were when the
+  reviewer saw them. Every decision row therefore carries the fingerprint
+  (`file_size:file_mtime_ns`, as `stitch_ids` recorded it in `tile_ids.csv`)
+  of its two tiles at the time it was made: the review page writes the
+  fingerprints of the tiles it was built from, `stitch_auto_decisions` and
+  `stitch_carry_decisions` those of their work directory. `stitch_objects`
+  fingerprints the tiles again and refuses, before writing anything:
+  - when a tile file no longer matches `tile_ids.csv` ("changed since
+    stitch_ids; rerun stitch_ids"), as phases 3, 4 and 6 already did;
+  - every decision whose recorded fingerprint differs from the current one
+    for either tile, listed with `file:line`, the tile, and both values. This
+    is the case of a tile relabelled in place and phases 1-3 rerun in the same
+    work directory: seam numbers, labels and global IDs can all still match;
+  - every decision with no fingerprint (a file exported before this existed,
+    or with the columns removed), unless `--allow-unfingerprinted` is given;
+    the command then warns with their number. The flag does not accept
+    decisions whose fingerprints are present and wrong.
+
+  A fingerprint is size and modification time, not content: a tile that was
+  saved again unchanged, or copied without keeping its modification time,
+  counts as changed. Rerun in a new work directory and use
+  `stitch_carry_decisions`, which compares the labels themselves (voxel counts
+  and contacts) and gives the decisions it carries the new fingerprints.
 - It reports counts of yes, no, unsure and undecided. `--require-complete`
   refuses if any candidate is undecided; `unsure` counts as decided but never
   merges.
@@ -364,10 +389,71 @@ volume.
   union of its members' boxes, padded and clipped. The mask is assembled from
   one read per member tile (the part of the window inside it) and skeletonised
   once as a whole. Summing per-tile lengths would miss the path across seams.
+- **Objects on a face of their crop.** A crop is padded by `CROP_PAD` voxels and
+  clipped to the region (to the volume in `measure_volume` and in the
+  per-volume code), so an object touches a face of its crop array only where
+  the crop was clipped: at the outer faces of the region's bounding box.
+  kimimaro treats array faces as the borders of a chunk that will be joined
+  to its neighbour (`fix_borders`, which the lab's wrapper turns on): the
+  contact on the face becomes the root of the skeleton, and a second contact
+  is traced first. With the 500 nm invalidation that leaves much of a cut-off
+  object without a path: a root in the middle of a body lying against the
+  face covers one half of it, and two contacts 107 nm apart gave a 217 nm
+  skeleton for an 829 nm object (label 10 of the real tile).
+  `measurements.skeletonize_mask` therefore skeletonises a mask that touches
+  a face of its array inside one voxel of background (`BORDER_PAD`) and moves
+  the vertices back; the vendored wrapper and the TEASAR parameters are
+  untouched. A mask that touches no face is passed exactly as before, so every
+  other object has the same skeleton as it always had.
+  - *Who can hit it.* Single-tile and stitched objects alike, but only at the
+    outer faces of the region's bounding box. A stitched object assembled
+    across tiles never touches an array face at a seam (its crop holds all its
+    tiles), and an object cut at a tile face with no neighbour inside the
+    bounding box (the missing z slab of nag_p10) does not either: its crop
+    extends two voxels past that face. Those objects are `touches_edge` but
+    were always skeletonised whole.
+  - *Split equals unsplit.* The assembled mask and its crop are the same
+    however the object is tiled, so the padding decision and the skeleton are
+    too (tested on objects that do and do not reach the region's edge).
 - **Crop limit:** `--max-crop-voxels` (default 512,000,000) caps the padded
   window, for both kinds. An object over the cap keeps `voxel_count` and
   `volume_um3`, but `skeleton_length_um` is empty and `skipped_reason` is
   `crop_limit` (as in the per-volume code).
+- **TEASAR const (trial option):** `--teasar-const NM` on `stitch_measure` and
+  `measure_volume` (default 500, the lab's value, which gives exactly the
+  numbers of earlier runs). A side arm is skeletonised only when it is longer,
+  from the main axis to its tip, than about `const` plus one tube radius, so a
+  lower value finds shorter arms and changes `skeleton_length_um`, every
+  smoothed length and the branch and end counts. The value is logged, written
+  to `measure_run.json` (`teasar_const_nm`) and, when it is not 500, stated in
+  bold in the delivery README. The per-volume measurement in the application
+  is not affected. Do not mix deliveries made with different values.
+- **Comparing two settings:** `--compare-teasar-const NM` skeletonises every
+  object a second time, from the same assembled mask and with the same end
+  caps and data-edge layers, at that const, and writes
+  `measurements_teasar<NM>.csv` beside `measurements.csv`: the same columns
+  and rows, only `skeleton_length_um` and the morphology columns differ.
+  `measurements.csv` is exactly what a run without the option writes.
+  `measure_run.json` records `compare_teasar_const_nm` and `compare_file`; the
+  command prints how many objects have other branch points or skeleton ends.
+  Every skeleton is computed twice, so the run takes about twice as long. A
+  later run without the option leaves an earlier comparison file in place but
+  no longer names it.
+- **Reviewing the difference:** `stitch_const_review --work W [--out DIR]
+  [--overwrite]` takes the core objects (no `not_core_reasons`, and not
+  skipped for `crop_limit`) whose branch points or skeleton ends differ in the
+  two files, assembles each one's mask again from its tiles (refusing if a
+  tile changed since `stitch_ids` or the voxel count no longer matches),
+  skeletonises it at both consts and writes a self-contained page to
+  `<work>/const_review` by default: `index.html`, `crops/` with XY, XZ and YZ
+  projections of the object at the same nm per pixel on both axes, the skeleton
+  edges found only at the comparison const in orange, those in both in blue and
+  those only at the run's const in purple, and `objects.csv` listing the cards.
+  The question is whether what the comparison setting adds sticks out from the
+  body (for an object that loses a branch, whether the lost branch did).
+  Yes / No / Unsure, a note per card, progress in the browser's
+  `localStorage`, and an export to `const_decisions.csv` work as on the seam
+  review page. Nothing in the work directory is written.
 
 **Morphology.** The mask that gives the cable length also gives the shape
 columns (`annotation/morphology.py`, one skeletonisation per object). They are
@@ -459,7 +545,8 @@ is no skeleton (below the dust size, length 0).
   positions in nm), and is followed both ways to the surface exactly as an
   end is. `length_smoothed_um` and `longest_path_smoothed_um` are the length
   of the curve, `end_to_end_um` the distance between its two tips, and
-  `tortuosity` is left empty: at 1 to 2.5 widths the ratio is mostly noise.
+  `tortuosity` is their ratio (straight test objects this short read 1.00 to
+  1.01; a quarter-circle arc 1.04 to 1.12 against 1.11 for its centreline).
   `summary.csv` counts both methods. When conditions 1 and 2 hold but 3 or 4
   fails, the object is left as the smoothed skeleton has it (`skeleton`).
   Before `morphology/5` these objects were a straight chord and the end
@@ -472,7 +559,9 @@ is no skeleton (below the dust size, length 0).
   1.010, largest 1.028 over 755 test capsules: the followed curve wobbles by
   a few nm); before end caps it read 1.02-1.10, because the path
   kept its two detours while the end-to-end distance was short. Two straight
-  arms at 120 degrees read 1.15 (2/√3). Empty for `centre_curve` objects.
+  arms at 120 degrees read 1.15 (2/√3). For `centre_curve` objects it is the
+  curve over the distance between its tips; it was empty for them in
+  `morphology/5`.
 - **Method version.** `morphology.METHOD_VERSION` names the definitions and
   parameters (smoothing window and passes, end caps, tortuosity definition,
   tip factor, surface sigma, short-object threshold). `stitch_measure` and `measure_volume` log it and write it to
@@ -752,6 +841,7 @@ python manage.py measure_volume --labels /data/p7/labels --region /data/p7/regio
   `measure_run.json` (`voxel_size_matches_metadata: false`,
   `voxel_size_note`) and the README record it.
 - `--work DIR`; `--max-crop-voxels N` (default 512,000,000, commas allowed);
+  `--teasar-const NM` (default 500; phase 6, *TEASAR const*);
   `--region-only` (needs `--region`); `--exclude-label-ids FILE`;
   `--volume-name NAME` (default: the labels directory name); `--out DIR`
   (default `<work>/delivery`); and `--overwrite`, needed for a non-empty
@@ -834,7 +924,7 @@ of [7b](#7b-stitch_deliver), and `core` follows the same rule.
 command, `labels` and `region` (path, scale key, size, offset, chunk size,
 metadata resolution, encoding, data type), `volume_name`,
 `voxel_size_zyx_nm`, `voxel_size_matches_metadata`, `voxel_size_note`,
-`method_version`,
+`method_version`, `teasar_const_nm`,
 `region_only`, `max_crop_voxels`, `crop_pad`, the exclusion file and IDs, the
 delivery folder, `tensorstore_version`, `code_revision`, `started_at`,
 `finished_at`, and counts (chunk files, labels, listed, excluded, core, flags,
@@ -917,6 +1007,109 @@ Neuroglancer as `precomputed://http://<host>:<port>/`. Add the raw image as a
 second layer for context. There is one scale only, so zoomed-out views of a
 large region load slowly; zoom in to a seam first.
 
+## Re-runs
+
+Tiles get added (the 55 volumes filling the nag_p10 z slab 864-1120) and
+relabelled (a proofreader fixes a tile). Either changes seam numbers and
+global IDs, so every phase is rerun from 1 and the earlier `decisions.csv`
+files no longer match `candidates.csv`.
+
+**What already existed.** Decisions are keyed by seam number, tile names,
+local labels and global IDs. Seam numbers follow tile order and global IDs
+follow each earlier tile's largest local ID, so one added tile shifts both for
+most candidates. `stitch_objects` then refuses the earlier files ("match no
+candidates.csv row"), and the review page's import skips every row whose seam
+number and tile names no longer line up. Nothing carried
+a decision forward: every card had to be answered again. One case was worse:
+a tile relabelled *in place* (same name, same largest ID) keeps every key, so
+an earlier decision file was accepted without anyone seeing the change.
+`stitch_objects` now refuses such a file by tile fingerprint (phase 5), but
+only the carry step says which of its decisions still hold.
+
+**`stitch_carry_decisions`** closes both gaps. Rerun phases 1-3 (and
+`stitch_auto_decisions`) in a **new work directory**, then:
+
+```bash
+python manage.py stitch_carry_decisions --old-work /scratch/stitch_p10 --work /scratch/stitch_p10_v2 \
+    --decisions /scratch/stitch_p10/decisions_region.csv --region-only
+python manage.py stitch_review --work /scratch/stitch_p10_v2 --images /data/nag_p10/images \
+    --only /scratch/stitch_p10_v2/needs_review.csv
+python manage.py stitch_objects --work /scratch/stitch_p10_v2 --decisions decisions_auto.csv \
+    --decisions decisions_carried.csv --decisions decisions_needs_review.csv
+```
+
+It reads only the two work directories (`tiles.csv`, `seams.csv`,
+`tile_ids.csv`, `id_map.csv`, `candidates.csv`) and the earlier decision files. No tile is
+read, so the earlier tiles may be gone.
+
+**When a decision is still valid.** A decision is about two labels touching
+across one tile face. It is carried only when all of this holds in the new
+run:
+
+1. both tiles exist, matched by box (the suffix may differ, for example
+   `_prediction` → `_proofread`);
+2. both labels exist in their tiles under the same local ID, with the same
+   voxel count as before;
+3. the pair is a candidate again with the same `contact_voxels`, `area_a` and
+   `area_b`.
+
+Otherwise it is invalidated, with every reason that applies:
+
+| Reason | Meaning |
+|--------|---------|
+| `tile_removed` | A tile of the pair is not in the new run. |
+| `label_removed` | A label's local ID is no longer in its tile. |
+| `label_changed` | A label's voxel count changed: it was edited somewhere. |
+| `no_longer_touching` | Both labels exist but no longer touch across this face. |
+| `contact_changed` | They touch, but the contact or a face area changed. |
+
+The test is deliberately strict. A label edited far from the seam is
+invalidated too (`label_changed`), because the reviewer judged it as it was;
+re-reviewing one card is cheaper than a wrong carried answer. A label that got
+a new ID is `label_removed`, and its new ID appears as a new candidate.
+
+**Auto-rule decisions are not carried** (a `reviewer` starting with `auto:`,
+with no human row for the pair). Whether a pair is one-to-one depends on the
+new neighbours, so rerun `stitch_auto_decisions`. `--include-auto` carries
+them anyway.
+
+**Outputs**, all in the new work directory:
+
+- `decisions_carried.csv` — `decisions.csv` format, re-keyed to the new seam
+  numbers, tile names and global IDs, with the original decision, reviewer and
+  time. `stitch_objects` and the review page's import accept it.
+- `carry_report.csv` — one row per earlier decision: `carried`, `invalidated`
+  (with `reason` and `detail`) or `skipped_auto`. The command also prints the
+  counts and the first 20 invalidated decisions.
+- `needs_review.csv` — the new candidates without a carried decision and not
+  decided by the new `decisions_auto.csv` (found in the work directory, or
+  `--auto-decisions`). `why` says: `new_seam` (the two tiles shared no face
+  before), `new_candidate` (a pair that did not exist), `changed:<reasons>` (its
+  earlier decision was invalidated) or `not_decided_before`. With
+  `--region-only`, only `in_region` candidates are listed. `stitch_review
+  --only` builds a page for exactly these cards.
+- `carry_run.json` — inputs, counts, code revision and time. `stitch_deliver`
+  reads it and reports the carried decisions in the delivery README.
+
+**A carried decision against the new auto rule.** If a reviewer said `no` and
+the rerun auto rule says `yes`, the command warns and counts it. Passing both
+files to `stitch_objects` is refused as a conflict, as always. The reviewer's
+answer must win: import `decisions_auto.csv` into the review page first, then
+`decisions_carried.csv` (a later import replaces an earlier one), and pass the
+page's export to `stitch_objects`; or remove the pair from the auto file.
+
+### Tiles of different sizes
+
+Nothing assumes one tile size (p0 has 256- and 408-slice tiles, 2048 and 3072
+wide). A seam is the rectangle two tiles share, so between a small and a large
+tile it covers the small tile's whole face and part of the large one's.
+Candidates, review cards, objects and measurements use that rectangle. The rest
+of the large tile's face has no neighbour and is a volume edge
+(`touches_edge`), until another tile covers it. Phase 1 reports such an axis
+as `irregular_axis` and skips missing-position detection there; that is a
+report, not a refusal. Tests cover a seam between tiles of two sizes and
+adding a tile of a third size next to them.
+
 ## CLI
 
 All commands are offline, read-only for inputs, and write into a work
@@ -962,10 +1155,12 @@ box.
   `--overwrite` is given, which replaces only `index.html` and `crops/`.
 - **Pairing file:** it also writes `<work>/image_pairing.csv`.
 
-`stitch_objects` reads `tiles.csv`, `candidates.csv` and `id_map.csv`, plus
-the files given with `--decisions` (repeatable). Add `--require-complete` to
-refuse undecided candidates. It writes `objects.csv`, `objects_summary.csv`
-and `decisions_resolved.csv`.
+`stitch_objects` reads `tiles.csv`, `tile_ids.csv`, `candidates.csv` and
+`id_map.csv`, plus the files given with `--decisions` (repeatable), and stats
+every tile file (it reads none). Add `--require-complete` to refuse undecided
+candidates, and `--allow-unfingerprinted` to accept decision files exported
+before tile fingerprints existed. It writes `objects.csv`,
+`objects_summary.csv` and `decisions_resolved.csv`.
 
 `stitch_auto_decisions` reads `candidates.csv`. Its options:
 
@@ -978,6 +1173,9 @@ and `decisions_resolved.csv`.
 - `--voxel-size-zyx Z Y X`, in nm and required (nag_p10: `30 8 8`);
 - `--unproofread-tiles FILE`;
 - `--max-crop-voxels N` (default 512,000,000; commas allowed);
+- `--teasar-const NM` (default 500; a trial option, see phase 6);
+- `--compare-teasar-const NM` (also writes `measurements_teasar<NM>.csv`, see
+  phase 6);
 - `--region-only` (see [Regions](#regions-roi)).
 
 It writes `measurements.csv`. A run looks like:
@@ -985,6 +1183,15 @@ It writes `measurements.csv`. A run looks like:
 ```bash
 python manage.py stitch_measure --work /scratch/stitch_p10 --voxel-size-zyx 30 8 8 \
     --unproofread-tiles unproofread.txt 2>&1 | tee /scratch/stitch_p10/measure.log
+```
+
+To compare the lab's const with 300 nm on the same objects and review the core
+objects that differ:
+
+```bash
+python manage.py stitch_measure --work /scratch/stitch_p10 --voxel-size-zyx 30 8 8 \
+    --unproofread-tiles unproofread.txt --compare-teasar-const 300
+python manage.py stitch_const_review --work /scratch/stitch_p10 --out /scratch/stitch_p10/const_review
 ```
 
 A region-only run passes `--regions` to phase 2 and `--region-only` to the
@@ -1006,6 +1213,11 @@ python manage.py stitch_deliver --work /scratch/stitch_p10 --exclude-global-ids 
 `stitch_export` takes `--out DIR` and `--voxel-size-zyx Z Y X` (both
 required), `--ids object|label` (default `object`), `--region-only`,
 `--chunk-size-xyz X Y Z` (default `128 128 64`) and `--overwrite`.
+
+`stitch_carry_decisions` takes `--old-work DIR`, `--work DIR` (a different
+directory) and `--decisions FILE` (repeatable), plus `--auto-decisions FILE`
+(default `<work>/decisions_auto.csv` if present), `--include-auto`,
+`--region-only` and `--out FILE` (default `<work>/decisions_carried.csv`).
 
 `stitch_validate` takes `--top N` (default 20). `stitch_deliver` takes
 `--exclude-global-ids FILE`, `--out DIR` (default `<work>/delivery`),
@@ -1118,11 +1330,17 @@ empty).
 `decisions.csv` — exported by the review page, one row per decided card:
 
 ```text
-seam,tile_a,label_a,tile_b,label_b,global_a,global_b,decision,reviewer,decided_at
+seam,tile_a,label_a,tile_b,label_b,global_a,global_b,decision,reviewer,decided_at,fingerprint_a,fingerprint_b
 ```
 
 `decision` is `yes`, `no` or `unsure`. `decided_at` is an ISO 8601 UTC
-timestamp from the reviewer's browser. Shard pages name their export
+timestamp from the reviewer's browser. `fingerprint_a` and `fingerprint_b`
+are `file_size:file_mtime_ns` of the two tiles when the decision was made
+(phase 5, *Tile fingerprints*); they are the last two columns and are missing
+from files exported before they existed, which every reader still accepts
+(`stitch_objects` only with `--allow-unfingerprinted`). The page keeps the
+fingerprints of an imported decision and exports them blank when the imported
+file had none. Shard pages name their export
 `decisions_<i>of<n>.csv`.
 
 `objects.csv` — one row per `global_id` in `id_map.csv`, sorted by
@@ -1207,7 +1425,35 @@ global_id,tile,local_id,z0,z1,y0,y1,x0,x1
 
 `measure_run.json` — from `stitch_measure`: `voxel_size_zyx_nm`,
 `region_only`, `max_crop_voxels`, `unproofread_tiles` (names, tile order),
-`code_revision`, `finished_at` (UTC), `method_version`, `command`.
+`code_revision`, `finished_at` (UTC), `method_version`, `teasar_const_nm`,
+`compare_teasar_const_nm` and `compare_file` (both null without
+`--compare-teasar-const`), `command`. A run made before `teasar_const_nm`
+existed used 500.
+
+`decisions_carried.csv` — from `stitch_carry_decisions`, `decisions.csv`
+format, in the new `candidates.csv` order.
+
+`carry_report.csv` — one row per earlier decided candidate, in the earlier
+`candidates.csv` order:
+
+```text
+status,reason,detail,decision,reviewer,decided_at,old_seam,old_tile_a,label_a,old_tile_b,label_b,old_global_a,old_global_b,new_seam,new_tile_a,new_tile_b,new_global_a,new_global_b
+```
+
+`status` is `carried`, `invalidated` or `skipped_auto`; `reason` lists the
+reasons separated by `;`. The `new_*` columns are empty where there is no new
+counterpart.
+
+`needs_review.csv` — new candidates still to be reviewed, in `candidates.csv`
+order; it has no `decision` column:
+
+```text
+seam,tile_a,label_a,tile_b,label_b,global_a,global_b,contact_voxels,frac_a,frac_b,why
+```
+
+`carry_run.json` — `old_work`, `decisions`, `include_auto`, `region_only`,
+`auto_decisions`, `carried_file`, `counts`, `code_revision`, `finished_at`,
+`command`.
 
 `export_run.json` — from `stitch_export`: `command`, `layer`, `ids`,
 `region_only`, `voxel_size_zyx_nm`, `size_xyz`, `voxel_offset_xyz`,
@@ -1280,13 +1526,21 @@ in it.
 - `backend/annotation/stitching_export.py` and
   `management/commands/stitch_export.py` — the Neuroglancer precomputed layer
   of stitched objects (tensorstore writes, block streaming, ID mapping).
+- `backend/annotation/stitching_rerun.py` and
+  `management/commands/stitch_carry_decisions.py` — carrying decisions into a
+  re-run: matching by box, the validity test, the report and `needs_review.csv`.
 - `backend/annotation/stitching_review.py` — image pairing, card geometry, PNG
   rendering (Pillow), and the review page (HTML, CSS and a small script inlined
   in one template).
+- `backend/annotation/stitching_const_review.py` and
+  `management/commands/stitch_const_review.py` — the page comparing two TEASAR
+  const settings (core objects that differ, three projections, its own small
+  page script).
 - `backend/annotation/management/commands/stitch_inventory.py`,
   `stitch_ids.py`, `stitch_candidates.py`, `stitch_review.py`,
   `stitch_objects.py`, `stitch_auto_decisions.py`, `stitch_measure.py`,
-  `stitch_validate.py`, `stitch_deliver.py` — thin CLI wrappers.
+  `stitch_const_review.py`, `stitch_validate.py`, `stitch_deliver.py` — thin
+  CLI wrappers.
 - `backend/annotation/test_stitching.py` — synthetic 2 x 2 x 2 grid built in a
   temporary directory, with matching uint8 raw image tiles; no data is
   committed.
@@ -1315,6 +1569,13 @@ in it.
   ID at its dataset coordinate; boxes and voxel counts must equal
   `stitch_measure`'s; `measure_volume` must read the export; IDs above 2^63
   must survive exactly.
+- `backend/annotation/test_stitching_rerun.py` — a tile set with a missing Z
+  slab that is then filled (decisions carried, only the new seams need review,
+  the tube that was cut at the slab becomes one object); a relabelled tile
+  producing each invalidation reason; the in-place relabel, which
+  `stitch_objects` must refuse by fingerprint; tiles
+  of two sizes sharing a seam, and a tile of a third size added later, with
+  measurements checked against the untiled volume.
 - `backend/annotation/test_morphology.py` — analytic shapes on (30, 8, 8) nm
   voxels, placed off the grid: flat-ended cylinders along X and Z, a capsule, a
   sphere and a Y-shaped branch, each against its known radius, length, area,
@@ -1326,10 +1587,19 @@ in it.
   2 and 4 widths long its arc within 4 %, and an end on a data-edge layer
   must not move. A cylinder split across an X seam and a Z
   seam must give exactly the columns of the unsplit one, and so must
-  `measure_volume`.
+  `measure_volume`; so must a body cut at a tile face with no neighbour
+  (tiles at z 0-16 and 32-48, nothing between), whose crop must not touch an
+  array face.
+- `backend/annotation/test_stitching_const_review.py` — a tube with a 450 nm
+  side arm split across a seam: `--compare-teasar-const 300` must leave
+  `measurements.csv` unchanged and write the same rows with the arm found;
+  `stitch_const_review` must make one card with three 420 px views and touch
+  nothing in the work directory; the core filter is checked on hand-made
+  rows, and the page script runs under `node` (skipped where it is missing).
 
 ```bash
-python manage.py test annotation.test_stitching annotation.test_stitching_export annotation.test_morphology
+python manage.py test annotation.test_stitching annotation.test_stitching_export annotation.test_stitching_rerun \
+    annotation.test_morphology annotation.test_stitching_const_review
 ```
 
 ## Known limits
@@ -1369,6 +1639,23 @@ python manage.py test annotation.test_stitching annotation.test_stitching_export
   neighbour be written twice. Only scale 0 is written (no downsampled levels,
   no meshes or segment properties), so Neuroglancer is slow when zoomed out.
   The export has not been run on real data yet.
+- **Re-runs match labels by local ID.** A tile whose labels were renumbered
+  (even with identical voxels) has all its decisions invalidated and reviewed
+  again. Matching by footprint would need the earlier tiles.
+- **In-place relabels.** Rerunning phases 1-3 in the *same* work directory
+  overwrites the earlier `candidates.csv`, and earlier decision files may still
+  match by key. `stitch_objects` now refuses them by tile fingerprint, but it
+  cannot say which are still valid, and the earlier work files that
+  `stitch_carry_decisions` needs are gone. Always rerun in a new work
+  directory. Decision files without fingerprints accepted with
+  `--allow-unfingerprinted` have no such protection.
+- **Fingerprints are not content hashes.** Size and modification time, as in
+  phases 3 and 6: cheap for 440 tiles, but a tile rewritten with the same
+  bytes counts as changed, and one changed with its size and modification
+  time restored would not.
+- **Region masks in re-runs.** The validity test does not look at region
+  masks. If a mask changes, `in_region` changes and more candidates may need
+  review; carried decisions stay valid.
 - **Cable length on anisotropic voxels.** A skeleton is a chain of voxel
   centres, so the raw cable length (`skeleton_length_um`, the delivery's
   `length_um`) runs long wherever the true centreline is not a row of voxels.
@@ -1441,7 +1728,9 @@ python manage.py test annotation.test_stitching annotation.test_stitching_export
   tile, lowering `const` changes the branch count of 37 (400), 71 (300), 122
   (200) and 278 (100) of 1,286 objects and raises the total smoothed length
   by 2.5, 6.4, 14.7 and 44 %; nothing says how many of those branches are
-  real. Changing `const` would change `length_um` too.
+  real. Changing `const` would change `length_um` too. `--teasar-const` exists to
+  try lower values; the default is unchanged until a lower value has been
+  checked by eye on real objects.
 - **Spurs.** Terminal branches the skeletoniser makes on bumps are not pruned.
   On 24 rough tubes (bumps of 20-50 nm) there is none at `const` 200-500; at
   100 there are 7, 65-349 nm long (0.6-1.5 widths at their junction). A rule
@@ -1550,35 +1839,48 @@ python manage.py test annotation.test_stitching annotation.test_stitching_export
     the flat-ended test cylinder (+7 % before, 0 % after). With the straight
     end stretches of `morphology/4` the total was 1,186 µm: 3.2 % less than
     now, the part that bends account for.
-  - *Centre curve.* 717 of the 1,286 objects have `length_method` =
-    `centre_curve` and no tortuosity. They are a median 401 nm long (5th-95th
-    percentile 216-708 nm), 1.5 widths at the median and never over 2.9, and
-    hold 25 % of the tile's total smoothed length. The other 569 have a
-    median tortuosity of 1.08 (5th-95th percentile 1.02-2.31). `short_object`
-    is true for 404 objects: 371 of the centre-curve ones and 33 of the
-    others.
+  - *Centre curve.* 727 of the 1,286 objects have `length_method` =
+    `centre_curve` (717 before the array-face fix, which adds 10 cut-off
+    ones). They are 1.5 widths long at the median and never over 2.9, and
+    hold about a quarter of the tile's total smoothed length. Their
+    tortuosity has median 1.01 (5th-95th percentile 1.00-1.11); 102 are over
+    1.05 and 33 over 1.11, the value of a quarter-circle arc. The other 559
+    have a median tortuosity of 1.08 (5th-95th percentile 1.02-2.31), and all
+    1,286 together 1.03. `short_object` is true for 379 objects.
   - *How bent the objects are.* Taking the chord-to-path ratio of each
     object's main path (`end_to_end_um / longest_path_smoothed_um`) and the
-    arc angle with that ratio:
+    arc angle with that ratio, measured with `morphology/6` (array-face fix
+    in place; 1,254 µm of smoothed length in all):
 
     | Bend | Objects | Share of total length | `skeleton` objects (share of length) | `centre_curve` objects (share of length) |
     |------|---------|-----------------------|--------------------------------------|------------------------------------------|
-    | under 30 degrees | 417 | 14.0 % | 12 (0.9 %)   | 405 (13.1 %) |
-    | 30-60            | 357 | 26.1 % | 149 (18.4 %) | 208 (7.7 %)  |
-    | 60-90            | 269 | 21.9 % | 197 (19.2 %) | 72 (2.8 %)   |
-    | 90-120           | 107 | 12.2 % | 85 (11.2 %)  | 22 (1.0 %)   |
-    | over 120         | 136 | 25.9 % | 126 (25.3 %) | 10 (0.5 %)   |
-    | 60 and over      | 512 | 60.0 % | 408 (55.6 %) | 104 (4.3 %)  |
+    | under 30 degrees | 420 | 13.9 % | 14 (1.0 %)   | 406 (12.8 %) |
+    | 30-60            | 367 | 25.4 % | 153 (17.7 %) | 214 (7.7 %)  |
+    | 60-90            | 251 | 23.4 % | 177 (20.6 %) | 74 (2.8 %)   |
+    | 90-120           | 116 | 12.0 % | 94 (11.0 %)  | 22 (1.0 %)   |
+    | over 120         | 132 | 25.4 % | 121 (24.8 %) | 11 (0.6 %)   |
+    | 60 and over      | 499 | 60.7 % | 392 (56.4 %) | 107 (4.3 %)  |
 
-    So 40 % of the objects, holding 60 % of the length, are bent by 60
+    So 39 % of the objects, holding 61 % of the length, are bent by 60
     degrees or more by this measure, nearly all of it on the skeleton method.
-    Read it as an upper bound: the ratio is taken on the main path only, 57
-    branched objects (24 % of the length, 51 of them over 60 degrees) are
-    often several mitochondria merged by the prediction, and a straight test
-    capsule already reads up to 1.03 (an arc of about 45 degrees), so the
-    30-60 class is not distinguishable from straight.
-  - *Data edge.* 233 objects touch a face of the tile; all are on the
-    skeleton method, and 107 of them are left exactly as they were.
+    Before the array-face fix the table read 512 objects and 60.0 %: the fix
+    moves objects between classes (163 of the 233 objects on a tile face are
+    over 60 degrees) but not the overall picture. Read it as an upper bound:
+    the ratio is taken on the main path only, 36 branched objects (18 % of
+    the length, 34 of them over 60 degrees) are often several mitochondria
+    merged by the prediction, and a straight test capsule already reads up to
+    1.03 (an arc of about 45 degrees), so the 30-60 class is not
+    distinguishable from straight.
+  - *Data edge.* 233 objects touch a face of the tile, and their crop touches
+    a face of its array. Before the array-face fix (`morphology/6`) the
+    skeleton spanned a median 75 % of such an object's long axis (under 60 %
+    for 82 of them); now 98 % (under 60 % for 11). Their raw cable length goes
+    from 440 to 513 µm in total (+16.5 %; median object 695 to 995 nm; 126 are
+    more than 25 % longer, 35 more than twice as long, 4 more than 10 %
+    shorter, where the old skeleton had an extra path along the cut face) and
+    their smoothed length from 330 to 360 µm (+9 %). Branch points on them go
+    from 63 to 34. All 1,053 other objects are identical in every column. The
+    bend table above is measured with the fix.
 - **Width accuracy** is about half a voxel, so half the Z voxel size for
   objects lying in the XY plane. `width_min_nm` is the least stable of the
   four: a flat end or a skeleton spur can still pull it down.
