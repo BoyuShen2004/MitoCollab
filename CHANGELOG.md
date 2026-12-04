@@ -5,6 +5,15 @@ follows semantic versioning for tagged releases.
 
 ## Unreleased
 
+- Measurements (`stitch_measure`, `measure_volume` and the per-volume
+  measurement): objects cut off at the edge of the data are now skeletonised
+  whole. kimimaro's border handling rooted their skeleton on the cut face,
+  which with the 500 nm invalidation left part of the object without a path.
+  **`length_um` changes for objects that touch the data edge** (on one real
+  tile: +16.5 % in total over 233 such objects, median +28 %, a few shorter);
+  every other object is unchanged. TEASAR parameters and the vendored wrapper
+  are untouched. `tortuosity` is now also given for `centre_curve` objects.
+  Method version `morphology/6`. See `docs/engineering/stitching.md`.
 - `stitch_measure` and `measure_volume`: new trial option `--teasar-const NM`
   (default 500, unchanged results). A lower value skeletonises shorter side
   arms. The value is logged, recorded in `measure_run.json` and stated in the
