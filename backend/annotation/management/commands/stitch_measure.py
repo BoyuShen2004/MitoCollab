@@ -44,6 +44,8 @@ def _command_line(opts) -> str:
         args.append("--region-only")
     if opts["teasar_const"] != TEASAR_CONST_NM:
         args += ["--teasar-const", f"{opts['teasar_const']:g}"]
+    if opts["compare_teasar_const"] is not None:
+        args += ["--compare-teasar-const", f"{opts['compare_teasar_const']:g}"]
     return shlex.join(args)
 
 
@@ -74,6 +76,12 @@ class Command(BaseCommand):
                  "recorded in measure_run.json and the delivery README.",
         )
         parser.add_argument(
+            "--compare-teasar-const", type=float, default=None, metavar="NM",
+            help="Also skeletonise every object at this TEASAR const, from the same masks, and write "
+                 "measurements_teasar<NM>.csv beside measurements.csv (same columns). For comparing "
+                 "settings; stitch_const_review builds a review page from the two files.",
+        )
+        parser.add_argument(
             "--region-only", action="store_true",
             help="Only objects reaching into the region (needs stitch_ids --regions); "
                  "unresolved_contacts then counts only in-region candidates.",
@@ -89,10 +97,13 @@ class Command(BaseCommand):
         log(f"method: {METHOD_VERSION}")
         log(f"TEASAR const used: {opts['teasar_const']:g} nm"
             + ("" if opts["teasar_const"] == TEASAR_CONST_NM else f" (not the lab's {TEASAR_CONST_NM:g} nm)"))
+        if opts["compare_teasar_const"] is not None:
+            log(f"also skeletonising every object at TEASAR const {opts['compare_teasar_const']:g} nm for comparison")
         try:
             result = run_measure(opts["work"], opts["voxel_size_zyx"], unproofread=opts["unproofread_tiles"],
                                  max_crop_voxels=opts["max_crop_voxels"], region_only=opts["region_only"],
-                                 teasar_const_nm=opts["teasar_const"], log=log, command=_command_line(opts))
+                                 teasar_const_nm=opts["teasar_const"],
+                                 compare_teasar_const_nm=opts["compare_teasar_const"], log=log, command=_command_line(opts))
         except StitchingError as exc:
             raise CommandError(str(exc))
 
@@ -107,4 +118,12 @@ class Command(BaseCommand):
             f"{len(result.unresolved)} unresolved candidate(s) -> unresolved_candidates.csv "
             "(stitch_review --only builds a page for them)"
         )
+        if result.compare_rows is not None:
+            changed = sum(a["branch_points"] != b["branch_points"] or a["endpoints"] != b["endpoints"]
+                          for a, b in zip(result.rows, result.compare_rows))
+            self.stderr.write(
+                f"TEASAR const {result.run['compare_teasar_const_nm']:g} nm -> {result.run['compare_file']}: "
+                f"{changed} object(s) with other branch points or skeleton ends "
+                "(stitch_const_review builds a page for the core ones)"
+            )
         self.stderr.write(self.style.SUCCESS("ok"))

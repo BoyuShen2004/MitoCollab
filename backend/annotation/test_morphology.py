@@ -720,6 +720,41 @@ class SeamSplitTests(StitchRunMixin, SimpleTestCase):
         self.assertEqual({f: row[f] for f in MORPHOLOGY_FIELDS}, expected.row())
         self.assertNotEqual(expected.row(), measure_morphology(mask[crop], VOXEL).row())
 
+    def test_object_cut_at_a_tile_face_with_no_neighbour(self):
+        # The missing-slab case: tiles at z 0-16 (two, split in X) and z 32-48, nothing at
+        # z 16-32. A body lying flat against the +z face of the two lower tiles is cut there
+        # (edge faces on both tiles) but its crop runs two voxels into the empty slab, so it
+        # touches no face of its array: no padding is needed, kimimaro's border handling never
+        # sees it, and the skeleton runs its whole length. It is the unsplit crop's skeleton.
+        from annotation.measurements import touches_array_face
+
+        names = (*SEAM_TILES_X, "32-48_0-40_0-64_s")
+        shape = (48, 40, 128)
+        z, y, x = grid_nm(shape)
+        centre_z, centre_y = 15 * VOXEL[0], (shape[1] - 1) / 2 * VOXEL[1] + 3.0
+        mask = ((z - centre_z) ** 2 + (y - centre_y) ** 2 <= 100.0 ** 2) & (x >= 4 * VOXEL[2]) & (x < 124 * VOXEL[2])
+        mask[16:] = False                      # cut at the face: the slab above has no tile
+        tiles_dir = self.make_dir()
+        write_mask_tiles(tiles_dir, names, mask)
+        work = self.stitch(tiles_dir, decide_all("yes"))
+        self.call("stitch_measure", "--work", str(work), "--voxel-size-zyx", "30", "8", "8")
+        (row,) = read_rows(work / "measurements.csv")
+        self.assertEqual((row["member_count"], row["touches_edge"]), ("2", "true"))
+        self.assertEqual(row["edge_faces"], f"{names[0]}:+z;{names[1]}:+z")
+        box = ndi.find_objects(mask.astype(np.uint8))[0]
+        crop = tuple(slice(max(0, s.start - CROP_PAD), min(n, s.stop + CROP_PAD)) for s, n in zip(box, shape))
+        self.assertEqual(crop[0].stop, 18)     # into the missing slab
+        self.assertFalse(touches_array_face(mask[crop]))
+        top = 16 - crop[0].start               # the cut layer, in crop coordinates
+        layers = [(top - 1, top, -crop[1].start, 40 - crop[1].start, -crop[2].start, 64 - crop[2].start),
+                  (top - 1, top, -crop[1].start, 40 - crop[1].start, 64 - crop[2].start, 128 - crop[2].start)]
+        expected = measure_morphology(mask[crop], VOXEL, cut_boxes=layers)
+        self.assertEqual({f: row[f] for f in MORPHOLOGY_FIELDS}, expected.row())
+        self.assertEqual(row["skeleton_length_um"], repr(expected.length_nm / 1000.0))
+        # Covered end to end: the body is 120 voxels (960 nm) long in X.
+        vertices = np.asarray(skeletonize_mask(mask[crop], VOXEL).vertices, float)
+        self.assertGreater(vertices[:, 2].max() - vertices[:, 2].min(), 0.9 * 960.0)
+
     def test_unmerged_halves_differ_from_the_whole(self):
         mask = region_cylinder((16, 40, 128), 2, 100.0, margin=4)
         tiles_dir = self.make_dir()

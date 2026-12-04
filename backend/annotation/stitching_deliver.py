@@ -170,13 +170,19 @@ def decision_stats(work: Path, resolved: list[dict], auto_path=None, spot_check_
 
 # --- tables ------------------------------------------------------------------
 
-def mito_row(r: dict, voxel_nm3: float) -> tuple[dict, dict[str, bool]]:
-    flags = {
+def core_flags(r: dict) -> dict[str, bool]:
+    """The ``NOT_CORE_REASONS`` of a measurements.csv row (an object is core when none holds).
+    ``crosses_region_boundary`` is false for a run without region data."""
+    return {
         "cut_off_at_data_edge": r["touches_edge"] == "true",
-        "crosses_region_boundary": r["crosses_region_boundary"] == "true",
+        "crosses_region_boundary": r.get("crosses_region_boundary") == "true",
         "touches_unproofread_tile": int(r["unproofread_tiles"]) > 0,
         "unresolved_contacts": int(r["unresolved_contacts"]) > 0,
     }
+
+
+def mito_row(r: dict, voxel_nm3: float) -> tuple[dict, dict[str, bool]]:
+    flags = core_flags(r)
     if r["skeleton_length_um"]:
         status = MEASURED
     elif r["skipped_reason"] == SKIPPED_CROP_LIMIT:
