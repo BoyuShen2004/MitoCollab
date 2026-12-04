@@ -387,10 +387,71 @@ volume.
   union of its members' boxes, padded and clipped. The mask is assembled from
   one read per member tile (the part of the window inside it) and skeletonised
   once as a whole. Summing per-tile lengths would miss the path across seams.
+- **Objects on a face of their crop.** A crop is padded by `CROP_PAD` voxels and
+  clipped to the region (to the volume in `measure_volume` and in the
+  per-volume code), so an object touches a face of its crop array only where
+  the crop was clipped: at the outer faces of the region's bounding box.
+  kimimaro treats array faces as the borders of a chunk that will be joined
+  to its neighbour (`fix_borders`, which the lab's wrapper turns on): the
+  contact on the face becomes the root of the skeleton, and a second contact
+  is traced first. With the 500 nm invalidation that leaves much of a cut-off
+  object without a path: a root in the middle of a body lying against the
+  face covers one half of it, and two contacts 107 nm apart gave a 217 nm
+  skeleton for an 829 nm object (label 10 of the real tile).
+  `measurements.skeletonize_mask` therefore skeletonises a mask that touches
+  a face of its array inside one voxel of background (`BORDER_PAD`) and moves
+  the vertices back; the vendored wrapper and the TEASAR parameters are
+  untouched. A mask that touches no face is passed exactly as before, so every
+  other object has the same skeleton as it always had.
+  - *Who can hit it.* Single-tile and stitched objects alike, but only at the
+    outer faces of the region's bounding box. A stitched object assembled
+    across tiles never touches an array face at a seam (its crop holds all its
+    tiles), and an object cut at a tile face with no neighbour inside the
+    bounding box (the missing z slab of nag_p10) does not either: its crop
+    extends two voxels past that face. Those objects are `touches_edge` but
+    were always skeletonised whole.
+  - *Split equals unsplit.* The assembled mask and its crop are the same
+    however the object is tiled, so the padding decision and the skeleton are
+    too (tested on objects that do and do not reach the region's edge).
 - **Crop limit:** `--max-crop-voxels` (default 512,000,000) caps the padded
   window, for both kinds. An object over the cap keeps `voxel_count` and
   `volume_um3`, but `skeleton_length_um` is empty and `skipped_reason` is
   `crop_limit` (as in the per-volume code).
+- **TEASAR const (trial option):** `--teasar-const NM` on `stitch_measure` and
+  `measure_volume` (default 500, the lab's value, which gives exactly the
+  numbers of earlier runs). A side arm is skeletonised only when it is longer,
+  from the main axis to its tip, than about `const` plus one tube radius, so a
+  lower value finds shorter arms and changes `skeleton_length_um`, every
+  smoothed length and the branch and end counts. The value is logged, written
+  to `measure_run.json` (`teasar_const_nm`) and, when it is not 500, stated in
+  bold in the delivery README. The per-volume measurement in the application
+  is not affected. Do not mix deliveries made with different values.
+- **Comparing two settings:** `--compare-teasar-const NM` skeletonises every
+  object a second time, from the same assembled mask and with the same end
+  caps and data-edge layers, at that const, and writes
+  `measurements_teasar<NM>.csv` beside `measurements.csv`: the same columns
+  and rows, only `skeleton_length_um` and the morphology columns differ.
+  `measurements.csv` is exactly what a run without the option writes.
+  `measure_run.json` records `compare_teasar_const_nm` and `compare_file`; the
+  command prints how many objects have other branch points or skeleton ends.
+  Every skeleton is computed twice, so the run takes about twice as long. A
+  later run without the option leaves an earlier comparison file in place but
+  no longer names it.
+- **Reviewing the difference:** `stitch_const_review --work W [--out DIR]
+  [--overwrite]` takes the core objects (no `not_core_reasons`, and not
+  skipped for `crop_limit`) whose branch points or skeleton ends differ in the
+  two files, assembles each one's mask again from its tiles (refusing if a
+  tile changed since `stitch_ids` or the voxel count no longer matches),
+  skeletonises it at both consts and writes a self-contained page to
+  `<work>/const_review` by default: `index.html`, `crops/` with XY, XZ and YZ
+  projections of the object at the same nm per pixel on both axes, the skeleton
+  edges found only at the comparison const in orange, those in both in blue and
+  those only at the run's const in purple, and `objects.csv` listing the cards.
+  The question is whether what the comparison setting adds sticks out from the
+  body (for an object that loses a branch, whether the lost branch did).
+  Yes / No / Unsure, a note per card, progress in the browser's
+  `localStorage`, and an export to `const_decisions.csv` work as on the seam
+  review page. Nothing in the work directory is written.
 
 **Morphology.** The mask that gives the cable length also gives the shape
 columns (`annotation/morphology.py`, one skeletonisation per object). They are
@@ -482,7 +543,8 @@ is no skeleton (below the dust size, length 0).
   positions in nm), and is followed both ways to the surface exactly as an
   end is. `length_smoothed_um` and `longest_path_smoothed_um` are the length
   of the curve, `end_to_end_um` the distance between its two tips, and
-  `tortuosity` is left empty: at 1 to 2.5 widths the ratio is mostly noise.
+  `tortuosity` is their ratio (straight test objects this short read 1.00 to
+  1.01; a quarter-circle arc 1.04 to 1.12 against 1.11 for its centreline).
   `summary.csv` counts both methods. When conditions 1 and 2 hold but 3 or 4
   fails, the object is left as the smoothed skeleton has it (`skeleton`).
   Before `morphology/5` these objects were a straight chord and the end
@@ -495,7 +557,9 @@ is no skeleton (below the dust size, length 0).
   1.010, largest 1.028 over 755 test capsules: the followed curve wobbles by
   a few nm); before end caps it read 1.02-1.10, because the path
   kept its two detours while the end-to-end distance was short. Two straight
-  arms at 120 degrees read 1.15 (2/√3). Empty for `centre_curve` objects.
+  arms at 120 degrees read 1.15 (2/√3). For `centre_curve` objects it is the
+  curve over the distance between its tips; it was empty for them in
+  `morphology/5`.
 - **Method version.** `morphology.METHOD_VERSION` names the definitions and
   parameters (smoothing window and passes, end caps, tortuosity definition,
   tip factor, surface sigma, short-object threshold). `stitch_measure` and `measure_volume` log it and write it to
@@ -775,6 +839,7 @@ python manage.py measure_volume --labels /data/p7/labels --region /data/p7/regio
   `measure_run.json` (`voxel_size_matches_metadata: false`,
   `voxel_size_note`) and the README record it.
 - `--work DIR`; `--max-crop-voxels N` (default 512,000,000, commas allowed);
+  `--teasar-const NM` (default 500; phase 6, *TEASAR const*);
   `--region-only` (needs `--region`); `--exclude-label-ids FILE`;
   `--volume-name NAME` (default: the labels directory name); `--out DIR`
   (default `<work>/delivery`); and `--overwrite`, needed for a non-empty
@@ -857,7 +922,7 @@ of [7b](#7b-stitch_deliver), and `core` follows the same rule.
 command, `labels` and `region` (path, scale key, size, offset, chunk size,
 metadata resolution, encoding, data type), `volume_name`,
 `voxel_size_zyx_nm`, `voxel_size_matches_metadata`, `voxel_size_note`,
-`method_version`,
+`method_version`, `teasar_const_nm`,
 `region_only`, `max_crop_voxels`, `crop_pad`, the exclusion file and IDs, the
 delivery folder, `tensorstore_version`, `code_revision`, `started_at`,
 `finished_at`, and counts (chunk files, labels, listed, excluded, core, flags,
@@ -1057,6 +1122,9 @@ before tile fingerprints existed. It writes `objects.csv`,
 - `--voxel-size-zyx Z Y X`, in nm and required (nag_p10: `30 8 8`);
 - `--unproofread-tiles FILE`;
 - `--max-crop-voxels N` (default 512,000,000; commas allowed);
+- `--teasar-const NM` (default 500; a trial option, see phase 6);
+- `--compare-teasar-const NM` (also writes `measurements_teasar<NM>.csv`, see
+  phase 6);
 - `--region-only` (see [Regions](#regions-roi)).
 
 It writes `measurements.csv`. A run looks like:
@@ -1064,6 +1132,15 @@ It writes `measurements.csv`. A run looks like:
 ```bash
 python manage.py stitch_measure --work /scratch/stitch_p10 --voxel-size-zyx 30 8 8 \
     --unproofread-tiles unproofread.txt 2>&1 | tee /scratch/stitch_p10/measure.log
+```
+
+To compare the lab's const with 300 nm on the same objects and review the core
+objects that differ:
+
+```bash
+python manage.py stitch_measure --work /scratch/stitch_p10 --voxel-size-zyx 30 8 8 \
+    --unproofread-tiles unproofread.txt --compare-teasar-const 300
+python manage.py stitch_const_review --work /scratch/stitch_p10 --out /scratch/stitch_p10/const_review
 ```
 
 A region-only run passes `--regions` to phase 2 and `--region-only` to the
@@ -1293,7 +1370,10 @@ global_id,tile,local_id,z0,z1,y0,y1,x0,x1
 
 `measure_run.json` — from `stitch_measure`: `voxel_size_zyx_nm`,
 `region_only`, `max_crop_voxels`, `unproofread_tiles` (names, tile order),
-`code_revision`, `finished_at` (UTC), `method_version`, `command`.
+`code_revision`, `finished_at` (UTC), `method_version`, `teasar_const_nm`,
+`compare_teasar_const_nm` and `compare_file` (both null without
+`--compare-teasar-const`), `command`. A run made before `teasar_const_nm`
+existed used 500.
 
 `decisions_carried.csv` — from `stitch_carry_decisions`, `decisions.csv`
 format, in the new `candidates.csv` order.
@@ -1389,10 +1469,15 @@ in it.
 - `backend/annotation/stitching_review.py` — image pairing, card geometry, PNG
   rendering (Pillow), and the review page (HTML, CSS and a small script inlined
   in one template).
+- `backend/annotation/stitching_const_review.py` and
+  `management/commands/stitch_const_review.py` — the page comparing two TEASAR
+  const settings (core objects that differ, three projections, its own small
+  page script).
 - `backend/annotation/management/commands/stitch_inventory.py`,
   `stitch_ids.py`, `stitch_candidates.py`, `stitch_review.py`,
   `stitch_objects.py`, `stitch_auto_decisions.py`, `stitch_measure.py`,
-  `stitch_validate.py`, `stitch_deliver.py` — thin CLI wrappers.
+  `stitch_const_review.py`, `stitch_validate.py`, `stitch_deliver.py` — thin
+  CLI wrappers.
 - `backend/annotation/test_stitching.py` — synthetic 2 x 2 x 2 grid built in a
   temporary directory, with matching uint8 raw image tiles; no data is
   committed.
@@ -1433,10 +1518,19 @@ in it.
   2 and 4 widths long its arc within 4 %, and an end on a data-edge layer
   must not move. A cylinder split across an X seam and a Z
   seam must give exactly the columns of the unsplit one, and so must
-  `measure_volume`.
+  `measure_volume`; so must a body cut at a tile face with no neighbour
+  (tiles at z 0-16 and 32-48, nothing between), whose crop must not touch an
+  array face.
+- `backend/annotation/test_stitching_const_review.py` — a tube with a 450 nm
+  side arm split across a seam: `--compare-teasar-const 300` must leave
+  `measurements.csv` unchanged and write the same rows with the arm found;
+  `stitch_const_review` must make one card with three 420 px views and touch
+  nothing in the work directory; the core filter is checked on hand-made
+  rows, and the page script runs under `node` (skipped where it is missing).
 
 ```bash
-python manage.py test annotation.test_stitching annotation.test_stitching_rerun annotation.test_morphology
+python manage.py test annotation.test_stitching annotation.test_stitching_rerun annotation.test_morphology \
+    annotation.test_stitching_const_review
 ```
 
 ## Known limits
@@ -1560,7 +1654,9 @@ python manage.py test annotation.test_stitching annotation.test_stitching_rerun 
   tile, lowering `const` changes the branch count of 37 (400), 71 (300), 122
   (200) and 278 (100) of 1,286 objects and raises the total smoothed length
   by 2.5, 6.4, 14.7 and 44 %; nothing says how many of those branches are
-  real. Changing `const` would change `length_um` too.
+  real. Changing `const` would change `length_um` too. `--teasar-const` exists to
+  try lower values; the default is unchanged until a lower value has been
+  checked by eye on real objects.
 - **Spurs.** Terminal branches the skeletoniser makes on bumps are not pruned.
   On 24 rough tubes (bumps of 20-50 nm) there is none at `const` 200-500; at
   100 there are 7, 65-349 nm long (0.6-1.5 widths at their junction). A rule
@@ -1669,35 +1765,48 @@ python manage.py test annotation.test_stitching annotation.test_stitching_rerun 
     the flat-ended test cylinder (+7 % before, 0 % after). With the straight
     end stretches of `morphology/4` the total was 1,186 µm: 3.2 % less than
     now, the part that bends account for.
-  - *Centre curve.* 717 of the 1,286 objects have `length_method` =
-    `centre_curve` and no tortuosity. They are a median 401 nm long (5th-95th
-    percentile 216-708 nm), 1.5 widths at the median and never over 2.9, and
-    hold 25 % of the tile's total smoothed length. The other 569 have a
-    median tortuosity of 1.08 (5th-95th percentile 1.02-2.31). `short_object`
-    is true for 404 objects: 371 of the centre-curve ones and 33 of the
-    others.
+  - *Centre curve.* 727 of the 1,286 objects have `length_method` =
+    `centre_curve` (717 before the array-face fix, which adds 10 cut-off
+    ones). They are 1.5 widths long at the median and never over 2.9, and
+    hold about a quarter of the tile's total smoothed length. Their
+    tortuosity has median 1.01 (5th-95th percentile 1.00-1.11); 102 are over
+    1.05 and 33 over 1.11, the value of a quarter-circle arc. The other 559
+    have a median tortuosity of 1.08 (5th-95th percentile 1.02-2.31), and all
+    1,286 together 1.03. `short_object` is true for 379 objects.
   - *How bent the objects are.* Taking the chord-to-path ratio of each
     object's main path (`end_to_end_um / longest_path_smoothed_um`) and the
-    arc angle with that ratio:
+    arc angle with that ratio, measured with `morphology/6` (array-face fix
+    in place; 1,254 µm of smoothed length in all):
 
     | Bend | Objects | Share of total length | `skeleton` objects (share of length) | `centre_curve` objects (share of length) |
     |------|---------|-----------------------|--------------------------------------|------------------------------------------|
-    | under 30 degrees | 417 | 14.0 % | 12 (0.9 %)   | 405 (13.1 %) |
-    | 30-60            | 357 | 26.1 % | 149 (18.4 %) | 208 (7.7 %)  |
-    | 60-90            | 269 | 21.9 % | 197 (19.2 %) | 72 (2.8 %)   |
-    | 90-120           | 107 | 12.2 % | 85 (11.2 %)  | 22 (1.0 %)   |
-    | over 120         | 136 | 25.9 % | 126 (25.3 %) | 10 (0.5 %)   |
-    | 60 and over      | 512 | 60.0 % | 408 (55.6 %) | 104 (4.3 %)  |
+    | under 30 degrees | 420 | 13.9 % | 14 (1.0 %)   | 406 (12.8 %) |
+    | 30-60            | 367 | 25.4 % | 153 (17.7 %) | 214 (7.7 %)  |
+    | 60-90            | 251 | 23.4 % | 177 (20.6 %) | 74 (2.8 %)   |
+    | 90-120           | 116 | 12.0 % | 94 (11.0 %)  | 22 (1.0 %)   |
+    | over 120         | 132 | 25.4 % | 121 (24.8 %) | 11 (0.6 %)   |
+    | 60 and over      | 499 | 60.7 % | 392 (56.4 %) | 107 (4.3 %)  |
 
-    So 40 % of the objects, holding 60 % of the length, are bent by 60
+    So 39 % of the objects, holding 61 % of the length, are bent by 60
     degrees or more by this measure, nearly all of it on the skeleton method.
-    Read it as an upper bound: the ratio is taken on the main path only, 57
-    branched objects (24 % of the length, 51 of them over 60 degrees) are
-    often several mitochondria merged by the prediction, and a straight test
-    capsule already reads up to 1.03 (an arc of about 45 degrees), so the
-    30-60 class is not distinguishable from straight.
-  - *Data edge.* 233 objects touch a face of the tile; all are on the
-    skeleton method, and 107 of them are left exactly as they were.
+    Before the array-face fix the table read 512 objects and 60.0 %: the fix
+    moves objects between classes (163 of the 233 objects on a tile face are
+    over 60 degrees) but not the overall picture. Read it as an upper bound:
+    the ratio is taken on the main path only, 36 branched objects (18 % of
+    the length, 34 of them over 60 degrees) are often several mitochondria
+    merged by the prediction, and a straight test capsule already reads up to
+    1.03 (an arc of about 45 degrees), so the 30-60 class is not
+    distinguishable from straight.
+  - *Data edge.* 233 objects touch a face of the tile, and their crop touches
+    a face of its array. Before the array-face fix (`morphology/6`) the
+    skeleton spanned a median 75 % of such an object's long axis (under 60 %
+    for 82 of them); now 98 % (under 60 % for 11). Their raw cable length goes
+    from 440 to 513 µm in total (+16.5 %; median object 695 to 995 nm; 126 are
+    more than 25 % longer, 35 more than twice as long, 4 more than 10 %
+    shorter, where the old skeleton had an extra path along the cut face) and
+    their smoothed length from 330 to 360 µm (+9 %). Branch points on them go
+    from 63 to 34. All 1,053 other objects are identical in every column. The
+    bend table above is measured with the fix.
 - **Width accuracy** is about half a voxel, so half the Z voxel size for
   objects lying in the XY plane. `width_min_nm` is the least stable of the
   four: a flat end or a skeleton spur can still pull it down.

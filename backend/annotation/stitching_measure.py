@@ -34,7 +34,9 @@ from annotation.cellable_port.labels_3d import _derive_summary, _scan_stats
 from annotation.measurements import (
     CROP_PAD,
     SKIPPED_CROP_LIMIT,
+    TEASAR_CONST_NM,
     MeasurementError,
+    validate_teasar_const,
     validate_voxel_size,
 )
 from annotation.morphology import EMPTY_ROW, METHOD_VERSION, MORPHOLOGY_FIELDS, Morphology, measure_morphology
@@ -89,14 +91,24 @@ class StitchedObject:
     box: tuple[int, ...] = ()                       # union of the members' boxes, region coordinates
     coord_sums: tuple[int, int, int] = (0, 0, 0)    # sum of z, y, x over the object's voxels
     morphology: Morphology | None = None            # None when skipped (crop_limit)
+    compare: Morphology | None = None               # the same at the comparison TEASAR const, if any
 
-    def measure(self, mask: np.ndarray, voxel_size, *, cut_boxes=()) -> None:
+    def measure(self, mask: np.ndarray, voxel_size, *, cut_boxes=(),
+                teasar_const_nm: float = TEASAR_CONST_NM, compare_const_nm: float | None = None) -> None:
         """Cable length and morphology from the object's assembled mask. ``cut_boxes`` are the
-        voxel layers of the mask where the data stops (``edge_layers``)."""
-        self.morphology = measure_morphology(mask, voxel_size, cut_boxes=cut_boxes)
+        voxel layers of the mask where the data stops (``edge_layers``). With ``compare_const_nm``
+        the same mask is measured a second time at that TEASAR const (``compare``)."""
+        self.morphology = measure_morphology(mask, voxel_size, cut_boxes=cut_boxes, teasar_const_nm=teasar_const_nm)
         self.skeleton_length_um = self.morphology.length_nm / 1000.0
+        if compare_const_nm is not None:
+            self.compare = measure_morphology(mask, voxel_size, cut_boxes=cut_boxes, teasar_const_nm=compare_const_nm)
 
-    def row(self, voxel_size) -> dict:
+    def row(self, voxel_size, *, compare: bool = False) -> dict:
+        """The measurements.csv row; with ``compare`` the same row with the skeleton length and
+        morphology of the comparison TEASAR const."""
+        morphology = self.compare if compare else self.morphology
+        length_um = (None if morphology is None else morphology.length_nm / 1000.0) if compare \
+            else self.skeleton_length_um
         voxel_nm3 = voxel_size[0] * voxel_size[1] * voxel_size[2]
         region = {} if self.region_voxels is None else {
             REGION_VOXELS: self.region_voxels,
@@ -106,7 +118,7 @@ class StitchedObject:
         return {
             "object_id": self.object_id, "member_count": len(self.members), "tiles": ";".join(self.tiles),
             "voxel_count": self.voxel_count, "volume_um3": repr(self.voxel_count * voxel_nm3 / 1e9),
-            "skeleton_length_um": "" if self.skeleton_length_um is None else repr(self.skeleton_length_um),
+            "skeleton_length_um": "" if length_um is None else repr(length_um),
             "touches_edge": "true" if self.edge_faces else "false",
             "edge_faces": ";".join(f"{name}:{FACES[face]}" for _, face, name in sorted(self.edge_faces)),
             "skipped_reason": self.skipped_reason, "unresolved_contacts": self.unresolved_contacts,
@@ -114,7 +126,7 @@ class StitchedObject:
             **dict(zip(BBOX_FIELDS, self.box)),
             # Centroid: mean voxel index times the voxel size (voxel i is at i * size nm).
             **{f: repr(self.coord_sums[a] / self.voxel_count * voxel_size[a]) for a, f in enumerate(CENTER_FIELDS)},
-            **(self.morphology.row() if self.morphology is not None else EMPTY_ROW),
+            **(morphology.row() if morphology is not None else EMPTY_ROW),
             **region,
         }
 
@@ -280,17 +292,28 @@ class MeasureResult:
     unresolved: list[dict] = field(default_factory=list)   # rows for unresolved_candidates.csv
     label_boxes: list[dict] = field(default_factory=list)  # rows for label_boxes.csv
     run: dict = field(default_factory=dict)                 # measure_run.json
+    compare_rows: list[dict] | None = None                  # rows at the comparison TEASAR const
 
 
 def measure_objects(work, voxel_size_zyx, *, unproofread=None, max_crop_voxels: int = DEFAULT_MAX_CROP_VOXELS,
-                    region_only: bool = False, log=lambda message: None) -> MeasureResult:
+                    region_only: bool = False, teasar_const_nm: float = TEASAR_CONST_NM,
+                    compare_teasar_const_nm: float | None = None, log=lambda message: None) -> MeasureResult:
     """Measure every object, or with ``region_only`` only objects reaching into
-    the region (total ``region_voxels`` > 0; needs ``stitch_ids --regions``)."""
+    the region (total ``region_voxels`` > 0; needs ``stitch_ids --regions``).
+
+    With ``compare_teasar_const_nm`` every object is skeletonised a second time, from the
+    same assembled mask, at that TEASAR const; ``compare_rows`` then holds the rows for
+    ``compare_file_name``. Nothing else differs between the two."""
     work = Path(work)
     try:
         voxel_size = validate_voxel_size(voxel_size_zyx)
+        teasar_const_nm = validate_teasar_const(teasar_const_nm)
+        if compare_teasar_const_nm is not None:
+            compare_teasar_const_nm = validate_teasar_const(compare_teasar_const_nm)
     except MeasurementError as exc:
         raise StitchingError(str(exc)) from None
+    if compare_teasar_const_nm == teasar_const_nm:
+        raise StitchingError(f"--compare-teasar-const {compare_teasar_const_nm:g} is the const of the run itself")
     if max_crop_voxels < 1:
         raise StitchingError("--max-crop-voxels must be positive")
     inventory = build_inventory(load_tiles_csv(work))
@@ -385,7 +408,8 @@ def measure_objects(work, voxel_size_zyx, *, unproofread=None, max_crop_voxels: 
                     continue
                 mask = assemble_mask(window, parts)
                 _set_moments(obj, mask_moments(mask, window))
-                obj.measure(mask, voxel_size, cut_boxes=edge_layers(obj.edge_faces, by_name, window))
+                obj.measure(mask, voxel_size, cut_boxes=edge_layers(obj.edge_faces, by_name, window),
+                            teasar_const_nm=teasar_const_nm, compare_const_nm=compare_teasar_const_nm)
                 measured += 1
         log(f"tile {index}/{len(tiles)} {tile.name}: {len(summary['bboxes'])} label(s), "
             f"{measured} single-tile object(s) measured, {skipped} skipped (crop_limit) "
@@ -415,7 +439,8 @@ def measure_objects(work, voxel_size_zyx, *, unproofread=None, max_crop_voxels: 
             log(f"object {index}/{len(multi)} {obj.object_id}: {len(obj.tiles)} tiles, crop {size} "
                 f"= {box_voxels(window)} voxels > {max_crop_voxels}; skipped (crop_limit)")
             continue
-        obj.measure(mask, voxel_size, cut_boxes=edge_layers(obj.edge_faces, by_name, window))
+        obj.measure(mask, voxel_size, cut_boxes=edge_layers(obj.edge_faces, by_name, window),
+                    teasar_const_nm=teasar_const_nm, compare_const_nm=compare_teasar_const_nm)
         log(f"object {index}/{len(multi)} {obj.object_id}: {len(obj.members)} label(s) in {len(obj.tiles)} tiles, "
             f"crop {size}, {obj.skeleton_length_um:.4g} um in {time.monotonic() - t0:.1f}s")
 
@@ -437,10 +462,19 @@ def measure_objects(work, voxel_size_zyx, *, unproofread=None, max_crop_voxels: 
         "voxel_size_zyx_nm": list(voxel_size), "region_only": region_only, "max_crop_voxels": max_crop_voxels,
         "unproofread_tiles": [t.name for t in tiles if t.name in unproofread_names],
         "code_revision": code_revision(), "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "method_version": METHOD_VERSION,
+        "method_version": METHOD_VERSION, "teasar_const_nm": teasar_const_nm,
+        "compare_teasar_const_nm": compare_teasar_const_nm,
+        "compare_file": None if compare_teasar_const_nm is None else compare_file_name(compare_teasar_const_nm),
     }
+    compare_rows = None if compare_teasar_const_nm is None else [o.row(voxel_size, compare=True) for o in ordered]
     return MeasureResult(ordered, [o.row(voxel_size) for o in ordered], counts, fields, unresolved_rows,
-                         label_boxes, run)
+                         label_boxes, run, compare_rows)
+
+
+def compare_file_name(teasar_const_nm: float) -> str:
+    """The second measurements file of a run with ``--compare-teasar-const``: the same format
+    as measurements.csv, every object, skeleton and morphology at that const."""
+    return f"measurements_teasar{teasar_const_nm:g}.csv"
 
 
 def _touches_uncovered(volume, tile: Tile, lid: int, local_box, face: int, covered: np.ndarray, planes) -> bool:
@@ -459,11 +493,16 @@ def _touches_uncovered(volume, tile: Tile, lid: int, local_box, face: int, cover
 
 
 def run_measure(work, voxel_size_zyx, *, unproofread=None, max_crop_voxels: int = DEFAULT_MAX_CROP_VOXELS,
-                region_only: bool = False, log=lambda message: None, command: str = "") -> MeasureResult:
+                region_only: bool = False, teasar_const_nm: float = TEASAR_CONST_NM,
+                compare_teasar_const_nm: float | None = None,
+                log=lambda message: None, command: str = "") -> MeasureResult:
     result = measure_objects(work, voxel_size_zyx, unproofread=unproofread, max_crop_voxels=max_crop_voxels,
-                             region_only=region_only, log=log)
+                             region_only=region_only, teasar_const_nm=teasar_const_nm,
+                             compare_teasar_const_nm=compare_teasar_const_nm, log=log)
     work = Path(work)
     write_csv(work / "measurements.csv", result.fields, result.rows)
+    if result.compare_rows is not None:
+        write_csv(work / result.run["compare_file"], result.fields, result.compare_rows)
     write_csv(work / "unresolved_candidates.csv", UNRESOLVED_FIELDS, result.unresolved)
     write_csv(work / "label_boxes.csv", LABEL_BOXES_FIELDS, result.label_boxes)
     result.run["command"] = command
