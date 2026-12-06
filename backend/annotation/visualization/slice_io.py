@@ -164,6 +164,15 @@ def serialized_file_write(path: Path | str, *, shared: bool = False):
                     handle.fileno(),
                     _fcntl.LOCK_SH if shared else _fcntl.LOCK_EX,
                 )
+            from .. import label_batch_journal
+            if label_batch_journal.journal_path(target_path).exists():
+                # A worker exited mid-save. Drop the read lock before competing
+                # for exclusive recovery, then recheck in case another reader won.
+                if shared and _fcntl is not None:
+                    _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
+                    _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX)
+                if label_batch_journal.journal_path(target_path).exists():
+                    label_batch_journal.recover(target_path)
             held[target] = (1, shared)
             try:
                 yield
@@ -175,6 +184,28 @@ def serialized_file_write(path: Path | str, *, shared: bool = False):
 
 class SliceIOError(Exception):
     pass
+
+
+@contextmanager
+def read_committed_labels(path):
+    """Keep summary/mesh/readonly readers out of an in-flight batch without
+    creating working files from a public GET. Editor reads recover an orphan."""
+    if getattr(_held_locks, "paths", {}).get(str(path)):
+        yield
+        return
+    try:
+        handle = Path(f"{path}.write.lock").open("rb")
+    except FileNotFoundError:
+        # An untouched volume has no editor lock or batch to recover.
+        yield
+        return
+    from .. import label_batch_journal
+    with handle:
+        if _fcntl is not None:
+            _fcntl.flock(handle.fileno(), _fcntl.LOCK_SH)
+        if label_batch_journal.journal_path(path).exists():
+            raise SliceIOError("An interrupted save needs recovery. Reopen an editor slice.")
+        yield
 
 
 # --- path resolution --------------------------------------------------------

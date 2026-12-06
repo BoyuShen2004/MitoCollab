@@ -275,6 +275,12 @@ export const getLabelIds = (taskId: number, axis: Axis, index: number, signal?: 
     signal,
   );
 
+/** A label-layer write. `changed_label_ids` lists every id whose voxels the
+ * write changed on disk (absent from servers that predate it). */
+export interface LabelWriteResult extends LabelState {
+  changed_label_ids?: number[];
+}
+
 export const putLabelIds = (
   taskId: number,
   axis: Axis,
@@ -288,7 +294,7 @@ export const putLabelIds = (
    * with this origin instead of as hand-drawn Edited labels. */
   newLabelOrigins?: Record<number, "ai" | "tracking" | "split" | "watershed">,
 ) =>
-  api.put<LabelState>(`/tasks/${taskId}/label-ids/`, {
+  api.put<LabelWriteResult>(`/tasks/${taskId}/label-ids/`, {
     axis,
     index,
     shape,
@@ -298,6 +304,43 @@ export const putLabelIds = (
     expected_revision: expectedRevision,
     ...(newLabelOrigins ? { new_label_origins: newLabelOrigins } : {}),
   });
+
+export interface LabelSavePlane {
+  index: number;
+  runs: [number, number][];
+  roi_only: boolean;
+  /** As `putLabelIds`'s `newLabelOrigins`, for the new ids on this plane. */
+  new_label_origins?: Record<number, "ai" | "tracking" | "split" | "watershed">;
+}
+
+export const putLabelBatch = (
+  taskId: number, axis: Axis, shape: [number, number], slices: LabelSavePlane[],
+  origin: "manual" | "ai", expectedRevision: string,
+) => api.put<LabelWriteResult>(`/tasks/${taskId}/label-ids/`, {
+  axis, shape, slices, origin, expected_revision: expectedRevision,
+});
+
+/** Bound both the decoded backend working set and the JSON request size.
+ * A single unusually dense plane still uses the original single-plane PUT. */
+export function* labelSaveBatches<T extends LabelSavePlane>(
+  planes: Iterable<T>, pixelsPerPlane: number, hasRevision: boolean,
+): Generator<T[]> {
+  const maxCount = hasRevision
+    ? Math.max(1, Math.min(64, Math.floor(32 * 1024 * 1024 / pixelsPerPlane)))
+    : 1;
+  let group: T[] = [];
+  let runs = 0;
+  for (const plane of planes) {
+    if (group.length && (group.length >= maxCount || runs + plane.runs.length > 250_000)) {
+      yield group;
+      group = [];
+      runs = 0;
+    }
+    group.push(plane);
+    runs += plane.runs.length;
+  }
+  if (group.length) yield group;
+}
 
 /** Decode row-major RLE runs into a flat Int32Array of instance ids. */
 export function decodeRuns(runs: [number, number][], size: number): Int32Array {

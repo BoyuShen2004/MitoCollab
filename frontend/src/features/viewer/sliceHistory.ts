@@ -7,11 +7,15 @@
  * of another slice.
  *
  * Compound ops live on a global stack that stash/restore do not touch — they
- * must survive z-navigation and must not compete with the 160MB per-slice
- * parking budget (which previously dropped interpolate undos on large EM).
+ * survive z-navigation. Lossless compression and a separate byte budget keep
+ * long sessions bounded without competing with the per-slice parking budget.
  *
  * Entries are only recorded when pixels actually change.
  */
+
+import { compoundBytes, packCompoundEdits, unpackCompoundEdits, type PackedCompoundSliceEdit } from "./packedCompound";
+import type { CompoundSliceEdit } from "./packedCompound";
+export type { CompoundSliceEdit } from "./packedCompound";
 
 export const MAX_SLICE_UNDO = 20;
 export const MAX_HISTORY_BYTES = 160 * 1024 * 1024;
@@ -41,12 +45,6 @@ type SliceStacks = {
   redoClocks: number[];
 };
 
-export type CompoundSliceEdit = {
-  index: number;
-  before: Int32Array;
-  after: Int32Array;
-};
-
 export type UndoResult =
   | { kind: "slice"; raster: Int32Array; clock: number }
   | { kind: "compound"; slices: CompoundSliceEdit[]; clock: number };
@@ -60,8 +58,14 @@ export class SliceHistory {
   private baseline: Int32Array | null = null;
   private clock = 0;
 
-  private compoundUndo: { clock: number; slices: CompoundSliceEdit[] }[] = [];
-  private compoundRedo: { clock: number; slices: CompoundSliceEdit[] }[] = [];
+  private compoundUndo: { clock: number; slices: PackedCompoundSliceEdit[] }[] = [];
+  private compoundRedo: { clock: number; slices: PackedCompoundSliceEdit[] }[] = [];
+
+  constructor(private readonly compoundByteBudget = MAX_HISTORY_BYTES) {}
+
+  get compoundByteLength() {
+    return [...this.compoundUndo, ...this.compoundRedo].reduce((sum, entry) => sum + compoundBytes(entry.slices), 0);
+  }
 
   get undoCount() {
     return this.undoStack.length + this.compoundUndo.length;
@@ -157,7 +161,11 @@ export class SliceHistory {
    * Survives stash/restore so Undo stays available after jumping z.
    */
   recordCompound(edits: CompoundSliceEdit[]): boolean {
-    const slices = edits.filter((e) => !rastersEqual(e.before, e.after));
+    return this.recordPackedCompound(packCompoundEdits(edits));
+  }
+
+  /** Accept an immutable packed plan, also usable by Track's pending Reject. */
+  recordPackedCompound(slices: PackedCompoundSliceEdit[]): boolean {
     if (slices.length === 0) return false;
     this.clock += 1;
     this.compoundUndo.push({ clock: this.clock, slices });
@@ -165,6 +173,7 @@ export class SliceHistory {
     // A new global edit invalidates slice-local redo on the live stack.
     this.redoStack = [];
     this.redoClocks = [];
+    this.trimCompound();
     return true;
   }
 
@@ -189,7 +198,7 @@ export class SliceHistory {
     if (compoundClock > sliceClock) {
       const entry = this.compoundUndo.pop()!;
       this.compoundRedo.push(entry);
-      return { kind: "compound", slices: entry.slices, clock: entry.clock };
+      return { kind: "compound", slices: unpackCompoundEdits(entry.slices), clock: entry.clock };
     }
 
     const prev = this.undoStack.pop();
@@ -212,7 +221,7 @@ export class SliceHistory {
     if (compoundClock > sliceClock) {
       const entry = this.compoundRedo.pop()!;
       this.compoundUndo.push(entry);
-      return { kind: "compound", slices: entry.slices, clock: entry.clock };
+      return { kind: "compound", slices: unpackCompoundEdits(entry.slices), clock: entry.clock };
     }
 
     const next = this.redoStack.pop();
@@ -259,6 +268,35 @@ export class SliceHistory {
     while (this.byIndex.size > 1 && bytes() > MAX_HISTORY_BYTES) {
       const oldest = this.byIndex.keys().next().value as number;
       this.byIndex.delete(oldest);
+    }
+  }
+
+  private trimCompound() {
+    let bytes = this.compoundByteLength;
+    let cutoff = -1;
+    // Keep the latest operation undoable even if it alone exceeds the budget.
+    // This evicts history only, never pending edits or a Track review snapshot.
+    while (this.compoundUndo.length > 1 && bytes > this.compoundByteBudget) {
+      const oldest = this.compoundUndo.shift()!;
+      bytes -= compoundBytes(oldest.slices);
+      cutoff = oldest.clock;
+    }
+    if (cutoff < 0) return;
+    // Do not let a parked slice undo jump across an evicted global operation.
+    const prune = (rasters: Int32Array[], clocks: number[]) => {
+      let kept = 0;
+      for (let i = 0; i < clocks.length; i++) {
+        if (clocks[i] > cutoff) {
+          clocks[kept] = clocks[i]; rasters[kept] = rasters[i]; kept++;
+        }
+      }
+      clocks.length = kept; rasters.length = kept;
+    };
+    prune(this.undoStack, this.undoClocks);
+    prune(this.redoStack, this.redoClocks);
+    for (const stacks of this.byIndex.values()) {
+      prune(stacks.undo, stacks.undoClocks);
+      prune(stacks.redo, stacks.redoClocks);
     }
   }
 }

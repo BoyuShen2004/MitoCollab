@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import AnnotationCanvas from "./AnnotationCanvas";
+import * as activeLabel from "./annotate/activeLabel";
 
 /**
  * Picking a label with the **Select** tool must behave like clicking its row in
@@ -148,6 +149,22 @@ async function selectOnCanvas() {
 }
 
 describe("Select tool label picking", () => {
+  it("does not rescan rasters for the Track ID preview when Active changes", async () => {
+    mount();
+    await screen.findByTitle(/64 voxels/);
+    await act(async () => {});
+    const allocate = vi.spyOn(activeLabel, "nextFreshLabelId");
+    try {
+      fireEvent.change(screen.getByTitle("Active label id"), { target: { value: "6" } });
+      await act(async () => {});
+      expect(screen.getByTitle("Active label id")).toHaveProperty("value", "6");
+      expect(allocate).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => expect(allocate).toHaveBeenCalled());
+      expect(allocate.mock.calls.every(([input]) => input.planes.length === 0)).toBe(true);
+    } finally { allocate.mockRestore(); }
+  });
+
   beforeEach(() => {
     hoisted.fetchObjectUrl.mockReset().mockImplementation(async (path: string) => `blob:${path}`);
     hoisted.putLabelIds.mockReset().mockResolvedValue({ max_label_id: 7, next_label_id: 8 });

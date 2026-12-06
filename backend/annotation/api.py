@@ -1395,6 +1395,20 @@ class TaskLabelIdsView(APIView):
         # have tracked state are always marked EDITED regardless. See
         # set_label_slice_ids's docstring.
         origin = request.data.get("origin", "manual")
+        if "slices" in request.data:
+            from .label_batch import set_label_slice_batch
+
+            try:
+                result = set_label_slice_batch(
+                    task.volume, axis, request.data.get("shape") or (), request.data["slices"],
+                    origin=origin, expected_revision=request.data.get("expected_revision"),
+                )
+            except (LabelWriteConflict, VerifiedLabelConflict) as exc:
+                reason = "verified_label_locked" if isinstance(exc, VerifiedLabelConflict) else "write_conflict"
+                return Response({"detail": str(exc), "reason": reason, "index": getattr(exc, "index", None)}, status=409)
+            except (ValueError, TypeError, SliceIOError) as exc:
+                return Response({"detail": str(exc)}, status=400)
+            return Response(result)
         try:
             index = int(request.data.get("index"))
             shape = request.data["shape"]
@@ -1409,6 +1423,7 @@ class TaskLabelIdsView(APIView):
             )
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=400)
+        changed_ids: set[int] = set()
         try:
             max_id = set_label_slice_ids(
                 task.volume,
@@ -1420,6 +1435,7 @@ class TaskLabelIdsView(APIView):
                 roi_only=request_roi_only(request.data.get("roi_only")),
                 expected_revision=str(request.data.get("expected_revision") or ""),
                 new_label_origins=new_label_origins,
+                changed_ids_out=changed_ids,
             )
         except (LabelWriteConflict, VerifiedLabelConflict) as exc:
             reason = (
@@ -1438,6 +1454,9 @@ class TaskLabelIdsView(APIView):
             "max_label_id": max_id,
             "next_label_id": max_id + 1,
             "revision": _working_label_revision(resolve_path(working_label_rel_path(task.volume))),
+            # Ids whose voxels this write actually changed on disk (old vs new
+            # plane), so the editor rebuilds only the 3D meshes that went stale.
+            "changed_label_ids": sorted(changed_ids),
         })
 
 

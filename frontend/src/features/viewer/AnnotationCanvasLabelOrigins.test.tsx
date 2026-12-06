@@ -12,6 +12,7 @@ import AnnotationCanvas from "./AnnotationCanvas";
 const harness = vi.hoisted(() => ({
   fetchObjectUrl: vi.fn(),
   putLabelIds: vi.fn(),
+  putLabelBatch: vi.fn(),
   runSplitComponents: vi.fn(),
   runWatershed: vi.fn(),
   predictMaskFromBox: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock("../../api/viewer", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../api/viewer")>()),
   fetchObjectUrl: harness.fetchObjectUrl,
   putLabelIds: harness.putLabelIds,
+  putLabelBatch: harness.putLabelBatch,
   runSplitComponents: harness.runSplitComponents,
   runWatershed: harness.runWatershed,
   predictMaskFromBox: harness.predictMaskFromBox,
@@ -163,6 +165,7 @@ describe("tool-created labels are saved with their origin", () => {
     window.localStorage.clear();
     harness.fetchObjectUrl.mockReset().mockImplementation(async (p: string) => `blob:${p}`);
     harness.putLabelIds.mockReset().mockResolvedValue({ max_label_id: 9, next_label_id: 10 });
+    harness.putLabelBatch.mockReset().mockResolvedValue({ max_label_id: 9, next_label_id: 10, revision: "r2" });
     const plan = {
       target_label: 5,
       new_label_ids: [9],
@@ -277,5 +280,36 @@ describe("tool-created labels are saved with their origin", () => {
     clickPixel(6, 1);
     await save();
     expect(sentOrigins()).toEqual([undefined]);
+  });
+
+  it("sends each plane's origins when a multi-plane result is saved as one batch", async () => {
+    // With a working revision, several pending planes go out in one batch PUT.
+    api.getLabelIds.mockResolvedValue({
+      shape: [H, W] as [number, number],
+      runs: storedRuns(),
+      revision: "r1",
+    });
+    harness.runSplitComponents.mockResolvedValue({
+      target_label: 5,
+      new_label_ids: [9],
+      bbox: [0, 2, 0, H, 0, W],
+      axis: "z",
+      components_kept: 2,
+      voxels_cleared: 0,
+      slices: [0, 1].map((index) => ({
+        index, shape: [H, W], before_runs: storedRuns(), runs: plannedRuns(),
+      })),
+    });
+    mount();
+    await ready();
+    await runSplitOn5();
+    await act(async () => screen.getByRole("button", { name: "Save" }).click());
+    await waitFor(() => expect(harness.putLabelBatch).toHaveBeenCalledTimes(1));
+    expect(harness.putLabelIds).not.toHaveBeenCalled();
+    const planes = harness.putLabelBatch.mock.calls[0][3] as { index: number; new_label_origins?: unknown }[];
+    expect(planes.map((plane) => [plane.index, plane.new_label_origins])).toEqual([
+      [0, { 9: "split" }],
+      [1, { 9: "split" }],
+    ]);
   });
 });

@@ -13,6 +13,8 @@ from pathlib import Path
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
+from .frontend_static import VITE_HASHED_ASSET_PATTERN, frontend_static_settings  # noqa: F401
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -162,6 +164,9 @@ MIDDLEWARE = [
     # its static assets too, not just for API routes.
     "core.canonical_host.CanonicalHostRedirectMiddleware",
     "core.observability.RequestObservabilityMiddleware",
+    # Gzip JSON API responses only (label-ids RLE, labels-summary); images and
+    # binary chunks pass through untouched. See core/compression.py.
+    "core.compression.JsonGZipMiddleware",
     # Serves the built frontend (frontend/dist) and STATIC_ROOT directly from
     # the WSGI process — no-op in dev since neither directory exists there.
     "whitenoise.middleware.WhiteNoiseMiddleware",
@@ -340,15 +345,12 @@ MEDIA_ROOT = BASE_DIR / "media"
 TEST_RUNNER = "config.test_runner.IsolatedDataRootRunner"
 
 # Production: `npm run build --prefix frontend` (see config/urls.py's SPA
-# catch-all). Vite's default absolute asset paths (/assets/...) need to be
-# served from the URL root, which is what WHITENOISE_ROOT is for. Absent in
-# dev (no frontend/dist there), so this is a no-op on a normal dev checkout.
+# catch-all). WhiteNoise serves frontend/dist from the URL root; absent in dev
+# (no frontend/dist there), so this is a no-op on a normal dev checkout. The
+# values (zero max-age, immutable hashed /assets/*) live in
+# config/frontend_static.py so they can be tested.
 FRONTEND_DIST = BASE_DIR.parent / "frontend" / "dist"
-if FRONTEND_DIST.exists():
-    WHITENOISE_ROOT = FRONTEND_DIST
-    # Hashed Vite filenames already cache-bust; keep age low so CDN/browsers
-    # pick up new deploys quickly during active iteration.
-    WHITENOISE_MAX_AGE = 0
+globals().update(frontend_static_settings(FRONTEND_DIST))
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
@@ -421,6 +423,10 @@ MITO_SAM2_CHECKPOINT = os.getenv(
 )
 MITO_SAM2_CONFIG = os.getenv("MITO_SAM2_CONFIG", "configs/sam2.1/sam2.1_hiera_l.yaml")
 MITO_SAM2_CUDA_DEVICE = int(os.getenv("MITO_SAM2_CUDA_DEVICE", "0"))
+# CUDA autocast dtype for SAM 2: "auto" uses bf16 only where the GPU has
+# native bf16 (compute capability >= 8) and fp16 on older cards (V100,
+# RTX 2080 Ti), where bf16 is emulated and slow. "bf16"/"fp16" force one.
+MITO_SAM2_AUTOCAST_DTYPE = os.getenv("MITO_SAM2_AUTOCAST_DTYPE", "auto")
 
 # The interactive AI-mask tools (Point Mask / Box Mask / Boundary — see
 # backend/annotation/cellable_port/) run on the SAM 2 checkpoint configured

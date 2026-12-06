@@ -50,6 +50,19 @@ def _serialized_volume_write(function):
     return guarded
 
 
+def _committed_volume_read(function):
+    from functools import wraps
+
+    @wraps(function)
+    def guarded(volume, *args, **kwargs):
+        from .label_paths import working_label_rel_path
+        from .visualization.slice_io import read_committed_labels, resolve_path
+
+        with read_committed_labels(resolve_path(working_label_rel_path(volume))):
+            return function(volume, *args, **kwargs)
+    return guarded
+
+
 def _serialized_task_volume_write(function):
     """Task-shaped counterpart to :func:`_serialized_volume_write`."""
     from functools import wraps
@@ -2765,6 +2778,7 @@ def _visible_label_path(volume):
     return None
 
 
+@_committed_volume_read
 def get_label_slice_ids_readonly(volume, axis: str, index: int) -> dict:
     import numpy as np
 
@@ -2834,11 +2848,61 @@ def parse_new_label_origins(raw) -> dict:
     return parsed
 
 
+def _record_edited_labels(store, touched_ids, origin, axis, index, sl, *,
+                          old_sl=None, new_label_origins=None):
+    """Update lifecycle metadata for the ids one plane write touched.
+
+    ``new_label_origins`` (``{id: LabelOrigin}``, see
+    ``parse_new_label_origins``) names the tool that made a brand-new id; such
+    an id — unknown to the store and absent from ``old_sl`` — registers as
+    Proposed with that origin. A later plane of the same tool result leaves an
+    id that is still Proposed with that origin alone.
+    """
+    import numpy as np
+    from .cellable_port.label_state import LabelOrigin, LabelState
+    from .visualization.slice_io import encode_label_rle
+
+    ai_origin = LabelOrigin.AI if origin == "ai" else LabelOrigin.MANUAL
+    tool_origins = new_label_origins or {}
+    for label_id in touched_ids:
+        tool = tool_origins.get(int(label_id))
+        if str(label_id) in store:
+            meta = store.get(label_id)
+            if (
+                tool is not None
+                and meta.state == LabelState.PROPOSED
+                and meta.origin == tool
+            ):
+                continue  # another plane of the same tool result
+            store.mark_edited(label_id, default_origin=ai_origin)
+        elif tool is not None and old_sl is not None and not np.any(old_sl == label_id):
+            snapshot = {}
+            if tool == LabelOrigin.AI:
+                snapshot = {
+                    "snapshot_z": int(index) if axis == "z" else None,
+                    "snapshot_shape": tuple(sl.shape),
+                    "snapshot_rle": encode_label_rle((sl == label_id).astype(np.int32)),
+                }
+            store.create_proposed(label_id, tool, **snapshot)
+        elif origin == "ai":
+            footprint = (sl == label_id).astype(np.int32)
+            store.create_proposed(
+                label_id,
+                LabelOrigin.AI,
+                snapshot_z=int(index) if axis == "z" else None,
+                snapshot_shape=tuple(sl.shape),
+                snapshot_rle=encode_label_rle(footprint),
+            )
+        else:
+            store.get_or_create(label_id, origin=LabelOrigin.MANUAL)
+
+
 @_serialized_volume_write
 def set_label_slice_ids(
     volume, axis: str, index: int, shape, runs, *, origin: str = "manual",
     roi_only: bool = False, expected_revision: str = "",
     new_label_origins: dict | None = None,
+    changed_ids_out: set[int] | None = None,
 ) -> int:
     """Write one label slice's raw instance ids (from the editor) and persist.
 
@@ -2878,8 +2942,7 @@ def set_label_slice_ids(
     """
     import numpy as np
 
-    from .cellable_port.label_state import LabelOrigin
-    from .visualization.slice_io import AXES, _open_volume, decode_label_rle, encode_label_rle, resolve_path
+    from .visualization.slice_io import AXES, _open_volume, decode_label_rle, resolve_path
 
     if not volume.image_location:
         raise ValueError("Volume has no image.")
@@ -2931,6 +2994,14 @@ def set_label_slice_ids(
     _assert_verified_labels_unchanged(volume, old_sl, sl)
     _write_axis_slice(mm, axis, idx, sl)
     mm.flush()
+    # mmap writes on some filesystems can retain the previous mtime, which is
+    # the edit revision checked above. Advance it under the same write lock.
+    if mtime_ns_before is not None and not np.array_equal(old_sl, sl):
+        import os
+        import time
+        stat = owned_path.stat()
+        if stat.st_mtime_ns <= mtime_ns_before:
+            os.utime(owned_path, ns=(stat.st_atime_ns, max(time.time_ns(), mtime_ns_before + 1)))
 
     # Keep the Labels "All" summary current *without* rescanning the volume.
     # The summary is a sum over per-slice statistics, so a z write only has to
@@ -2957,43 +3028,16 @@ def set_label_slice_ids(
     changed = old_sl != sl
     if changed.any():
         touched_ids = (set(np.unique(old_sl[changed]).tolist()) | set(np.unique(sl[changed]).tolist())) - {0}
+        if changed_ids_out is not None:
+            # Every id whose voxels this write changed (gained or lost), so a
+            # client can refresh exactly the 3D meshes that went stale.
+            changed_ids_out.update(int(label_id) for label_id in touched_ids)
         if touched_ids:
-            from .cellable_port.label_state import LabelState
-
             store, meta_path = _load_label_metadata_store(volume)
-            ai_origin = LabelOrigin.AI if origin == "ai" else LabelOrigin.MANUAL
-            tool_origins = new_label_origins or {}
-            for label_id in touched_ids:
-                tool = tool_origins.get(int(label_id))
-                if str(label_id) in store:
-                    meta = store.get(label_id)
-                    if (
-                        tool is not None
-                        and meta.state == LabelState.PROPOSED
-                        and meta.origin == tool
-                    ):
-                        continue  # another plane of the same tool result
-                    store.mark_edited(label_id, default_origin=ai_origin)
-                elif tool is not None and not np.any(old_sl == label_id):
-                    snapshot = {}
-                    if tool == LabelOrigin.AI:
-                        snapshot = {
-                            "snapshot_z": int(index) if axis == "z" else None,
-                            "snapshot_shape": tuple(shape),
-                            "snapshot_rle": encode_label_rle((sl == label_id).astype(np.int32)),
-                        }
-                    store.create_proposed(label_id, tool, **snapshot)
-                elif origin == "ai":
-                    footprint = (sl == label_id).astype(np.int32)
-                    store.create_proposed(
-                        label_id,
-                        LabelOrigin.AI,
-                        snapshot_z=int(index) if axis == "z" else None,
-                        snapshot_shape=tuple(shape),
-                        snapshot_rle=encode_label_rle(footprint),
-                    )
-                else:
-                    store.get_or_create(label_id, origin=LabelOrigin.MANUAL)
+            _record_edited_labels(
+                store, touched_ids, origin, axis, index, sl,
+                old_sl=old_sl, new_label_origins=new_label_origins,
+            )
 
             # Delete/Merge plans commit through these ordinary slice writes.
             # Drop lifecycle ownership when the last voxel of an id is gone;
@@ -3012,6 +3056,7 @@ def set_label_slice_ids(
     return max_id
 
 
+@_committed_volume_read
 def get_label_max_id(volume) -> int:
     """Highest instance id currently in the volume's *working* label copy, or 0.
 
@@ -3033,6 +3078,7 @@ def get_label_max_id(volume) -> int:
     return label_max_id(path, arr)
 
 
+@_committed_volume_read
 def get_label_max_id_readonly(volume) -> int:
     from .visualization.slice_io import _open_volume, label_max_id
 
@@ -3531,9 +3577,17 @@ def _load_label_crop(reader: _LazyPlanLabels, bbox):
             f"the bounded tool limit is {limit:,}. Place seeds on a smaller "
             "object or narrow the crop/ROI before retrying."
         )
-    crop = np.empty(crop_shape, dtype=np.int32)
-    for z in range(z1, z2):
-        crop[z - z1] = reader.read_axis("z", z)[y1:y2, x1:x2]
+    if reader.source is None:
+        crop = np.zeros(crop_shape, dtype=np.int32)
+    else:
+        crop = np.array(reader.source[z1:z2, y1:y2, x1:x2], dtype=np.int32, copy=True)
+    for index, plane in reader.pending.items():
+        if reader.axis == "z" and z1 <= index < z2:
+            crop[index - z1] = plane[y1:y2, x1:x2]
+        elif reader.axis == "y" and y1 <= index < y2:
+            crop[:, index - y1] = plane[z1:z2, x1:x2]
+        elif reader.axis == "x" and x1 <= index < x2:
+            crop[:, :, index - x1] = plane[z1:z2, y1:y2]
     return crop
 
 
@@ -4242,6 +4296,7 @@ def run_merge_labels_task(
 
 # --- Labels panel ("All" scope) + 3D labels preview -------------------------
 
+@_committed_volume_read
 def get_labels_summary(volume, *, readonly: bool = False) -> dict:
     """Per-instance-id voxel count + first/last z + lifecycle state across
     the volume's whole *working* label copy — backs the Labels panel's
@@ -4453,6 +4508,7 @@ def reset_working_labels_to_registered(task: AnnotationTask) -> dict:
     }
 
 
+@_committed_volume_read
 def get_region_label_ids(volume, *, readonly: bool = False) -> dict:
     """Instance ids that touch this volume's ROI **anywhere in z**.
 
@@ -4569,6 +4625,7 @@ def _working_label_path_for_read(volume):
     return resolve_path(working_label_rel_path(volume))
 
 
+@_committed_volume_read
 def get_labels_3d_preview(
     volume, label_ids: list[int], *, readonly: bool = False
 ) -> dict:
@@ -4582,6 +4639,7 @@ def get_labels_3d_preview(
     return labels_3d_preview(path, label_ids)
 
 
+@_committed_volume_read
 def get_labels_3d_mesh(
     volume, label_ids: list[int], *, readonly: bool = False
 ) -> dict:

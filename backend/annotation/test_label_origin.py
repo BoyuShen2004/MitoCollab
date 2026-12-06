@@ -139,3 +139,38 @@ class LabelOriginTests(TestCase):
         self._put(1, 17, origins={"17": "ai", "99": "split"})
         self.assertEqual(self._state(17), ("proposed", "ai"))
         self.assertIsNone(self._row(99))
+
+    # A Save with several pending planes goes out as one batch PUT
+    # (``slices``); each plane carries the origins of the new ids on it.
+    def _batch(self, planes, expect=200):
+        revision = self.client_.get(
+            f"/api/tasks/{self.task.id}/label-ids/?axis=z&index=0"
+        ).json()["revision"]
+        slices = []
+        for z, label_id, origins in planes:
+            arr = self._plane(z)
+            arr[0:4, 0:4] = label_id
+            plane = {"index": z, "runs": encode_label_rle(arr), "roi_only": False}
+            if origins is not None:
+                plane["new_label_origins"] = origins
+            slices.append(plane)
+        res = self.client_.put(
+            f"/api/tasks/{self.task.id}/label-ids/",
+            {"axis": "z", "shape": [SHAPE[1], SHAPE[2]], "slices": slices,
+             "origin": "manual", "expected_revision": revision},
+            format="json",
+        )
+        self.assertEqual(res.status_code, expect, res.content)
+        return res
+
+    def test_batch_save_registers_tool_origins_per_plane(self):
+        self._batch([(z, 21, {"21": "tracking"}) for z in (0, 1, 2)])
+        self.assertEqual(self._state(21), ("proposed", "tracking"))
+
+    def test_batch_save_without_origins_is_still_edited_manual(self):
+        self._batch([(0, 22, None), (1, 22, None)])
+        self.assertEqual(self._state(22), ("edited", "manual"))
+
+    def test_batch_save_rejects_malformed_origins_before_writing(self):
+        self._batch([(0, 23, {"23": "ai"}), (1, 23, {"23": "magic"})], expect=400)
+        self.assertIsNone(self._row(23))

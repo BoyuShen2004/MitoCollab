@@ -203,16 +203,18 @@ def label_summary(path) -> dict:
     path_str = str(path)
     if not path.exists():
         return {"labels": [], "bboxes": {}}
-    mtime_ns = path.stat().st_mtime_ns
+    stat = path.stat()
+    identity = (stat.st_dev, stat.st_ino, stat.st_size)
+    mtime_ns = stat.st_mtime_ns
     entry = _summary_cache.get(path_str)
-    if entry is not None and entry["mtime_ns"] == mtime_ns:
+    if entry is not None and entry["mtime_ns"] == mtime_ns and entry["identity"] == identity:
         if entry["derived"] is None:
             entry["derived"] = _derive_summary(entry["stats"])
         return entry["derived"]
 
     stats = _scan_stats(open_label_volume_readonly(path))
     derived = _derive_summary(stats)
-    _summary_cache[path_str] = {"mtime_ns": mtime_ns, "stats": stats, "derived": derived}
+    _summary_cache[path_str] = {"mtime_ns": mtime_ns, "identity": identity, "stats": stats, "derived": derived}
     return derived
 
 
@@ -230,26 +232,35 @@ def update_summary_for_slice(path, z: int, new_slice: np.ndarray, *, mtime_ns_be
     there is what keeps this safe under more than one writer — the loser just
     pays for a rescan.
     """
+    return update_summary_for_slices(path, [(z, new_slice)], mtime_ns_before=mtime_ns_before)
+
+
+def update_summary_for_slices(path, planes, *, mtime_ns_before: int) -> bool:
+    """Update every changed plane against the same pre-commit cache revision."""
     path_str = str(path)
     entry = _summary_cache.get(path_str)
     if entry is None or entry["mtime_ns"] != mtime_ns_before:
         return False
     try:
-        mtime_ns_after = path.stat().st_mtime_ns
+        stat = path.stat()
+        mtime_ns_after = stat.st_mtime_ns
+        if entry["identity"] != (stat.st_dev, stat.st_ino, stat.st_size):
+            return False
     except OSError:
         _summary_cache.pop(path_str, None)
         return False
 
     stats = entry["stats"]
-    fresh = _slice_stats(np.asarray(new_slice))
-    for lid in list(stats):
-        per_z = stats[lid]
-        if z in per_z and lid not in fresh:
-            del per_z[z]
-            if not per_z:
-                del stats[lid]
-    for lid, value in fresh.items():
-        stats.setdefault(lid, {})[z] = value
+    for z, new_slice in planes:
+        fresh = _slice_stats(np.asarray(new_slice))
+        for lid in list(stats):
+            per_z = stats[lid]
+            if z in per_z and lid not in fresh:
+                del per_z[z]
+                if not per_z:
+                    del stats[lid]
+        for lid, value in fresh.items():
+            stats.setdefault(lid, {})[z] = value
 
     entry["mtime_ns"] = mtime_ns_after
     entry["derived"] = None
@@ -265,8 +276,10 @@ def forget_summary(path) -> None:
 
 def prime_empty_summary(path) -> None:
     """Cache a newly-created, known-empty working label without scanning it."""
+    stat = path.stat()
     _summary_cache[str(path)] = {
-        "mtime_ns": path.stat().st_mtime_ns,
+        "mtime_ns": stat.st_mtime_ns,
+        "identity": (stat.st_dev, stat.st_ino, stat.st_size),
         "stats": {},
         "derived": {"labels": [], "bboxes": {}},
     }

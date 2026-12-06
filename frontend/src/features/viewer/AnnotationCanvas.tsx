@@ -13,6 +13,8 @@ import {
   planDeleteLabel,
   getTrackingPrompts,
   putLabelIds,
+  putLabelBatch,
+  labelSaveBatches,
   putTrackingPrompt,
   replaceTrackingPrompts,
   resetWorkingLabels,
@@ -123,6 +125,8 @@ import { PendingSliceBuffer } from "./pendingSliceBuffer";
 import { RevisionedFetch } from "./revisionedFetch";
 import { labelIdsForCache } from "./workingLabelRevision";
 import { SliceHistory, type CompoundSliceEdit } from "./sliceHistory";
+import { WarmScheduler } from "./warmAhead";
+import { packCompoundEdits, unpackCompoundEdits, type PackedCompoundSliceEdit } from "./packedCompound";
 import { stageIntersectsViewport as canvasStageIntersectsViewport } from "./canvasRecovery";
 import type { Axis } from "../../api/viewer";
 import {
@@ -197,6 +201,8 @@ const SLICE_RUNS_CACHE_MAX = 128;
 const SIDE_PANEL_DEFAULT = 320;
 const SIDE_PANEL_MIN = 180;
 const SIDE_PANEL_MAX = 520;
+/** Label-PUT statuses the server returns before touching the layer on disk. */
+const PRE_WRITE_REFUSALS: ReadonlySet<number> = new Set([401, 403, 409]);
 const SIDE_RAIL_W = 14;
 const clampSidePanel = (w: number) =>
   Math.max(SIDE_PANEL_MIN, Math.min(SIDE_PANEL_MAX, Math.round(w)));
@@ -959,6 +965,8 @@ export default function AnnotationCanvas({
   const [pinned3D, setPinned3D] = useState<Set<number>>(
     () => new Set(initialSoloId != null && initialSoloId > 0 ? [initialSoloId] : []),
   );
+  const pinned3DRef = useRef(pinned3D);
+  pinned3DRef.current = pinned3D;
   /** A Solo-only pin is temporary. Remember it so walking through labels does
    * not grow the pin set (and GPU/server work) for the rest of the session. */
   const autoPinnedSoloRef = useRef<number | null>(null);
@@ -998,7 +1006,7 @@ export default function AnnotationCanvas({
    * plus the compound Reject restores. Cleared by Confirm and Reject alike. */
   const trackPreviewUndoRef = useRef<{
     parentIds: number[];
-    edits: CompoundSliceEdit[];
+    edits: PackedCompoundSliceEdit[];
     /** Ids the propagation created, so Reject can drop their tool origin. */
     trackedIds?: number[];
   } | null>(null);
@@ -1108,7 +1116,7 @@ export default function AnnotationCanvas({
   }, [labelState.data]);
   /** The compound most recently written by `applyPendingToolPlan` — Track's
    * Reject restores its `before` planes. */
-  const lastAppliedPlanRef = useRef<CompoundSliceEdit[] | null>(null);
+  const lastAppliedPlanRef = useRef<PackedCompoundSliceEdit[] | null>(null);
   const drawingRef = useRef(false);
   const lastPointRef = useRef<[number, number] | null>(null);
   const nextIdRef = useRef(1);
@@ -1709,6 +1717,9 @@ export default function AnnotationCanvas({
    * on unmount (see the prefetch effect for why not per navigation). */
   const prefetchAbortRef = useRef<AbortController>(new AbortController());
   const prefetchGenerationRef = useRef(0);
+  /** Single-flight SAM 2 warm queue (see warmAhead.ts). Created per mount so
+   * StrictMode's mount/unmount/mount never reuses a disposed scheduler. */
+  const warmSchedulerRef = useRef<WarmScheduler | null>(null);
   const scrubDirectionRef = useRef<1 | -1>(1);
   const previousScrubIndexRef = useRef(index);
 
@@ -2327,20 +2338,36 @@ export default function AnnotationCanvas({
   // tool is active, *or* when switching into one on the current slice —
   // fire-and-forget, same ~100ms coalescing as the slice load above so
   // scrubbing quickly doesn't fire a warm request per intermediate index.
-  // Also opportunistically warms the two neighboring slices —
-  // best-effort only, failures ignored, aborted the same way on cleanup.
+  // Requests go through a single-flight scheduler: at most one warm per page
+  // in flight (each holds a server request thread and an abort does not stop
+  // the server's encode), the newest settled slice wins, and after it answers
+  // only the neighbour in the direction of travel is pre-warmed.
+  useEffect(() => {
+    const scheduler = new WarmScheduler(warmEmbedding);
+    warmSchedulerRef.current = scheduler;
+    return () => {
+      scheduler.dispose();
+      if (warmSchedulerRef.current === scheduler) warmSchedulerRef.current = null;
+    };
+  }, []);
+
   useEffect(() => {
     const trackAiTool = trackPromptTool === "box" || trackPromptTool === "point";
     if ((!AI_PREVIEW_TOOLS.includes(paintTool) && !trackAiTool) || !meta.data) return;
-    const controller = new AbortController();
     const timer = setTimeout(() => {
-      warmEmbedding(taskId, axis, index, controller.signal).catch(() => {});
-      if (index > 0) warmEmbedding(taskId, axis, index - 1, controller.signal).catch(() => {});
-      if (index < axisLen - 1) warmEmbedding(taskId, axis, index + 1, controller.signal).catch(() => {});
+      warmSchedulerRef.current?.request({ taskId, axis, index, axisLen });
     }, 100);
     return () => {
       clearTimeout(timer);
-      controller.abort();
+      // A hover ROI warm debounced for the old slice/tool must not fire
+      // after this and displace the new slice's request.
+      if (roiWarmTimerRef.current) {
+        clearTimeout(roiWarmTimerRef.current);
+        roiWarmTimerRef.current = null;
+      }
+      // Drop a not-yet-started target; the in-flight one is left to finish
+      // so the next request never overlaps it on the server.
+      warmSchedulerRef.current?.cancelPending();
     };
   }, [taskId, index, axis, paintTool, trackPromptTool, axisLen, meta.data]);
 
@@ -2382,7 +2409,7 @@ export default function AnnotationCanvas({
   /** Reload a coherent server baseline after a real concurrent-write 409 and
    * keep only this tab's non-overlapping voxel edits pending on top of it. */
   const recoverPendingAfterConflict = useCallback(async (saveAxis: Axis) => {
-    const targets = pendingSlicesRef.current.snapshots().map(({ index }) => index);
+    const targets = pendingSlicesRef.current.readSnapshots().map(({ index }) => index);
     if (targets.length === 0) return { reapplied: 0, conflicts: 0, remaining: 0 };
 
     let loaded: { index: number; response: LabelIdsResponse }[] | null = null;
@@ -2512,7 +2539,7 @@ export default function AnnotationCanvas({
       // Snapshots are immutable, so a stroke made while the request is in
       // flight gets a newer revision and stays pending for the next Save
       // rather than being acknowledged by this one.
-      const snapshots = pendingSlicesRef.current.snapshots();
+      const snapshots = pendingSlicesRef.current.readSnapshots();
       // Saving with Region only on still protects everything outside the ROI
       // on disk — that guard is unchanged. What must not happen is doing it
       // silently now that those edits are visible: the annotator can see the
@@ -2540,6 +2567,11 @@ export default function AnnotationCanvas({
           return false;
         }
       }
+      // Ids the server reports as changed by this save's successful writes
+      // (old vs new plane on disk). Collected per PUT so a save that fails
+      // part-way still refreshes the meshes its earlier layers changed.
+      const changedOnServer = new Set<number>();
+      let changeUnknown = false;
       const operation = (async () => {
         setStatus("saving");
         let rejectedSliceIndex: number | null = null;
@@ -2550,49 +2582,60 @@ export default function AnnotationCanvas({
             [...labelOriginsRef.current.active()].filter(([id]) => isNewToServer(id)),
           );
           const sentOriginIds = new Set<number>();
-          for (const snapshot of snapshots) {
-            rejectedSliceIndex = snapshot.index;
-            // Write what the annotator was shown: with Region only off and
-            // "Empty voxels only" selected, an outside edit that landed on an
-            // existing label was presented as that label, so that is what gets
-            // committed. Identity for every plane with no outside edits.
-            const committed =
-              outsideEditsRef.current.peek(snapshot.index)?.project(snapshot.ids, {
-                regionOnly: roiOnlyRef.current,
-                overwriteMode: regionOverwriteModeRef.current,
+          function* encodedPlanes() {
+            for (const snapshot of snapshots) {
+              // Write what the annotator was shown: with Region only off and
+              // "Empty voxels only" selected, an outside edit that landed on an
+              // existing label was presented as that label, so that is what gets
+              // committed. Identity for every plane with no outside edits.
+              const committed = outsideEditsRef.current.peek(snapshot.index)?.project(snapshot.ids, {
+                regionOnly: roiOnlyRef.current, overwriteMode: regionOverwriteModeRef.current,
               }) ?? snapshot.ids;
-            const preservePlannedOutside = roiPlanSaveSlicesRef.current.has(snapshot.index);
-            const runs = encodeRuns(committed as unknown as Uint32Array);
-            const planeOrigins = originsPresentIn(toolOrigins, committed);
-            const res = await putLabelIds(
-              taskId,
-              saveAxis,
-              snapshot.index,
-              [h, w],
-              runs,
-              origin,
-              roiOnlyRef.current && !preservePlannedOutside,
-              workingLabelRevisionRef.current,
-              planeOrigins,
-            );
-            for (const id of Object.keys(planeOrigins ?? {})) sentOriginIds.add(Number(id));
-            if (res.revision) workingLabelRevisionRef.current = res.revision;
-            if (
-              pendingSlicesRef.current.acknowledge(
-                snapshot.index,
-                snapshot.revision,
-              )
-            ) {
-              // This plane is on disk (or, under Region only, its outside part
-              // was deliberately left off it). Either way those pixels are no
-              // longer pending, so its sparse overwrite baseline goes too.
-              outsideEditsRef.current.delete(snapshot.index);
-              roiPlanSaveSlicesRef.current.delete(snapshot.index);
+              yield {
+                index: snapshot.index, revision: snapshot.revision,
+                runs: encodeRuns(committed as unknown as Uint32Array),
+                roi_only: roiOnlyRef.current && !roiPlanSaveSlicesRef.current.has(snapshot.index),
+                new_label_origins: originsPresentIn(toolOrigins, committed),
+              };
             }
-            // What the server now holds for this plane differs from what we
-            // cached before the write (and every plane of the other two axes
-            // cuts through it — see `invalidateSliceLabelCache`).
-            invalidateSliceLabelCache(snapshot.index, saveAxis);
+          }
+          let revision = workingLabelRevisionRef.current;
+          for (const batch of labelSaveBatches(encodedPlanes(), h * w, !!revision)) {
+            const first = batch[0];
+            rejectedSliceIndex = batch.length === 1 ? first.index : null;
+            const res = batch.length === 1
+              ? await putLabelIds(taskId, saveAxis, first.index, [h, w], first.runs, origin, first.roi_only, revision,
+                first.new_label_origins)
+              : await putLabelBatch(taskId, saveAxis, [h, w],
+                batch.map(({ index, runs, roi_only, new_label_origins }) => ({
+                  index, runs, roi_only, ...(new_label_origins ? { new_label_origins } : {}),
+                })), origin, revision);
+            for (const plane of batch) {
+              for (const id of Object.keys(plane.new_label_origins ?? {})) sentOriginIds.add(Number(id));
+            }
+            if (res.revision) {
+              revision = res.revision;
+              workingLabelRevisionRef.current = revision;
+            }
+            if (Array.isArray(res.changed_label_ids)) {
+              for (const id of res.changed_label_ids) changedOnServer.add(id);
+            } else {
+              changeUnknown = true; // an older server: refresh as before
+            }
+            for (const plane of batch) {
+              // A stroke made while awaiting this response has a newer revision.
+              if (pendingSlicesRef.current.acknowledge(plane.index, plane.revision)) {
+                // This plane is on disk (or, under Region only, its outside part
+                // was deliberately left off it). Either way those pixels are no
+                // longer pending, so its sparse overwrite baseline goes too.
+                outsideEditsRef.current.delete(plane.index);
+                roiPlanSaveSlicesRef.current.delete(plane.index);
+              }
+              // What the server now holds for this plane differs from what we
+              // cached before the write (and every plane of the other two axes
+              // cuts through it — see `invalidateSliceLabelCache`).
+              invalidateSliceLabelCache(plane.index, saveAxis);
+            }
             nextId = res.next_label_id;
           }
 
@@ -2609,15 +2652,22 @@ export default function AnnotationCanvas({
           setStatus(remaining > 0 ? "dirty" : "saved");
           refreshInstances();
           setLabelsSummaryToken((v) => v + 1);
-          // Only pinned ids are requested by Labels3DPanel. An empty pin set
-          // makes this a no-op there, while an open 3D view immediately tracks
-          // the working draft revision that this Save just committed.
-          setLabels3DRefreshKey((v) => v + 1);
           return remaining === 0;
         } catch (error) {
+          // Only auth refusals and write conflicts are rejected before the
+          // layer is written. Anything else (network, 5xx, and a 400 the
+          // server raises after flushing geometry, e.g. a metadata OSError)
+          // may have changed disk, so do not trust the collected ids alone.
+          if (!(error instanceof ApiError && PRE_WRITE_REFUSALS.has(error.status))) {
+            changeUnknown = true;
+          }
           const reason = error instanceof ApiError && error.data && typeof error.data === "object"
             ? (error.data as { reason?: unknown }).reason
             : null;
+          if (error instanceof ApiError && reason === "verified_label_locked") {
+            const index = (error.data as { index?: number }).index;
+            if (typeof index === "number" && Number.isInteger(index)) rejectedSliceIndex = index;
+          }
           if (
             error instanceof ApiError
             && error.status === 409
@@ -2688,6 +2738,13 @@ export default function AnnotationCanvas({
           return false;
         } finally {
           saveInFlightRef.current = null;
+          // Only pinned ids are requested by Labels3DPanel, so a save that
+          // changed none of them leaves every mesh unchanged. Rebuilding
+          // anyway re-fetched and re-meshed (0.3–1.4 MB, main thread) on every
+          // Save, autosave and Verify flush, freezing clicks for a moment.
+          if (changeUnknown || [...changedOnServer].some((id) => pinned3DRef.current.has(id))) {
+            setLabels3DRefreshKey((v) => v + 1);
+          }
         }
       })();
       saveInFlightRef.current = operation;
@@ -2718,7 +2775,7 @@ export default function AnnotationCanvas({
       // here avoids an error popup every 30 seconds.
       if (trackPreviewUndoRef.current) return;
       if (roiOnlyRef.current) {
-        const hasUnsafeOutside = pendingSlicesRef.current.snapshots().some(
+        const hasUnsafeOutside = pendingSlicesRef.current.readSnapshots().some(
           (snapshot) =>
             !roiPlanSaveSlicesRef.current.has(snapshot.index)
             && (outsideEditsRef.current.peek(snapshot.index)?.pendingCount(snapshot.ids) ?? 0) > 0,
@@ -3924,7 +3981,7 @@ export default function AnnotationCanvas({
 
   const pendingToolSlices = useCallback((): PendingToolSlice[] => {
     const [h, w] = shapeRef.current;
-    return pendingSlicesRef.current.snapshots().map((snapshot) => ({
+    return pendingSlicesRef.current.readSnapshots().map((snapshot) => ({
       index: snapshot.index,
       shape: [h, w],
       runs: encodeRuns(snapshot.ids as unknown as Uint32Array),
@@ -3981,6 +4038,8 @@ export default function AnnotationCanvas({
       requireBefore?: boolean;
       /** New ids this plan creates and the tool that made them. */
       origins?: [number, ToolLabelOrigin][];
+      /** Keep the applied planes for Track's Confirm/Reject review. */
+      retainForTrackReview?: boolean;
     } = {},
   ): Promise<boolean> => {
     if (plannedAxis !== axisRef.current || idsIndexRef.current !== indexRef.current) return false;
@@ -4041,7 +4100,8 @@ export default function AnnotationCanvas({
       for (const value of after) if (value > maxLabel) maxLabel = value;
       if (sliceOffset % 2 === 1) await yieldToMainThread();
     }
-    if (!historyRef.current.recordCompound(compound)) return false;
+    const packed = packCompoundEdits(compound);
+    if (!historyRef.current.recordPackedCompound(packed)) return false;
     if (options.origins?.length) {
       labelOriginsRef.current.record(
         historyRef.current.lastClock,
@@ -4051,7 +4111,7 @@ export default function AnnotationCanvas({
     // What was applied, kept so Track's Reject can restore it exactly. The
     // plan is only in the pending buffer (never on disk), so undoing it is a
     // client-side operation, not a server snapshot restore.
-    lastAppliedPlanRef.current = compound;
+    lastAppliedPlanRef.current = options.retainForTrackReview ? packed : null;
     writeCompoundEdits(compound, liveIndex, maxLabel);
     return true;
   }, [isNewToServer, labelRunsFor, sliceRegionUrl, writeCompoundEdits]);
@@ -4474,7 +4534,8 @@ export default function AnnotationCanvas({
           if (roiWarmTimerRef.current) clearTimeout(roiWarmTimerRef.current);
           roiWarmTimerRef.current = setTimeout(() => {
             lastRoiWarmRef.current = roiKey;
-            warmEmbedding(taskId, axis, index, undefined, [pt[1], pt[0]]).catch(() => {});
+            // Same single-flight queue as the slice-settle warm.
+            warmSchedulerRef.current?.request({ taskId, axis, index, axisLen, point: [pt[1], pt[0]] });
           }, 120);
         }
       }
@@ -4531,6 +4592,7 @@ export default function AnnotationCanvas({
       paintTool,
       axis,
       index,
+      axisLen,
       taskId,
       strokeTo,
       renderCursorOverlay,
@@ -4862,9 +4924,8 @@ export default function AnnotationCanvas({
    * so clicking New twice without painting keeps returning the same id. */
   const allocateFreshLabelId = useCallback(() => {
     const planes: (Int32Array | null)[] = [idsRef.current];
-    for (const ids of pendingSlicesRef.current.values()) planes.push(ids);
     const next = nextFreshLabelId({
-      summaryIds: labelsSummaryRows.map((row) => row.id),
+      summaryIds: [...labelsSummaryRows.map((row) => row.id), ...pendingSlicesRef.current.labelIds()],
       trackParentIds: trackingPrompts.map((prompt) => prompt.parent_id),
       planes,
     });
@@ -4876,16 +4937,15 @@ export default function AnnotationCanvas({
     return next;
   }, [labelsSummaryRows, trackingPrompts]);
 
-  /** Preview of what Add-to-queue / New will mint — same rule as Select → New. */
+  /** Preview uses the geometry-maintained ID indexes, never full rasters in render.
+   * Explicit New/Add still validates the live buffer in allocateFreshLabelId. */
   const nextTrackQueueClassId = useMemo(() => {
-    const planes: (Int32Array | null)[] = [idsRef.current];
-    for (const ids of pendingSlicesRef.current.values()) planes.push(ids);
     return nextFreshLabelId({
-      summaryIds: labelsSummaryRows.map((row) => row.id),
+      summaryIds: [...labelsSummaryRows.map((row) => row.id), ...instances, ...pendingSlicesRef.current.labelIds()],
       trackParentIds: trackingPrompts.map((prompt) => prompt.parent_id),
-      planes,
+      planes: [],
     });
-  }, [labelsSummaryRows, trackingPrompts, dirty, labelsSummaryToken, activeId]);
+  }, [labelsSummaryRows, trackingPrompts, instances, dirty, labelsSummaryToken]);
 
   const queueActiveTrackingPrompt = useCallback(async () => {
     // Same mint as Select → New: the queued class is always a fresh id, and
@@ -5001,6 +5061,7 @@ export default function AnnotationCanvas({
       )];
       if (!(await applyPendingToolPlan(result.axis, result.slices, {
         origins: trackedIds.map((id) => [id, "tracking"]),
+        retainForTrackReview: true,
       }))) {
         throw new Error("Track result became stale before it could be applied.");
       }
@@ -5015,6 +5076,7 @@ export default function AnnotationCanvas({
         edits: lastAppliedPlanRef.current ?? [],
         trackedIds,
       };
+      lastAppliedPlanRef.current = null;
       setTrackingPrompts((items) => items.map((item) =>
         parentIds.includes(item.parent_id) ? { ...item, status: "pending" } : item
       ));
@@ -5308,7 +5370,7 @@ export default function AnnotationCanvas({
     const preview = trackPreviewUndoRef.current;
     const parentIds = preview?.parentIds ?? trackingPendingReview?.parent_ids ?? [];
     if (action === "reject" && preview?.edits.length) {
-      const inverse = preview.edits.map((edit) => ({
+      const inverse = unpackCompoundEdits(preview.edits).map((edit) => ({
         index: edit.index,
         before: edit.after,
         after: edit.before,
