@@ -15,6 +15,7 @@ from unittest import skipUnless
 
 import numpy as np
 import scipy.ndimage as ndi
+from django.core.management import CommandError
 from django.test import SimpleTestCase
 from scipy.spatial import cKDTree
 
@@ -213,13 +214,14 @@ class SmoothedLengthTests(SimpleTestCase):
     def test_method_version_names_the_parameters(self):
         from annotation.morphology import METHOD_VERSION, SMOOTH_PASSES, SMOOTH_WINDOW_NM
 
-        self.assertTrue(METHOD_VERSION.startswith("morphology/5 "))
+        self.assertTrue(METHOD_VERSION.startswith("morphology/6 "))
         self.assertIn(f"{SMOOTH_WINDOW_NM:g} nm x {SMOOTH_PASSES}", METHOD_VERSION)
         self.assertIn("tortuosity: smoothed longest path / end-to-end", METHOD_VERSION)
         self.assertIn("short_object: smoothed length < 1.5 x largest width", METHOD_VERSION)
         self.assertIn("ends carried to the surface along the local axis from 2 radii in by following "
                       "cross-section centres round bends, not at data edges, short unbranched objects along "
-                      "their centre curve without tortuosity", METHOD_VERSION)
+                      "their centre curve;", METHOD_VERSION)
+        self.assertIn("objects on an array face skeletonised inside a 1-voxel margin", METHOD_VERSION)
 
     def test_short_object_flags_round_objects_only(self):
         ball = measure_morphology(sphere(), VOXEL)
@@ -274,10 +276,11 @@ class EndCapTests(SimpleTestCase):
                 planes = int(mask.any(axis=(1, 2)).sum())
                 self.assertAlmostEqual(m.length_smoothed_nm, planes * VOXEL[0], delta=1.0)
                 self.assertAlmostEqual(m.length_smoothed_nm, tip_to_tip, delta=VOXEL[0] + 1.0)
-                # Measured along its centre curve: said so in length_method, and no tortuosity.
+                # Measured along its centre curve: said so in length_method. Straight, so the
+                # curve is its own chord.
                 self.assertEqual((m.length_method, m.row()["length_method"]), ("centre_curve", "centre_curve"))
-                self.assertIsNone(m.tortuosity)
-                self.assertEqual(m.row()["tortuosity"], "")
+                self.assertAlmostEqual(m.tortuosity, 1.0, places=6)
+                self.assertEqual(m.row()["tortuosity"], repr(m.tortuosity))
                 self.assertAlmostEqual(m.end_to_end_nm, m.length_smoothed_nm, places=6)
                 self.assertAlmostEqual(m.longest_path_smoothed_nm, m.length_smoothed_nm, places=6)
 
@@ -289,7 +292,8 @@ class EndCapTests(SimpleTestCase):
         self.assertEqual(measure_morphology(straight_capsule((0, 0, 1), 800.0, 100.0), VOXEL).length_method, "skeleton")
         # A sphere is a line (its diameter); a branched object never is; nothing without a skeleton.
         ball = measure_morphology(sphere(), VOXEL)
-        self.assertEqual((ball.length_method, ball.tortuosity), ("centre_curve", None))
+        self.assertEqual(ball.length_method, "centre_curve")
+        self.assertAlmostEqual(ball.tortuosity, 1.0, delta=0.02)
         self.assertAlmostEqual(ball.length_smoothed_nm, 600.0, delta=VOXEL[0])
         self.assertEqual(measure_morphology(y_shape(), VOXEL).length_method, "skeleton")
         self.assertEqual((Morphology().length_method, Morphology().row()["length_method"]), (None, ""))
@@ -308,8 +312,12 @@ class EndCapTests(SimpleTestCase):
                 true = centre_length + 2 * radius
                 self.assertEqual(m.length_method, method)
                 self.assertAlmostEqual(m.length_smoothed_nm, true, delta=0.04 * true)
-                # The two tips are a chord apart, clearly less than the path.
+                # The two tips are a chord apart, clearly less than the path; tortuosity says so
+                # on both methods (the centreline's arc over its chord is 1.11).
                 self.assertLess(m.end_to_end_nm, 0.97 * m.length_smoothed_nm)
+                self.assertEqual(m.tortuosity, m.longest_path_smoothed_nm / m.end_to_end_nm)
+                self.assertGreater(m.tortuosity, 1.03)
+                self.assertLess(m.tortuosity, 1.2)
 
     def test_short_object_cut_off_at_the_data_edge_stays_on_the_skeleton(self):
         # Short enough for the centre curve, but one end is where the data stops: nothing moved.
@@ -369,6 +377,138 @@ class EndCapTests(SimpleTestCase):
         self.assertEqual(outer_face_layers((0, 18, 152, 248, 562, 600), volume, window),
                          [(0, 1, 0, 100, 0, 40), (0, 20, 0, 100, 39, 40)])
         self.assertEqual(outer_face_layers((2, 18, 152, 248, 562, 598), volume, window), [])
+
+
+class ArrayFaceTests(SimpleTestCase):
+    """An object on a face of its array is cut off where the data stops; kimimaro's border
+    handling must not leave part of it without a skeleton."""
+
+    def half_capsule(self):
+        """A capsule 900 nm long along X lying against the +Z face of its array: the upper half
+        is cut away. Each half of its length is within the 500 nm invalidation of the other."""
+        mask = capsule_x(length=self.STRAIGHT)
+        return mask[:mask.shape[0] // 2 + 1]
+
+    STRAIGHT = 660.0
+
+    def skeleton(self, mask, pad):
+        from unittest import mock
+
+        from annotation import measurements
+
+        with mock.patch.object(measurements, "BORDER_PAD", pad):
+            s = skeletonize_mask(mask, VOXEL)
+        vertices, edges = np.asarray(s.vertices, float), np.asarray(s.edges, np.int64).reshape(-1, 2)
+        return vertices, edges, float(np.linalg.norm(vertices[edges[:, 0]] - vertices[edges[:, 1]], axis=1).sum())
+
+    def test_touches_array_face(self):
+        from annotation.measurements import touches_array_face
+
+        mask = np.zeros((5, 6, 7), bool)
+        mask[2, 3, 3] = True
+        self.assertFalse(touches_array_face(mask))
+        for index in ((0, 3, 3), (4, 3, 3), (2, 0, 3), (2, 5, 3), (2, 3, 0), (2, 3, 6)):
+            with self.subTest(index):
+                face = mask.copy()
+                face[index] = True
+                self.assertTrue(touches_array_face(face))
+
+    def test_object_lying_on_a_face_is_covered_end_to_end(self):
+        mask = self.half_capsule()
+        self.assertTrue(mask[-1].any())
+        tip_to_tip = self.STRAIGHT + 2 * RADIUS
+        vertices, _, cable = self.skeleton(mask, 1)
+        extent = vertices[:, 2].max() - vertices[:, 2].min()
+        self.assertGreater(extent, 0.9 * tip_to_tip)
+        # In the array's own coordinates, inside the object.
+        index = np.rint(vertices / np.array(VOXEL)).astype(int)
+        self.assertTrue((index >= 0).all() and (index < mask.shape).all())
+        self.assertTrue(mask[tuple(index.T)].all())
+        # What kimimaro's border handling did with it: rooted on the face in mid-body, the
+        # skeleton reached one end only.
+        old_vertices, _, old_cable = self.skeleton(mask, 0)
+        self.assertLess(old_vertices[:, 2].max() - old_vertices[:, 2].min(), 0.75 * extent)
+        self.assertLess(old_cable, 0.75 * cable)
+        m = measure_morphology(mask, VOXEL)
+        self.assertEqual(m.length_nm, skeleton_length_nm(mask, VOXEL))
+        self.assertGreater(m.length_nm, 0.9 * tip_to_tip)
+
+    def test_object_touching_no_face_is_skeletonised_exactly_as_before(self):
+        mask = capsule_x()
+        new, new_edges, _ = self.skeleton(mask, 1)
+        old, old_edges, _ = self.skeleton(mask, 0)
+        np.testing.assert_array_equal(new, old)
+        np.testing.assert_array_equal(new_edges, old_edges)
+
+
+def tube_with_arm(arm_nm, radius=80.0, main_nm=2000.0):
+    """A straight tube along X with one side arm along Y; ``arm_nm`` is from the main axis to the arm's tip."""
+    start = np.array([11.0, 3.0, 5.0])
+    main = np.linspace(start, start + np.array([0.0, 0.0, main_nm]), 2000)
+    middle = start + np.array([0.0, 0.0, main_nm / 2])
+    arm = np.linspace(middle, middle + np.array([0.0, arm_nm - radius, 0.0]), 800)
+    return tube(np.vstack([main, arm]), radius)
+
+
+class TeasarConstTests(StitchRunMixin, SimpleTestCase):
+    """--teasar-const is a trial option: the default is the lab's 500 nm and gives the same numbers."""
+
+    def test_default_is_the_labs_value(self):
+        from annotation.measurements import TEASAR_CONST_NM
+
+        mask = capsule_x()
+        self.assertEqual(TEASAR_CONST_NM, 500.0)
+        self.assertEqual(measure_morphology(mask, VOXEL), measure_morphology(mask, VOXEL, teasar_const_nm=500.0))
+        self.assertEqual(skeleton_length_nm(mask, VOXEL), measure_morphology(mask, VOXEL).length_nm)
+
+    def test_lower_const_finds_a_shorter_side_arm(self):
+        # 450 nm from axis to tip at radius 80: lost at 500 (needs about const + radius), found at 300.
+        mask = tube_with_arm(450.0)
+        lab, trial = measure_morphology(mask, VOXEL), measure_morphology(mask, VOXEL, teasar_const_nm=300.0)
+        self.assertEqual((lab.branch_points, lab.endpoints), (0, 2))
+        self.assertEqual((trial.branch_points, trial.endpoints), (1, 3))
+        true = 2000.0 + 2 * 80.0 + 450.0
+        self.assertLess(lab.length_smoothed_nm, 0.88 * true)
+        self.assertAlmostEqual(trial.length_smoothed_nm, true, delta=0.04 * true)
+        # An unbranched object does not change.
+        self.assertEqual(measure_morphology(capsule_x(), VOXEL, teasar_const_nm=300.0).length_nm,
+                         measure_morphology(capsule_x(), VOXEL).length_nm)
+
+    def test_invalid_values_are_refused(self):
+        from annotation.measurements import MeasurementError
+
+        for bad in (0, -5, float("nan"), "x"):
+            with self.subTest(bad), self.assertRaises(MeasurementError):
+                measure_morphology(capsule_x(), VOXEL, teasar_const_nm=bad)
+
+    def test_stitch_measure_records_the_value(self):
+        mask = region_cylinder((16, 40, 128), 2, 100.0, margin=4)
+        tiles_dir = self.make_dir()
+        write_mask_tiles(tiles_dir, SEAM_TILES_X, mask)
+        work = self.stitch(tiles_dir, decide_all("yes"))
+        err = self.call("stitch_measure", "--work", str(work), "--voxel-size-zyx", "30", "8", "8")
+        self.assertIn("TEASAR const used: 500 nm\n", err)
+        run = json.loads((work / "measure_run.json").read_text())
+        self.assertEqual(run["teasar_const_nm"], 500.0)
+        self.assertNotIn("--teasar-const", run["command"])
+        default_rows = read_rows(work / "measurements.csv")
+        err = self.call("stitch_measure", "--work", str(work), "--voxel-size-zyx", "30", "8", "8",
+                        "--teasar-const", "300")
+        self.assertIn("TEASAR const used: 300 nm (not the lab's 500 nm)", err)
+        run = json.loads((work / "measure_run.json").read_text())
+        self.assertEqual(run["teasar_const_nm"], 300.0)
+        self.assertIn("--teasar-const 300", run["command"])
+        self.assertEqual(read_rows(work / "measurements.csv"), default_rows)     # unbranched: same numbers
+        with self.assertRaisesMessage(CommandError, "TEASAR const must be a positive number of nm"):
+            self.call("stitch_measure", "--work", str(work), "--voxel-size-zyx", "30", "8", "8", "--teasar-const", "0")
+
+    def test_readme_says_so_only_when_it_differs(self):
+        default = "\n".join(stitching_deliver.readme_length_lines("Crop sentence.", 1000))
+        self.assertNotIn("This run used TEASAR const", default)
+        self.assertEqual(default, "\n".join(stitching_deliver.readme_length_lines("Crop sentence.", 1000, 500.0)))
+        trial = "\n".join(stitching_deliver.readme_length_lines("Crop sentence.", 1000, 300.0))
+        self.assertIn("**This run used TEASAR const 300 nm instead of the lab's 500 nm.**", trial)
+        self.assertIn("not comparable", trial)
 
 
 class WidthTests(SimpleTestCase):
@@ -580,6 +720,41 @@ class SeamSplitTests(StitchRunMixin, SimpleTestCase):
         self.assertEqual({f: row[f] for f in MORPHOLOGY_FIELDS}, expected.row())
         self.assertNotEqual(expected.row(), measure_morphology(mask[crop], VOXEL).row())
 
+    def test_object_cut_at_a_tile_face_with_no_neighbour(self):
+        # The missing-slab case: tiles at z 0-16 (two, split in X) and z 32-48, nothing at
+        # z 16-32. A body lying flat against the +z face of the two lower tiles is cut there
+        # (edge faces on both tiles) but its crop runs two voxels into the empty slab, so it
+        # touches no face of its array: no padding is needed, kimimaro's border handling never
+        # sees it, and the skeleton runs its whole length. It is the unsplit crop's skeleton.
+        from annotation.measurements import touches_array_face
+
+        names = (*SEAM_TILES_X, "32-48_0-40_0-64_s")
+        shape = (48, 40, 128)
+        z, y, x = grid_nm(shape)
+        centre_z, centre_y = 15 * VOXEL[0], (shape[1] - 1) / 2 * VOXEL[1] + 3.0
+        mask = ((z - centre_z) ** 2 + (y - centre_y) ** 2 <= 100.0 ** 2) & (x >= 4 * VOXEL[2]) & (x < 124 * VOXEL[2])
+        mask[16:] = False                      # cut at the face: the slab above has no tile
+        tiles_dir = self.make_dir()
+        write_mask_tiles(tiles_dir, names, mask)
+        work = self.stitch(tiles_dir, decide_all("yes"))
+        self.call("stitch_measure", "--work", str(work), "--voxel-size-zyx", "30", "8", "8")
+        (row,) = read_rows(work / "measurements.csv")
+        self.assertEqual((row["member_count"], row["touches_edge"]), ("2", "true"))
+        self.assertEqual(row["edge_faces"], f"{names[0]}:+z;{names[1]}:+z")
+        box = ndi.find_objects(mask.astype(np.uint8))[0]
+        crop = tuple(slice(max(0, s.start - CROP_PAD), min(n, s.stop + CROP_PAD)) for s, n in zip(box, shape))
+        self.assertEqual(crop[0].stop, 18)     # into the missing slab
+        self.assertFalse(touches_array_face(mask[crop]))
+        top = 16 - crop[0].start               # the cut layer, in crop coordinates
+        layers = [(top - 1, top, -crop[1].start, 40 - crop[1].start, -crop[2].start, 64 - crop[2].start),
+                  (top - 1, top, -crop[1].start, 40 - crop[1].start, 64 - crop[2].start, 128 - crop[2].start)]
+        expected = measure_morphology(mask[crop], VOXEL, cut_boxes=layers)
+        self.assertEqual({f: row[f] for f in MORPHOLOGY_FIELDS}, expected.row())
+        self.assertEqual(row["skeleton_length_um"], repr(expected.length_nm / 1000.0))
+        # Covered end to end: the body is 120 voxels (960 nm) long in X.
+        vertices = np.asarray(skeletonize_mask(mask[crop], VOXEL).vertices, float)
+        self.assertGreater(vertices[:, 2].max() - vertices[:, 2].min(), 0.9 * 960.0)
+
     def test_unmerged_halves_differ_from_the_whole(self):
         mask = region_cylinder((16, 40, 128), 2, 100.0, margin=4)
         tiles_dir = self.make_dir()
@@ -657,7 +832,7 @@ class DeliveryColumnTests(SimpleTestCase):
         self.assertIn("**Ends.**", text)
         self.assertIn("**Skeleton or centre curve (`length_method`).**", text)
         self.assertIn("less path is left between them than 100 nm or the largest radius", text)
-        self.assertIn("`tortuosity` is left empty", text)
+        self.assertIn("`tortuosity` their ratio", text)
         self.assertIn("is not extended", text)
         self.assertIn("Euclidean distance", text)
 
@@ -689,5 +864,8 @@ class MeasureVolumeMorphologyTests(SimpleTestCase):
         self.assertIn(f"- Method version: `{METHOD_VERSION}`.", (result.out / "README.md").read_text())
         self.assertEqual(result.run["method_version"], METHOD_VERSION)
         self.assertIn(f"method: {METHOD_VERSION}", logs)
+        self.assertEqual(result.run["teasar_const_nm"], 500.0)
+        self.assertIn("TEASAR const used: 500 nm", logs)
+        self.assertNotIn("This run used TEASAR const", (result.out / "README.md").read_text())
         # The resolution used is always reported (the metadata here is wrong on purpose).
         self.assertTrue(any("voxel size" in line for line in logs))
