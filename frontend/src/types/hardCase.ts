@@ -42,6 +42,16 @@ export interface HardCase {
   can_edit_note: boolean;
   can_comment: boolean;
   message_count: number;
+  /** Detail endpoint only: does `label_id` in the current working version still
+   * look like the object the case was raised on? `unknown` for cases recorded
+   * before the fingerprint existed (never checked). */
+  object_check?: HardCaseObjectCheck;
+}
+
+export interface HardCaseObjectCheck {
+  status: "unchanged" | "missing" | "changed" | "unknown";
+  /** Sentence to show, or "" when there is nothing to say. */
+  message: string;
 }
 
 export interface HardCaseMessage {

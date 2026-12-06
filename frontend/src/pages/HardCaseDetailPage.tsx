@@ -160,6 +160,7 @@ export default function HardCaseDetailPage() {
 
       <ViewerShell
         embedded
+        notice={hardCase.object_check?.message || null}
         topbar={
           axisControls ? (
             <>

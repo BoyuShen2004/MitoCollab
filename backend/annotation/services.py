@@ -4634,6 +4634,8 @@ def create_hard_case(
     view_y: int | None = None,
     view_x: int | None = None,
     view_axis: str = "",
+    label_voxel_count: int | None = None,
+    label_bbox: list[int] | None = None,
 ) -> HardCase:
     """Record ``label_id`` on ``task`` as a hard case for the whole project.
 
@@ -4662,8 +4664,67 @@ def create_hard_case(
         view_x=view_x,
         view_axis=axis,
         created_by=user,
+        label_voxel_count=label_voxel_count,
+        label_bbox=list(label_bbox) if label_bbox is not None else None,
     )
     return case
+
+
+# A hard case remembers its object's voxel count and bounding box; on open the
+# object counts as changed when the count moved by more than this fraction or
+# the box no longer overlaps the recorded one.
+HARD_CASE_CHANGE_THRESHOLD = 0.2
+HARD_CASE_MISSING_MESSAGE = "This object no longer exists in the working version."
+HARD_CASE_CHANGED_MESSAGE = "This object has changed since the case was raised."
+
+
+def label_fingerprint(volume, label_id: int) -> tuple[int, list[int]] | None:
+    """``(voxel_count, [z1, z2, y1, y2, x1, x2])`` of ``label_id`` in the
+    volume's visible label (working copy, else official), or ``None`` when the
+    id has no voxels. Read only; reuses the cached ``label_summary`` scan."""
+    from .cellable_port.labels_3d import label_summary
+
+    path = _visible_label_path(volume)
+    if path is None:
+        return None
+    summary = label_summary(path)
+    label_id = int(label_id)
+    count = next(
+        (int(row["voxel_count"]) for row in summary["labels"] if int(row["id"]) == label_id),
+        0,
+    )
+    bbox = summary.get("bboxes", {}).get(label_id)
+    if count <= 0 or bbox is None:
+        return None
+    return count, [int(v) for v in bbox]
+
+
+def _boxes_overlap(a, b) -> bool:
+    return all(a[i] < b[i + 1] and b[i] < a[i + 1] for i in (0, 2, 4))
+
+
+def hard_case_object_check(case: HardCase) -> dict:
+    """Compare a case's recorded object with what its label id holds now.
+
+    ``status`` is ``unknown`` (nothing recorded: the case predates the
+    fields), ``missing``, ``changed`` or ``unchanged``; ``message`` is the
+    sentence the case page shows, empty when there is nothing to say.
+    """
+    if case.label_voxel_count is None or not case.label_bbox:
+        return {"status": "unknown", "message": ""}
+    try:
+        current = label_fingerprint(case.volume, case.label_id)
+    except Exception:  # an unreadable file must not break the case page
+        logger.warning("hard case %s: object check failed", case.pk, exc_info=True)
+        return {"status": "unknown", "message": ""}
+    if current is None:
+        return {"status": "missing", "message": HARD_CASE_MISSING_MESSAGE}
+    count, bbox = current
+    recorded = case.label_voxel_count
+    moved = abs(count - recorded) / max(recorded, 1) > HARD_CASE_CHANGE_THRESHOLD
+    if moved or not _boxes_overlap(bbox, case.label_bbox):
+        return {"status": "changed", "message": HARD_CASE_CHANGED_MESSAGE}
+    return {"status": "unchanged", "message": ""}
 
 
 def get_public_hard_case(token: str) -> HardCase | None:

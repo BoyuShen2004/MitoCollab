@@ -362,6 +362,14 @@ class HardCase(models.Model):
     view_y = models.PositiveIntegerField(null=True, blank=True)
     view_x = models.PositiveIntegerField(null=True, blank=True)
     view_axis = models.CharField(max_length=1, blank=True, default="")
+    # What the object looked like when the case was raised, so the case page
+    # can tell when ``label_id`` has since been deleted, merged, split or
+    # renumbered (see ``services.hard_case_object_check``). Null on cases
+    # recorded before these existed; those are simply not checked.
+    label_voxel_count = models.PositiveBigIntegerField(null=True, blank=True)
+    # ``[z1, z2, y1, y2, x1, x2]``, exclusive upper bounds — the convention of
+    # ``cellable_port.labels_3d.label_summary``.
+    label_bbox = models.JSONField(null=True, blank=True)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,

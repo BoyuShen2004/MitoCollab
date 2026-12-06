@@ -57,6 +57,8 @@ from .services import (
     get_labels_3d_mesh,
     get_labels_3d_preview,
     get_labels_summary,
+    hard_case_object_check,
+    label_fingerprint,
     get_region_label_ids,
     reset_working_labels_to_registered,
     get_visualization_state,
@@ -2213,12 +2215,20 @@ class HardCaseCreateView(APIView):
                 {"detail": "Hard-case notes must be 1,000 characters or fewer."},
                 status=400,
             )
+        # Remember what the object looked like, so the case page can tell
+        # when a later merge/split/delete left the id pointing elsewhere.
+        try:
+            fingerprint = label_fingerprint(task.volume, label_id)
+        except Exception:
+            fingerprint = None
         try:
             case = create_hard_case(
                 task=task,
                 user=request.user,
                 label_id=label_id,
                 note=note,
+                label_voxel_count=fingerprint[0] if fingerprint else None,
+                label_bbox=fingerprint[1] if fingerprint else None,
                 **(
                     {
                         "view_z": view["z"],
@@ -2302,7 +2312,10 @@ class HardCaseDetailView(APIView):
                 {"detail": "You do not have access to this hard case."},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        return Response(HardCaseSerializer(case, context={"request": request}).data)
+        data = HardCaseSerializer(case, context={"request": request}).data
+        # Detail only: the check reads the label file, too costly per list row.
+        data["object_check"] = hard_case_object_check(case)
+        return Response(data)
 
 
 class HardCaseStatusView(APIView):
