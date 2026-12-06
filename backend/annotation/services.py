@@ -828,6 +828,11 @@ def submit_inapp_annotation(
             submission.label_file.save(
                 f"online-snapshot-{submission.pk}.tif", File(handle), save=True
             )
+        # Lifecycle state lives beside the *working* mask; freeze it with the
+        # snapshot so review shows Verified/Edited as they were handed over.
+        from .submission_snapshot import freeze_lifecycle_state
+
+        freeze_lifecycle_state(submission)
         _supersede_submissions(
             task, keep=submission, source=SubmissionSource.INAPP
         )

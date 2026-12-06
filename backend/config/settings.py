@@ -171,6 +171,8 @@ MIDDLEWARE = [
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "core.maintenance.MaintenanceWriteFreezeMiddleware",
+    # Submitted snapshots are read-only: refuse any task write naming one.
+    "annotation.submission_snapshot.SubmissionSnapshotWriteGuardMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]

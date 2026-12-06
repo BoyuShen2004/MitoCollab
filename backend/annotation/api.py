@@ -1313,6 +1313,17 @@ class TaskTrackReviewView(APIView):
         return Response(result)
 
 
+def _review_snapshot(request, task):
+    """``(submission, None)`` for ``?submission=<id>``, ``(None, None)`` without
+    it, or ``(None, error_response)``. See ``annotation/submission_snapshot.py``."""
+    from .submission_snapshot import SnapshotUnavailable, requested_submission
+
+    try:
+        return requested_submission(request, task), None
+    except SnapshotUnavailable as exc:
+        return None, Response({"detail": exc.detail}, status=exc.status)
+
+
 class TaskLabelStateView(APIView):
     """Editor bootstrap info: the next free instance id for this task's volume."""
 
@@ -1324,8 +1335,16 @@ class TaskLabelStateView(APIView):
             return Response(
                 {"detail": "You do not have access to this task."}, status=403
             )
+        submission, error = _review_snapshot(request, task)
+        if error is not None:
+            return error
         try:
-            max_id = get_label_max_id(task.volume)
+            if submission is not None:
+                from .submission_snapshot import snapshot_label_max_id
+
+                max_id = snapshot_label_max_id(submission)
+            else:
+                max_id = get_label_max_id(task.volume)
         except (ValueError, SliceIOError, OSError) as exc:
             return Response({"detail": str(exc)}, status=400)
         return Response({"max_label_id": max_id, "next_label_id": max_id + 1})
@@ -1348,7 +1367,14 @@ class TaskLabelIdsView(APIView):
                 {"detail": "You do not have access to this task."}, status=403
             )
         axis, index, _window, _level = _slice_params(request)
+        submission, error = _review_snapshot(request, task)
+        if error is not None:
+            return error
         try:
+            if submission is not None:
+                from .submission_snapshot import snapshot_label_slice_ids
+
+                return Response(snapshot_label_slice_ids(submission, axis, index))
             return Response(get_label_slice_ids(task.volume, axis, index))
         except (ValueError, SliceIOError, OSError) as exc:
             return Response({"detail": str(exc)}, status=400)
@@ -1903,7 +1929,14 @@ class TaskRegionLabelIdsView(APIView):
             return Response(
                 {"detail": "You do not have access to this task."}, status=403
             )
+        submission, error = _review_snapshot(request, task)
+        if error is not None:
+            return error
         try:
+            if submission is not None:
+                from .submission_snapshot import snapshot_region_label_ids
+
+                return Response(snapshot_region_label_ids(submission))
             return Response(get_region_label_ids(task.volume))
         except (ValueError, SliceIOError, OSError) as exc:
             # A shape mismatch or unreadable mask must not take Region only
@@ -1924,7 +1957,14 @@ class TaskLabelsSummaryView(APIView):
             return Response(
                 {"detail": "You do not have access to this task."}, status=403
             )
+        submission, error = _review_snapshot(request, task)
+        if error is not None:
+            return error
         try:
+            if submission is not None:
+                from .submission_snapshot import snapshot_labels_summary
+
+                return Response(snapshot_labels_summary(submission))
             return Response(get_labels_summary(task.volume))
         except (ValueError, SliceIOError, OSError) as exc:
             # A corrupt/unreadable working label must not take the Labels
@@ -1953,12 +1993,17 @@ def _parse_label_ids(raw):
         return None
 
 
-def _labels_3d_grid_response(volume, label_ids, *, public: bool):
+def _labels_3d_grid_response(volume, label_ids, *, public: bool, submission=None):
     """Legacy voxel-grid body: little-endian ``uint32 dz, dy, dx, num_labels``
     then ``num_labels`` x (``int32 label_id`` + ``dz*dy*dx`` 0/1 bytes)."""
     import struct
 
-    preview = get_labels_3d_preview(volume, label_ids, readonly=public)
+    if submission is not None:
+        from .submission_snapshot import snapshot_labels_3d_preview
+
+        preview = snapshot_labels_3d_preview(submission, label_ids)
+    else:
+        preview = get_labels_3d_preview(volume, label_ids, readonly=public)
     dz, dy, dx = preview["shape"]
     grids = preview["grids"]
     body = bytearray(struct.pack("<IIII", dz, dy, dx, len(grids)))
@@ -1970,7 +2015,7 @@ def _labels_3d_grid_response(volume, label_ids, *, public: bool):
     return resp
 
 
-def _labels_3d_mesh_response(volume, label_ids, *, public: bool):
+def _labels_3d_mesh_response(volume, label_ids, *, public: bool, submission=None):
     """Iso-surface mesh body (little-endian, every field 4-byte aligned so the
     client can view it as typed arrays with no copying)::
 
@@ -1990,7 +2035,12 @@ def _labels_3d_mesh_response(volume, label_ids, *, public: bool):
     """
     import struct
 
-    result = get_labels_3d_mesh(volume, label_ids, readonly=public)
+    if submission is not None:
+        from .submission_snapshot import snapshot_labels_3d_mesh
+
+        result = snapshot_labels_3d_mesh(submission, label_ids)
+    else:
+        result = get_labels_3d_mesh(volume, label_ids, readonly=public)
     meshes = result["meshes"]
     body = bytearray(struct.pack("<IIII", 1, len(meshes), int(result["truncated"]), 0))
     body += struct.pack("<fff", *(float(v) for v in result["origin"]))
@@ -2038,8 +2088,13 @@ class TaskLabels3DView(APIView):
             return Response(
                 {"detail": "You do not have access to this task."}, status=403
             )
+        submission, error = _review_snapshot(request, task)
+        if error is not None:
+            return error
         try:
-            return _labels_3d_grid_response(task.volume, label_ids, public=False)
+            return _labels_3d_grid_response(
+                task.volume, label_ids, public=False, submission=submission
+            )
         except (ValueError, SliceIOError, OSError) as exc:
             return Response({"detail": str(exc)}, status=400)
 
@@ -2061,8 +2116,13 @@ class TaskLabels3DMeshView(APIView):
             return Response(
                 {"detail": "You do not have access to this task."}, status=403
             )
+        submission, error = _review_snapshot(request, task)
+        if error is not None:
+            return error
         try:
-            return _labels_3d_mesh_response(task.volume, label_ids, public=False)
+            return _labels_3d_mesh_response(
+                task.volume, label_ids, public=False, submission=submission
+            )
         except (ValueError, SliceIOError, OSError) as exc:
             return Response({"detail": str(exc)}, status=400)
 

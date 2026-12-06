@@ -658,8 +658,18 @@ export interface LabelStats {
   verified: number;
 }
 
+/** `state_source` is set only on snapshot reads: `"submission"` when the
+ * lifecycle states were frozen with the snapshot at submit, `"current"` when
+ * the submission predates that (or was an upload) and the states shown are the
+ * working copy's current ones. */
+export interface LabelsSummaryResponse {
+  labels: LabelSummaryRow[];
+  stats: LabelStats;
+  state_source?: "submission" | "current";
+}
+
 export const getLabelsSummary = (taskId: number) =>
-  api.get<{ labels: LabelSummaryRow[]; stats: LabelStats }>(`/tasks/${taskId}/labels-summary/`);
+  api.get<LabelsSummaryResponse>(`/tasks/${taskId}/labels-summary/`);
 
 export type LabelLifecycleAction = "verify" | "unverify" | "reject";
 
@@ -824,6 +834,46 @@ export const authedViewerApi: ViewerReadApi = {
   getRegionLabelIds,
   fetchLabels3DMesh,
 };
+
+/**
+ * The authed viewer API, reading labels from one submission's frozen snapshot
+ * instead of the live working copy.
+ *
+ * A submit copies the working mask into an immutable snapshot and approval
+ * installs exactly that file, while the annotator may keep painting in
+ * between. Review must therefore look at the snapshot or the manager judges a
+ * version other than the one their decision installs. Image and region reads
+ * are unchanged (they do not differ between versions); every label read adds
+ * `submission=<id>`, which the backend serves from the snapshot. Nothing here
+ * writes — the backend also refuses any write carrying the parameter.
+ */
+export function submissionSnapshotApi(
+  submissionId: number,
+): ViewerReadApi & { snapshotSubmissionId: number } {
+  const q = `submission=${encodeURIComponent(String(submissionId))}`;
+  return {
+    ...authedViewerApi,
+    snapshotSubmissionId: submissionId,
+    getLabelState: (taskId) => api.get<LabelState>(`/tasks/${taskId}/label-state/?${q}`),
+    getLabelsSummary: (taskId) =>
+      api.get<LabelsSummaryResponse>(`/tasks/${taskId}/labels-summary/?${q}`),
+    getLabelIds: (taskId, axis, index, signal) =>
+      api.get<LabelIdsResponse>(
+        `/tasks/${taskId}/label-ids/?axis=${axis}&index=${index}&${q}`,
+        signal,
+      ),
+    getRegionLabelIds: (taskId) =>
+      api.get<RegionLabelIds>(`/tasks/${taskId}/region-label-ids/?${q}`),
+    fetchLabels3DMesh: async (taskId, labelIds, signal) =>
+      decodeLabels3DMesh(
+        await api.postArrayBuffer(
+          `/tasks/${taskId}/labels-3d-mesh/?${q}`,
+          { labels: labelIds },
+          signal,
+        ),
+      ),
+  };
+}
 
 /** A `ViewerReadApi` backed by the public token endpoints (ids in the closure,
  * so the id arguments the canvas passes are ignored — the token identifies the

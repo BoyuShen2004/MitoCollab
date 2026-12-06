@@ -4,11 +4,19 @@ import { labelColorCss } from "../features/viewer/labelColor";
 import { withViewLocation, type ViewLocation } from "../features/viewer/viewLocation";
 import type { ReviewLabelComment } from "../types/reviewLabelComment";
 
+/**
+ * View opens the round the comment was made on (its read-only snapshot), so the
+ * annotator sees the object the manager saw even after later merges, splits or
+ * renumbering. Annotate opens the working version — the editor never reads a
+ * snapshot — and passes the round as `from_submission` so it can warn when
+ * that object has since changed.
+ */
 function commentHref(comment: ReviewLabelComment, mode: "view" | "annotate"): string {
   const path = mode === "annotate" ? "editor" : "viewer";
+  const round = mode === "annotate" ? "from_submission" : "submission";
   const base =
     `/${path}/tasks/${comment.task}` +
-    `?feedback=${comment.id}&submission=${comment.submission}`;
+    `?feedback=${comment.id}&${round}=${comment.submission}`;
   if (
     comment.view_z == null ||
     comment.view_y == null ||

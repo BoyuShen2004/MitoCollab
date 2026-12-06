@@ -41,10 +41,24 @@ from the project's **Tasks** tab.
 
 The decision box shows the round, source channel, annotator, notes, QC status,
 and any commented instances. For an in-app snapshot, **View this submission**
-inspects the immutable snapshot itself (this is also the only route from which a
-manager's label comment is saved against the round being decided). The plain
-**View** in the page header shows the current working state instead —
-distinguish the two before making changes.
+opens the viewer on the **submitted snapshot** — the exact file that **Approve**
+installs as the official label:
+
+- A banner reads *Viewing submission round N (submitted …) – read-only*.
+- Labels, the Labels panel, 3-D and *Region only* all read the snapshot. Every
+  editing tool, Save, Track and the AI tools are off; the server also refuses
+  any write made in this mode.
+- Proposed / Edited / Verified are shown as they were at submit. Rounds
+  submitted before this was recorded show the current states instead, and the
+  banner says so.
+- **Open current working version** (in the banner) jumps to the same place in
+  the live working draft. The plain **View** in the page header also shows the
+  working draft.
+
+The annotator may keep editing after submitting, so the working draft and the
+snapshot can differ. Judge the snapshot: it is what your decision acts on. This
+is also the only route from which a manager's label comment is saved against the
+round being decided.
 
 An older `/submissions/<id>/review` link still works; it redirects onto the
 task.
@@ -78,19 +92,29 @@ and choose **Comment on label #…**. Enter a focused correction or question. Th
 comment records the submission round, label ID, and current axis/3-D location.
 
 The manager sees these under **Commented instances** and may delete an erroneous
-comment before deciding. The annotator sees feedback under Home → **Feedback**. **View** or **Annotate** reopens the task at the recorded view and
-solos/focuses the label, which is more precise than describing a location only
-in free text.
+comment before deciding. The annotator sees feedback under Home → **Feedback**.
+Both buttons reopen the task at the recorded view with the label soloed, which
+is more precise than describing a location in free text — but they open
+different versions:
+
+| Button | Opens | Use it to |
+|---|---|---|
+| **View** | The commented round's submitted snapshot, read-only | See exactly the object the manager commented on, even if ids were later merged, split or renumbered |
+| **Annotate** | The current working draft, editable | Make the correction |
+
+If the commented label id no longer exists in the working draft, or its voxel
+count differs from the snapshot by more than 20 %, **Annotate** shows *This
+object has changed since round N. Compare with the submitted version.* — the
+link opens that round's snapshot at the same place.
 
 Instance comments supplement the overall decision comment. They do not edit the
-label and do not by themselves change task status. If an instance was merged or
-renumbered after the reviewed snapshot, compare against the cited submission
-round before acting.
+label and do not by themselves change task status.
 
 ## Revision loop
 
-1. Annotator opens the feedback item at its saved location.
-2. Annotator verifies the cited submission/round and corrects the working draft.
+1. Annotator opens the feedback item with **View** to see the object in the
+   commented round's snapshot, as the manager saw it.
+2. Annotator switches to **Annotate** (the working draft) and corrects it.
 3. Save until no unsaved changes remain.
 4. Submit a new snapshot through the same intended channel.
 5. Manager reviews the new round and records a decision.
