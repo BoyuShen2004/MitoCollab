@@ -56,6 +56,16 @@ def _sam2_available() -> bool:
     return bool(checkpoint) and os.path.exists(checkpoint)
 
 
+def _with_sam2_masks(test):
+    """Run an interactive-mask integration test on SAM 2 whatever provider the
+    environment selects (MITO_AI_MASK_PROVIDER), with a fresh model singleton
+    so the provider in effect is the one loaded."""
+    test = unittest.mock.patch.multiple(
+        "annotation.cellable_port.ai.registry", _mask_model=None, _load_error=None
+    )(test)
+    return override_settings(MITO_AI_MASK_PROVIDER="sam2")(test)
+
+
 class WatershedUnitTests(TestCase):
     """Pure numpy tests for the ported segmentation core — no Django/HTTP."""
 
@@ -712,6 +722,7 @@ class CellablePortApiTests(TestCase):
         )
         self.assertEqual(resp.status_code, 403)
 
+    @_with_sam2_masks
     def test_predict_mask_unavailable_reports_503_not_500(self):
         # The mask tools are SAM 2 only: when it cannot load there is no
         # second model to quietly drop to, so the endpoint must say so.
@@ -750,6 +761,7 @@ class CellablePortApiTests(TestCase):
         self.assertEqual(resp.status_code, 503, resp.content)
         self.assertIn("temporarily unavailable", resp.json()["detail"])
 
+    @_with_sam2_masks
     def test_warm_embedding_unavailable_reports_200_not_error(self):
         from annotation.cellable_port.ai import registry
 
@@ -768,6 +780,7 @@ class CellablePortApiTests(TestCase):
         self.assertFalse(resp.json()["warmed"])
 
     @unittest.skipUnless(_sam2_available(), "SAM 2 runtime/checkpoint not available here")
+    @_with_sam2_masks
     def test_predict_mask_from_point_finds_bright_square(self):
         resp = self._client(self.annotator).post(
             f"/api/tasks/{self.task.id}/predict-mask/",
@@ -783,6 +796,7 @@ class CellablePortApiTests(TestCase):
         self.assertLess(total_on, 32 * 32)
 
     @unittest.skipUnless(_sam2_available(), "SAM 2 runtime/checkpoint not available here")
+    @_with_sam2_masks
     def test_warm_embedding_populates_disk_cache_and_predict_still_works(self):
         # The disk cache is what lets a *different* gunicorn worker answer the
         # next click without re-encoding, so "the file exists after a warm" is

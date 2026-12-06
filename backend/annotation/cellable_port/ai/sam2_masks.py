@@ -130,8 +130,8 @@ def _fallback_max_plane_fraction() -> float:
     return min(_HARD_MAX_PLANE_FRACTION, max(_max_plane_fraction(), configured))
 
 
-class Sam2Masks:
-    """Prompted-mask adapter over Track's loaded SAM 2 image model."""
+class PromptedMasks:
+    """Shared prompt scaling, candidate selection and cleanup for an image predictor."""
 
     def __init__(self, wrapper, lock=None):
         self._sam = wrapper
@@ -400,3 +400,7 @@ def _cleanup(mask: np.ndarray) -> np.ndarray:
     if max(h, w) < _UPSCALE_TARGET_SIDE and mask.any():
         mask = skimage.morphology.closing(mask, skimage.morphology.disk(1))
     return mask
+
+
+# Public name retained for callers of the original SAM 2 adapter.
+Sam2Masks = PromptedMasks

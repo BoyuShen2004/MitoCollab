@@ -1,20 +1,4 @@
-"""Lazy singleton loader for the interactive mask model.
-
-Point Mask / Box Mask / Boundary run on SAM 2 — the same hiera_large
-checkpoint Track propagates with, shared rather than loaded twice (see
-``sam2_masks``). ``torch``/``sam2`` are imported lazily, never at Django
-startup, so the rest of the app and the test suite can still import this
-package on a machine with no GPU. A view turns :class:`AiUnavailable` into a
-clear 503 when the runtime or its weights are missing.
-
-There is deliberately **no fallback model**. This path used to drop to a
-small CPU ONNX model (EfficientSAM) when SAM 2 could not start, which meant
-an environment problem showed up as quietly worse masks — fragments of large
-mitochondria instead of the object — rather than as an error anyone could
-act on. Failing loudly is the honest behaviour: the tools are unavailable,
-manual annotation is not affected, and the cause is in the message.
-"""
-
+"""Lazy worker-local selection of the single-plane prompt model."""
 from __future__ import annotations
 
 import logging
@@ -119,35 +103,42 @@ def get_mask_model():
 def _load_mask_model():
     global _mask_model, _load_error
 
+    from django.conf import settings
+
+    provider = settings.MITO_AI_MASK_PROVIDER
     try:
         with _cross_process_load_lock():
             # Another thread may have finished while we waited for the flock.
             if _mask_model is not None:
                 return _mask_model
-            from annotation.tracking.registry import get_tracking_provider
+            from .sam2_masks import PromptedMasks
 
-            from .sam2_feature_cache import DiskFeatureStore
-            from .sam2_masks import Sam2Masks
-
-            wrapper = get_tracking_provider("sam2")._load()
-            # The L2 behind each worker's in-process LRU. Without it every worker
-            # re-encodes slices its siblings already did, which is what kept
-            # scrubbing intermittently slow.
-            wrapper.set_feature_store(DiskFeatureStore())
-            _mask_model = Sam2Masks(wrapper)
+            if provider == "microsam":
+                from .microsam_masks import MicroSamImageModel
+                wrapper = MicroSamImageModel(
+                    settings.MITO_MICROSAM_CHECKPOINT, f"cuda:{settings.MITO_SAM2_CUDA_DEVICE}"
+                )
+            elif provider == "sam2":
+                from annotation.tracking.registry import get_tracking_provider
+                from .sam2_feature_cache import DiskFeatureStore
+                wrapper = get_tracking_provider("sam2")._load()
+                wrapper.set_feature_store(DiskFeatureStore())
+            else:
+                raise ValueError(f"Unknown interactive mask provider {provider!r}")
+            _mask_model = PromptedMasks(wrapper)
     except Exception as exc:  # noqa: BLE001 — any load failure is the same 503
         message = (
             "Interactive AI mask tools (Point Mask / Box Mask / Boundary) need "
-            f"SAM 2 with CUDA and its checkpoint: {exc}"
+            f"{provider} with CUDA and its checkpoint: {exc}"
         )
         if _is_transient_load_failure(exc):
-            _log.warning("Transient SAM 2 load failure (will retry): %s", exc)
+            _log.warning("Transient mask model load failure (will retry): %s", exc)
             raise AiUnavailable(
                 f"{message} The GPU was busy — retry in a moment."
             ) from exc
         _load_error = message
         raise AiUnavailable(_load_error) from exc
-    _log.info("Interactive mask tools using SAM 2 (shared with Track).")
+    _log.info("Interactive mask provider: %s", provider)
     return _mask_model
 
 

@@ -339,6 +339,7 @@ class PointMaskChoiceTests(SimpleTestCase):
         self.assertEqual(int(out.sum()), int(blanket.sum()))
 
 
+@override_settings(MITO_AI_MASK_PROVIDER="sam2")
 class MaskBackendSelectionTests(SimpleTestCase):
     def setUp(self):
         registry.reset_mask_model()
@@ -357,6 +358,18 @@ class MaskBackendSelectionTests(SimpleTestCase):
         # Without the L2 attached, every worker re-encodes what its siblings
         # already did — the whole point of wiring it here.
         self.assertIsInstance(wrapper.store, DiskFeatureStore)
+
+    @override_settings(MITO_AI_MASK_PROVIDER="microsam", MITO_MICROSAM_CHECKPOINT="em.pt",
+                       MITO_SAM2_CUDA_DEVICE=0)
+    def test_microsam_loads_its_own_weights_without_requesting_track(self):
+        with unittest.mock.patch(
+            "annotation.cellable_port.ai.microsam_masks.MicroSamImageModel"
+        ) as load, unittest.mock.patch("annotation.tracking.registry.get_tracking_provider") as track:
+            first = registry.get_mask_model()
+            self.assertIs(first, registry.get_mask_model())
+        load.assert_called_once_with("em.pt", "cuda:0")
+        self.assertIs(first._sam, load.return_value)
+        track.assert_not_called()
 
     def test_a_missing_runtime_is_reported_not_silently_downgraded(self):
         # There is no fallback model any more: a GPU-less host must say the

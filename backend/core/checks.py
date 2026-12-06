@@ -391,6 +391,8 @@ def check_upgrade_feature_dependencies(app_configs, **kwargs):
             for name, expected in runtime_contract.items()
             if getattr(settings, name) != expected
         ]
+        if settings.MITO_AI_MASK_PROVIDER not in {"sam2", "microsam"}:
+            runtime_drift.append(f"Unsupported MITO_AI_MASK_PROVIDER={settings.MITO_AI_MASK_PROVIDER!r}")
         if settings.MITO_PROCESSING_ENV_ALLOWLIST:
             runtime_drift.append(
                 "MITO_PROCESSING_ENV_ALLOWLIST is not empty (expected no external job env)"
@@ -402,8 +404,8 @@ def check_upgrade_feature_dependencies(app_configs, **kwargs):
                     + "; ".join(runtime_drift),
                     hint=(
                         "Use the audited v1.1 environment template. SAM 2 uses CUDA "
-                        "device 0 and serves both Track and the interactive mask "
-                        "tools; nnU-Net/Slurm and arbitrary local executables "
+                        "device 0 for Track. Select sam2 or microsam for the "
+                        "single-plane mask tools. nnU-Net/Slurm and arbitrary local executables "
                         "remain disabled."
                     ),
                     id="deployment.E030",
@@ -413,6 +415,9 @@ def check_upgrade_feature_dependencies(app_configs, **kwargs):
         required_assets = {
             Path(settings.MITO_SAM2_CHECKPOINT): 898_083_611,
         }
+        if settings.MITO_AI_MASK_PROVIDER == "microsam" and not Path(settings.MITO_MICROSAM_CHECKPOINT).is_file():
+            issues.append(Error("Set MITO_MICROSAM_CHECKPOINT to the local ViT-B EM organelles weights.",
+                                id="deployment.E031"))
         invalid_assets = [
             f"{path} (expected {size} bytes)"
             for path, size in required_assets.items()

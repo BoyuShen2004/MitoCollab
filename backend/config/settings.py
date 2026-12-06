@@ -412,6 +412,9 @@ MITO_PUBLISHING_PROVIDER = os.getenv("MITO_PUBLISHING_PROVIDER", "placeholder")
 # Git LFS). Needs the pytorch stack from environment.yml. Use
 # MITO_TRACKING_PROVIDER=local for CPU-only CI. Override paths via .env if
 # weights live elsewhere.
+# Single-plane prompts and volume tracking can use independent models.
+MITO_AI_MASK_PROVIDER = os.getenv("MITO_AI_MASK_PROVIDER", "sam2")
+MITO_MICROSAM_CHECKPOINT = os.getenv("MITO_MICROSAM_CHECKPOINT", "")
 MITO_TRACKING_PROVIDER = os.getenv("MITO_TRACKING_PROVIDER", "sam2")
 _default_sam2_root = BASE_DIR.parent / "vendor" / "sam2"
 MITO_SAM2_ROOT = os.getenv("MITO_SAM2_ROOT", str(_default_sam2_root))
