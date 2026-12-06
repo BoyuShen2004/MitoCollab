@@ -1057,12 +1057,14 @@ def _install_submission_as_official(submission: AnnotationSubmission) -> None:
     official.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=official.parent, delete=False) as tmp:
         temporary = tmp.name
-        with source.open("rb") as handle:
-            shutil.copyfileobj(handle, tmp)
-    # Staged at 0600 by NamedTemporaryFile; the official checkpoint must land
-    # readable on the host like every other application-owned artifact.
-    apply_owned_file_mode(temporary)
+    # From here on the staged copy is removed whatever fails: a 2 GB partial
+    # copy left behind on a full disk only makes the disk fuller.
     try:
+        with source.open("rb") as handle, open(temporary, "wb") as out:
+            shutil.copyfileobj(handle, out)
+        # Staged at 0600 by NamedTemporaryFile; the official checkpoint must land
+        # readable on the host like every other application-owned artifact.
+        apply_owned_file_mode(temporary)
         os.replace(temporary, official)
     finally:
         if os.path.exists(temporary):
