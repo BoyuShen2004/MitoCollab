@@ -61,6 +61,24 @@ Browser pending edits → successful save → working label
   annotation state. Browser-only pending edits are excluded.
 - Public shares are read-only. Physical length and volume require real voxel spacing.
 
+## AI tools need the SAM 2.1 weights (Git LFS)
+
+The SAM 2.1 checkpoint (`vendor/sam2/checkpoints/sam2.1_hiera_large.pt`, about
+900 MB) is stored with Git LFS. A plain `git clone` gets only a small text
+pointer in its place. Download the real file with:
+
+```bash
+git lfs install
+git lfs pull
+```
+
+Without it the AI tools (SAM2 Point/Box/Boundary masks and Track) are
+unavailable, but everything else works: manual annotation, Save, Submit,
+review and Measurements. `scripts/dev/setup.sh` only warns about missing
+weights on a machine with no usable GPU (for example a Mac) and finishes the
+rest of the setup; on a machine with a CUDA GPU it still stops, since AI is
+expected to work there.
+
 ## Continue with your goal
 
 - Use the application: [complete workflow](../user-guide/workflows.md), [Extensions](../user-guide/extensions.md) → [Measurements](../user-guide/09-measurements.md).

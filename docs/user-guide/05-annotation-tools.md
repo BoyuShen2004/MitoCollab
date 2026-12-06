@@ -93,6 +93,31 @@ must exist in the saved volume; an unused active ID cannot be verified. Verifica
 is annotator metadata, not a submission or manager approval. Reset and approval
 re-seeding start a fresh verification lifecycle.
 
+Each label is in one of three states:
+
+| State | Meaning | How a label gets there |
+| --- | --- | --- |
+| Proposed | Created by an automatic step and **not yet checked** by a person. It is already saved in the working label; it is not a preview waiting to be accepted. | New ids from **Split** and **watershed**, a new id from **Track**, and labels in an imported initial label that the app has no record for |
+| Edited | A person has drawn or changed it | Painting or erasing, and the label that Split or watershed acted on |
+| Verified | A person has checked it and locked it | **Verify** |
+
+An accepted SAM2 mask is saved with the ordinary **Save**, like a brush stroke,
+so a new id made from it starts as **Edited**, not Proposed.
+
+**Submit does not require labels to be verified.** Verification is the
+annotator's own bookkeeping; the manager decides on the submission.
+
+### Reopen a verified label
+
+When a reviewer asks for a change to a verified label, unverify it first; it
+returns to **Edited** and can be painted again. Any of these does it:
+
+- Labels panel: select the label, then **○ Unverify** next to the active label.
+- Labels panel: right-click the label's row → **Unverify**.
+- On the canvas: right-click the label → **Unverify**.
+
+Verify it again after the change.
+
 ## Suggested editing loop
 
 1. Select or create the intended label.
