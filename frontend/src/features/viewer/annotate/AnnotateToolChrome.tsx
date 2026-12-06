@@ -1,6 +1,6 @@
 import type { PaintTool } from "./paintTools";
 import { labelColorCss } from "../labelColor";
-import type { OverwriteMode } from "../../../api/viewer";
+import type { OverwriteMode, SeedGroup } from "../../../api/viewer";
 import { displayLayer, parseLayerInput } from "../layerIndex";
 import {
   BRUSH_MAX_SIZE,
@@ -82,6 +82,7 @@ export default function AnnotateToolChrome({
   onClearAiPoints,
   wsTargetLabel,
   wsSeedCount,
+  seedMode, onSeedMode, groupACount, onUndoSeed,
   wsRunning,
   onClearWsSeeds,
   onRunWatershed,
@@ -102,6 +103,9 @@ export default function AnnotateToolChrome({
   currentIndex,
   splitRunning,
   onSplitActive,
+  onPreviewTwo,
+  onEditFragment,
+  onPreviewSeededTwo,
   mergeIdA,
   mergeIdB,
   onMergeIdA,
@@ -152,6 +156,10 @@ export default function AnnotateToolChrome({
   onClearAiPoints: () => void;
   wsTargetLabel: number | null;
   wsSeedCount: number;
+  seedMode: "watershed" | SeedGroup;
+  onSeedMode: (mode: "watershed" | SeedGroup) => void;
+  groupACount: number;
+  onUndoSeed: () => void;
   wsRunning: boolean;
   onClearWsSeeds: () => void;
   onRunWatershed: () => void;
@@ -177,6 +185,9 @@ export default function AnnotateToolChrome({
   currentIndex: number;
   splitRunning: boolean;
   onSplitActive: () => void;
+  onPreviewTwo: () => void;
+  onEditFragment?: () => void;
+  onPreviewSeededTwo: () => void;
   mergeIdA: number | null;
   mergeIdB: number | null;
   onMergeIdA: (id: number | null) => void;
@@ -442,15 +453,25 @@ export default function AnnotateToolChrome({
         )}
         {paintTool === "seeds" && (
           <>
+            <label>Mark <select value={seedMode} onChange={event => onSeedMode(event.target.value as typeof seedMode)}>
+              <option value="watershed">Watershed seed</option>
+              <option value="A">A · original label</option>
+              <option value="B">B · new label</option>
+            </select></label>
+            {seedMode !== "watershed" && <button className="secondary" disabled={!wsSeedCount} onClick={onUndoSeed}>Undo point</button>}
             <button className="secondary" onClick={onClearWsSeeds} disabled={wsSeedCount === 0}>
               Clear seeds
             </button>
-            <button onClick={onRunWatershed} disabled={wsRunning || wsSeedCount === 0}>
+            {seedMode === "watershed" && <button onClick={onRunWatershed} disabled={wsRunning || wsSeedCount === 0}>
               {wsRunning ? "Splitting…" : "Run Watershed"}
+            </button>}
+            <button className="secondary" disabled={wsRunning || (seedMode === "watershed" ? wsSeedCount !== 2 : groupACount === 0 || groupACount === wsSeedCount) || sliceLoading || status === "saving"}
+              onClick={onPreviewSeededTwo} title={seedMode === "watershed" ? "Compare two-way splits using one seed in each mitochondrion" : "Place A and B points on EM slices to guide a 3D split"}>
+              Preview 2-way split
             </button>
             {wsTargetLabel != null && (
               <span className="muted seeds-status">
-                Target label {wsTargetLabel} · {wsSeedCount} seed(s)
+                Target label {wsTargetLabel} · {seedMode === "watershed" ? `${wsSeedCount} seed(s)` : `A: ${groupACount} · B: ${wsSeedCount - groupACount}`}
               </span>
             )}
           </>
@@ -540,6 +561,9 @@ export default function AnnotateToolChrome({
             <button onClick={onSplitActive} disabled={splitRunning || activeId < 1}>
               {splitRunning ? "Splitting…" : "Split"}
             </button>
+            <button className="secondary" onClick={onPreviewTwo} disabled={splitRunning || activeId < 1 || status === "saving"}
+              title="Compare two-way splits of this instance in 3D">Preview 2-way split</button>
+            {onEditFragment && <button className="secondary" onClick={onEditFragment} disabled={splitRunning || activeId < 1 || sliceLoading || status === "saving"}>Edit fragments</button>}
           </>
         )}
         {paintTool === "merge" && (

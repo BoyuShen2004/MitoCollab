@@ -31,6 +31,8 @@ import {
   type ViewerReadApi,
   type VolumeMeta,
   type WatershedSeed,
+  type SeedGroup,
+  type BinarySplitInput,
   type TrackingPrompt,
   type TrackingPromptQueue,
   type OverwriteMode,
@@ -78,6 +80,7 @@ import { isViewerTypingTarget, sliceStepForKey } from "./sliceNavigation";
 import { labelColor, labelColorCss } from "./labelColor";
 import { BoundaryRepairReview, type RepairInput } from "./BoundaryRepairReview";
 import { cropLabels, type RepairBox, type RepairCandidate } from "./boundaryRepair";
+import BinarySplitReview from "./BinarySplitReview";
 import LabelsPanel, { type KeptVerifiedRow, type LabelsScope } from "./LabelsPanel";
 import Labels3DPanel from "./Labels3DPanel";
 import AnnotateToolChrome from "./annotate/AnnotateToolChrome";
@@ -569,10 +572,8 @@ interface BoxDrag {
   y1: number;
 }
 
-interface WsSeed {
-  z: number;
-  y: number;
-  x: number;
+interface WsSeed extends WatershedSeed {
+  group?: SeedGroup;
   label: number;
 }
 
@@ -828,12 +829,18 @@ export default function AnnotationCanvas({
 
   // Seeds (3D watershed) — persists across slice navigation on purpose
   // (seeds can span several z's before "Run Watershed").
-  const [wsSeeds, setWsSeeds] = useState<WsSeed[]>([]);
-  const [wsTargetLabel, setWsTargetLabel] = useState<number | null>(null);
+  const [seedMode, setSeedMode] = useState<"watershed" | SeedGroup>("watershed");
+  const [plainSeeds, setPlainSeeds] = useState<WsSeed[]>([]);
+  const [groupedSeeds, setGroupedSeeds] = useState<WsSeed[]>([]);
+  const wsSeeds = seedMode === "watershed" ? plainSeeds : groupedSeeds;
+  const setWsSeeds = seedMode === "watershed" ? setPlainSeeds : setGroupedSeeds;
+  const wsTargetLabel = wsSeeds[0]?.label ?? null;
+  const groupACount = groupedSeeds.filter(seed => seed.group === "A").length;
   const [wsRunning, setWsRunning] = useState(false);
   const [repair, setRepair] = useState<(RepairInput & { task: number; axis: Axis; index: number }) | null>(null);
   const repairDragPlane = useRef<Int32Array | null>(null);
   useEffect(() => { setRepair(null); repairDragPlane.current = null; }, [taskId, axis, index, activeId, paintTool, editable]);
+  const [binaryReview, setBinaryReview] = useState<{ task: number; input: BinarySplitInput } | null>(null);
 
   // Interpolate (signed-distance blend, ADR-006) — the two endpoint slices the
   // active label is already painted on, plus the previewed intermediates. The
@@ -1607,9 +1614,19 @@ export default function AnnotationCanvas({
         const py = sc.py * sy;
         ctx.beginPath();
         ctx.arc(px, py, seedR, 0, Math.PI * 2);
-        ctx.fillStyle = "#facc15";
+        const color = s.group === "A" ? "#3ad7ce" : s.group === "B" ? "#ffa549" : "#facc15";
+        ctx.fillStyle = color;
         ctx.fill();
-        strokeHiVis(ctx, 2.5, "#facc15", () => {
+        if (s.group) {
+          ctx.save();
+          ctx.font = "bold 13px sans-serif";
+          ctx.strokeStyle = "#18212a";
+          ctx.lineWidth = 3;
+          ctx.strokeText(s.group, px + arm, py - 3);
+          ctx.fillText(s.group, px + arm, py - 3);
+          ctx.restore();
+        }
+        strokeHiVis(ctx, 2.5, color, () => {
           ctx.beginPath();
           ctx.moveTo(px - arm, py);
           ctx.lineTo(px + arm, py);
@@ -4242,6 +4259,28 @@ export default function AnnotationCanvas({
     return true;
   }, [isNewToServer, labelRunsFor, sliceRegionUrl, writeCompoundEdits]);
 
+  const previewTwo = (label: number, seeds: BinarySplitInput["seeds"], fragment = false) => {
+    if (!editable || (swapped && !fragment) || label < 1) return;
+    if (saveInFlightRef.current) {
+      showError("Wait for the current save to finish, then open the split preview.");
+      return;
+    }
+    // An unseeded two-way preview is computed from the volume and draft planes.
+    // stashCurrentSlice records a dirty buffer under its own loaded index, even
+    // when selecting a label has already navigated to a different layer.
+    if ((fragment || seeds.length > 0) && idsIndexRef.current !== index) {
+      showError("Wait for the current label layer to load, then open the preview.");
+      return;
+    }
+    if (verifiedIdsRef.current.has(label)) {
+      showError(`Label ${label} is verified. Unverify it before editing.`);
+      return;
+    }
+    stashCurrentSlice();
+    if (blockToolForVerifiedPendingEdits()) return;
+    setBinaryReview({ task: taskId, input: { label, seeds, axis, fragment, pending_slices: pendingToolSlices() } });
+  };
+
   const runSplitComponentsNow = useCallback(
     async (labelOverride?: number) => {
       const label = labelOverride ?? activeId;
@@ -4428,15 +4467,18 @@ export default function AnnotationCanvas({
         if (!ids) return;
         const [, w] = shapeRef.current;
         const label = ids[py * w + px];
-        if (wsSeeds.length === 0) {
-          if (label <= 0) return;
-          setWsTargetLabel(label);
-          const v = voxelFromSlice(axis, index, py, px);
-          setWsSeeds([{ ...v, label }]);
-        } else {
-          if (label !== wsTargetLabel) return;
-          setWsSeeds((prev) => [...prev, { ...voxelFromSlice(axis, index, py, px), label }]);
+        if (label <= 0 || (wsTargetLabel !== null && label !== wsTargetLabel)) return;
+        const voxel = voxelFromSlice(axis, index, py, px);
+        if (seedMode !== "watershed") {
+          const existing = wsSeeds.find(seed => seed.z === voxel.z && seed.y === voxel.y && seed.x === voxel.x);
+          if (existing) {
+            if (existing.group !== seedMode) showError("This voxel already has a point from the other group.");
+            return;
+          }
         }
+        const seed: WsSeed = { ...voxel, label };
+        if (seedMode !== "watershed") seed.group = seedMode;
+        setWsSeeds(previous => [...previous, seed]);
         renderOverlay();
         return;
       }
@@ -4512,6 +4554,8 @@ export default function AnnotationCanvas({
       pixelFromEvent,
       paintTool,
       wsSeeds,
+      seedMode,
+      setWsSeeds,
       wsTargetLabel,
       index,
       strokeTo,
@@ -5033,12 +5077,11 @@ export default function AnnotationCanvas({
 
   const clearWsSeeds = useCallback(() => {
     setWsSeeds([]);
-    setWsTargetLabel(null);
     renderOverlay();
-  }, [renderOverlay]);
+  }, [setWsSeeds, renderOverlay]);
 
   const runWatershedNow = useCallback(async () => {
-    if (!wsTargetLabel || wsSeeds.length === 0) return;
+    if (seedMode !== "watershed" || !wsTargetLabel || wsSeeds.length === 0) return;
     if (verifiedIdsRef.current.has(wsTargetLabel)) {
       showError(
         `Verified label(s) ${wsTargetLabel} are locked. Unverify them before running this tool.`,
@@ -5064,13 +5107,12 @@ export default function AnnotationCanvas({
         origins: (result.new_label_ids ?? []).map((id) => [id, "watershed"]),
       }))) return;
       setWsSeeds([]);
-      setWsTargetLabel(null);
     } catch (e) {
       showError(e instanceof Error ? e.message : "Watershed failed");
     } finally {
       setWsRunning(false);
     }
-  }, [taskId, wsTargetLabel, wsSeeds, applyPendingToolPlan,
+  }, [taskId, wsTargetLabel, wsSeeds, setWsSeeds, seedMode, applyPendingToolPlan,
     blockToolForVerifiedPendingEdits, pendingToolSlices, stashCurrentSlice]);
 
   // --- Track (SAM2): durable parent-class queue + local child classes -----
@@ -6066,7 +6108,7 @@ export default function AnnotationCanvas({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isViewerTypingTarget(e.target)) return;
+      if (isViewerTypingTarget(e.target) || document.querySelector("dialog.binary-split-review[open]")) return;
       // Undo/Redo mutate the raster the same way painting does, so they
       // must respect the swap guard too (#31 item 5) — otherwise Ctrl+Z
       // could revert a stroke from before the user swapped into 3D view
@@ -6996,6 +7038,23 @@ export default function AnnotationCanvas({
     <div className="canvas-root">
       {repair && repair.task === taskId && repair.axis === axis && repair.index === index && editable &&
         paintTool === "repair_boundary" && <BoundaryRepairReview input={repair} onClose={() => setRepair(null)} onApply={applyRepair} />}
+      {binaryReview?.task === taskId && (
+        <BinarySplitReview taskId={taskId} input={binaryReview.input} loadPlane={sliceImageUrl} volumeShape={meta.data.shape}
+          onClose={() => setBinaryReview(null)}
+          onReturnPoints={points => setGroupedSeeds(points.map(point => ({...point, label: binaryReview.input.label})))}
+          onApply={async (planAxis, slices, newLabelIds) => {
+            if (idsIndexRef.current !== indexRef.current) {
+              throw new Error("Wait for the current label layer to load, then click Apply to draft again.");
+            }
+            const applied = await applyPendingToolPlan(planAxis, slices, {
+              preserveOutsideRoi: true,
+              requireBefore: true,
+              origins: newLabelIds.map((id) => [id, "split"]),
+            });
+            if (applied && binaryReview.input.seeds.length) clearWsSeeds();
+            return applied;
+          }} />
+      )}
       {shareStage && (
         <div className="share-modal-backdrop" onClick={closeShareModal}>
           <div
@@ -7186,6 +7245,9 @@ export default function AnnotationCanvas({
           onClearAiPoints={clearAiPoints}
           wsTargetLabel={wsTargetLabel}
           wsSeedCount={wsSeeds.length}
+          seedMode={seedMode} onSeedMode={setSeedMode}
+          groupACount={groupACount}
+          onUndoSeed={() => setWsSeeds(previous => previous.slice(0, -1))}
           wsRunning={wsRunning}
           onClearWsSeeds={clearWsSeeds}
           onRunWatershed={runWatershedNow}
@@ -7206,6 +7268,11 @@ export default function AnnotationCanvas({
           currentIndex={index}
           splitRunning={splitRunning}
           onSplitActive={() => void runSplitComponentsNow()}
+          onEditFragment={() => previewTwo(activeId, [], true)}
+          onPreviewTwo={() => previewTwo(activeId, [])}
+          onPreviewSeededTwo={() => {
+            if (wsTargetLabel) previewTwo(wsTargetLabel, wsSeeds.map(({group, z, y, x}) => ({group, z, y, x})));
+          }}
           mergeIdA={mergeIdA}
           mergeIdB={mergeIdB}
           onMergeIdA={setMergeIdA}
@@ -7557,6 +7624,7 @@ export default function AnnotationCanvas({
           inspectId={inspect3DId}
           onMergeNeighbor={editable && annotateMode ? (focus, neighbor) => runMergeLabelsNow(focus, neighbor, focus) : undefined}
           mergeDisabled={status === "saving" || sliceLoading || mergeRunning || splitRunning || wsRunning || deleteRunning || floodRunning || interpRunning || tracking}
+          onEditFragment={editable && annotateMode ? label => previewTwo(label, [], true) : undefined}
           onClearInspect={() => setInspect3DId(null)}
           swapped={swapped}
           onToggleSwap={toggleSwap}

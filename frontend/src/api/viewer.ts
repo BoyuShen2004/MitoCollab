@@ -5,7 +5,7 @@
 // each slice with the header and hand back an object URL. Volume SliceViewer
 // keeps those URLs in a bounded LRU; task View/Annotate share AnnotationCanvas.
 
-import { api, ApiError } from "./client";
+import { api, apiRequest, ApiError } from "./client";
 import {
   authedChunkEndpoints,
   type ChunkEndpoints,
@@ -485,6 +485,8 @@ export const warmEmbedding = (
     signal,
   );
 
+export type SeedGroup = "A" | "B";
+
 export interface WatershedSeed {
   z: number;
   y: number;
@@ -563,6 +565,92 @@ export const runSplitComponents = (
 ) => api.post<SplitComponentsResult>(`/tasks/${taskId}/split-components/`, {
   label, axis, pending_slices: pendingSlices,
 });
+
+export interface SplitPlane {
+  frame: string;
+  normal: [number, number, number];
+  offset: number;
+}
+
+export interface PreviewVoxels {
+  shape: [number, number, number];
+  spacing: [number, number, number];
+  data: string;
+}
+
+export interface BinarySplitCandidate {
+  origin?: [number, number, number];
+  voxels?: PreviewVoxels;
+  frame?: string;
+  key: string;
+  name: string;
+  counts: [number, number];
+  meshes?: { xyz: number[]; triangles: number[] }[];
+  section: { z: number; png: string };
+}
+
+export interface FragmentOutline {
+  operation?: "add" | "intersect";
+  polygon: [number, number][];
+  projection: number[];
+}
+
+export interface FragmentRegion {
+  frame: string;
+  outlines: FragmentOutline[];
+}
+
+export interface BinarySplitInput {
+  fragment?: boolean;
+  region?: FragmentRegion;
+  destination?: number;
+  plane?: SplitPlane;
+  label: number;
+  axis: Axis;
+  seeds: (WatershedSeed & { group?: SeedGroup })[];
+  pending_slices: PendingToolSlice[];
+}
+
+export async function previewBinarySplit(
+  task: number, input: BinarySplitInput, signal: AbortSignal,
+  onCandidate: (candidate: BinarySplitCandidate) => void,
+) {
+  const response = await apiRequest<Response>(`/tasks/${task}/split-components/`, {
+    method: "POST", body: { ...input, surface_format: "voxels_v1", mode: input.fragment ? "preview_fragment" : "preview_two", stream: true }, signal, responseType: "response",
+  });
+  if (!response.headers.get("Content-Type")?.includes("application/x-ndjson")) {
+    // Existing workers return the original aggregate response during a rollout.
+    for (const candidate of (await response.json()).candidates) onCandidate(candidate);
+    return;
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("No split preview response was received.");
+  const decoder = new TextDecoder();
+  let pending = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      pending += decoder.decode(value, { stream: !done });
+      let newline: number;
+      while ((newline = pending.indexOf("\n")) >= 0) {
+        const record = JSON.parse(pending.slice(0, newline));
+        pending = pending.slice(newline + 1);
+        if (record.error) throw new Error(record.error);
+        if (record.done === true) return;
+        if (!record.candidate) throw new Error("Invalid split preview response.");
+        onCandidate(record.candidate);
+      }
+      if (done) throw new Error("The split preview was interrupted. Generate candidates again.");
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+export const chooseBinarySplit = (task: number, input: BinarySplitInput, choice: string, signal: AbortSignal) =>
+  api.post<{ axis: Axis; slices: PlannedLabelSlice[]; new_label_ids: number[] }>(
+    `/tasks/${task}/split-components/`, { ...input, mode: input.fragment ? "apply_fragment" : "apply_two", choice }, signal);
 
 export interface MergeLabelsResult {
   kept_label: number;

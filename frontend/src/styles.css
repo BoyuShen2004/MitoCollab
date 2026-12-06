@@ -4043,3 +4043,32 @@ input[type="checkbox"], input[type="radio"] {
 .account-dropdown summary { cursor: pointer; }
 .account-dropdown-panel { position: absolute; right: 0; top: 100%; z-index: 1000; display: grid; gap: 8px; padding: 12px; background: white; border: 1px solid #cbd5e1; border-radius: 6px; width: 240px; max-width: calc(100vw - 32px); box-shadow: 0 6px 18px #0002; }
 .account-dropdown-panel button { white-space: normal; }
+
+.binary-split-review {
+  width: min(880px, 92vw); max-height: 90vh; overflow: auto; padding: 20px;
+  border: 1px solid #8998a7; border-radius: 8px; color: #203242; background: white;
+}
+.binary-split-review::backdrop { background: rgb(10 20 30 / 60%); }
+.binary-split-review h2 { margin: 0 0 12px; }
+.binary-split-views { display: grid; grid-template-columns: 3fr 2fr; gap: 12px; margin-top: 12px; }
+.binary-split-views figure { margin: 0; min-width: 0; }
+.binary-split-surfaces, .binary-split-views img { width: 100%; height: min(38vh, 340px); background: #141c25; object-fit: contain; display: block; }
+.fragment-polygon-actions { position: absolute; bottom: 4px; left: 4px; }
+.split-seed-stage { height: min(38vh, 340px); display: grid; place-items: center; background: #141c25; }
+.split-inspect-image { position: relative; }
+.binary-split-views .split-inspect-image img { height: auto; object-fit: fill; cursor: crosshair; }
+.split-image-reticle { position: absolute; transform: translate(-50%,-50%); pointer-events: none; color: #ffe34d; font: bold 24px/1 sans-serif; text-shadow: 0 0 2px black, 0 0 3px black; }
+.split-seed-stage canvas { display: block; height: auto; cursor: crosshair; }
+.split-cut-stage { position: relative; }
+.split-cut-line { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+.binary-split-surfaces p { color: white; padding: 12px; }
+.binary-split-views figcaption { margin-top: 4px; font-size: .8rem; }
+.split-parent { color: #087c76; }
+.split-child { color: #a34c00; }
+@media (max-width: 600px) { .binary-split-views { grid-template-columns: 1fr; } .binary-split-surfaces, .binary-split-views img { height: 23vh; } }
+
+.boundary-repair-dialog { width: min(92vw, 780px); box-sizing: border-box; }
+.boundary-repair-dialog::backdrop { background: rgb(10 20 30 / 60%); }
+.boundary-repair-crops { display: flex; gap: 12px; }
+.boundary-repair-crops figure { flex: 1; min-width: 0; margin: 0; }
+.boundary-repair-crops canvas { width: 100%; max-height: 48vh; object-fit: contain; image-rendering: pixelated; }

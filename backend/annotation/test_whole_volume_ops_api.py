@@ -156,6 +156,393 @@ class WholeVolumeOpsApiTestCase(TestCase):
         return mask
 
 
+class BinarySplitPreview(WholeVolumeOpsApiTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(override_settings(MITO_DATA_ROOT=self.root))
+
+    def split(self, mode, **kwargs):
+        return self.client.post(f"/api/tasks/{self.task.pk}/split-components/",
+                                {"label": 5, "mode": mode, **kwargs}, content_type="application/json")
+
+    def test_stream_flushes_a_complete_candidate_before_requesting_the_next(self):
+        import json
+        import zlib
+        mask = np.zeros(SHAPE, dtype=np.int32)
+        mask[:, 2:17, 2:18] = 5
+        self._seed_working_copy(mask)
+        expected = self.split("preview_two").json()["candidates"]
+        self.assertGreater(len(expected), 1)
+        response = self.client.post(f"/api/tasks/{self.task.pk}/split-components/",
+                                    {"label": 5, "mode": "preview_two", "stream": True},
+                                    content_type="application/json", HTTP_ACCEPT_ENCODING="gzip")
+        self.assertTrue(response.streaming)
+        self.assertEqual(response["Content-Encoding"], "gzip")
+        decoder = zlib.decompressobj(wbits=31)
+        chunks = iter(response.streaming_content)
+        first = json.loads(decoder.decompress(next(chunks)))
+        self.assertEqual(first["candidate"], expected[0])
+        rest = b"".join(decoder.decompress(chunk) for chunk in chunks)
+        records = [json.loads(line) for line in rest.splitlines()]
+        self.assertEqual([r["candidate"] for r in records[:-1]], expected[1:])
+        self.assertEqual(records[-1], {"done": True})
+        np.testing.assert_array_equal(self._read_working(), mask)
+
+    def test_indexed_and_cold_bounds_match_draft_overlays_on_every_axis(self):
+        from annotation import services
+        from annotation.cellable_port import labels_3d
+        from annotation.visualization.slice_io import encode_label_rle
+
+        mask = self._two_blobs()
+        mask[0, 0, 0] = 88
+        path = self._seed_working_copy(mask)
+        for dim, axis in enumerate(("z", "y", "x")):
+            plane = np.take(mask, 0, axis=dim).copy()
+            plane[plane == 5] = 0
+            plane[0, 0] = 5
+            pending = [{"index": 0, "shape": list(plane.shape), "runs": encode_label_rle(plane)}]
+            reader = services._LazyPlanLabels(self.task, axis, pending)
+            bbox, maximum, _ = services._scan_label_bbox(reader, 5)
+            expected = mask.copy()
+            np.moveaxis(expected, dim, 0)[0] = plane
+            crop = tuple(slice(a, b) for a, b in zip(bbox[::2], bbox[1::2]))
+            np.testing.assert_array_equal(services._load_label_crop(reader, bbox), expected[crop])
+            for warm in (False, True):
+                labels_3d.forget_summary(path)
+                if warm:
+                    labels_3d.label_summary(path)
+                self.assertEqual(services._binary_label_extent(reader, 5), (bbox, maximum))
+            reader.close()
+
+    def test_slicewise_depth_matches_reference_with_anisotropy_and_border_hits(self):
+        from scipy import ndimage as ndi
+        from annotation.cellable_port.binary_split import _interior_depth
+
+        rng = np.random.default_rng(123)
+        for shape in [(9, 7, 13), (1, 4, 3), (5, 1, 1)]:
+            mask = rng.random(shape) > 0.1
+            spacing = np.array([4.0, 1.15, 1.0], dtype=np.float32)
+            expected = ndi.distance_transform_edt(np.pad(mask, 1), sampling=spacing)
+            np.testing.assert_array_equal(_interior_depth(mask, spacing),
+                                          expected[1:-1, 1:-1, 1:-1].astype(np.float32))
+
+    def test_binary_limit_uses_box_including_background_and_accepts_exact_limit(self):
+        import math
+
+        mask = self._two_blobs()
+        self._seed_working_copy(mask)
+        dims = tuple(int(coords.max() - coords.min() + 1) for coords in np.where(mask == 5))
+        voxels = math.prod(dims)
+        for variable in ("MITO_BINARY_PREVIEW_MAX_VOXELS", "MITO_TOOL_PLAN_MAX_VOXELS"):
+            limits = dict(MITO_BINARY_PREVIEW_MAX_VOXELS=str(voxels), MITO_TOOL_PLAN_MAX_VOXELS=str(voxels))
+            limits[variable] = str(voxels - 1)
+            with mock.patch.dict("os.environ", limits):
+                response = self.split("preview_two")
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(f"{voxels:,} bounding-box voxels", response.json()["detail"])
+        with mock.patch.dict("os.environ", {"MITO_BINARY_PREVIEW_MAX_VOXELS": str(voxels)}):
+            self.assertEqual(self.split("preview_two").status_code, 200)
+
+    def test_automatic_neck_separates_a_side_lobe_from_an_elongated_body(self):
+        from annotation.cellable_port.binary_split import binary_candidates
+
+        z, y, x = np.ogrid[:25, :45, :90]
+        body = (z-12)**2 + (y-14)**2 + (x-np.clip(x, 20, 75))**2 <= 7**2
+        body |= (z-12)**2 + (y-14)**2 + (x-23)**2 <= 8**2
+        side = (z-12)**2 + (y-32)**2 + (x-np.clip(x, 19, 35))**2 <= 5**2
+        mask = body | side
+        mask[12, 20:29, 26] = True
+        candidates = list(binary_candidates(mask, np.zeros(mask.shape, dtype=np.uint8), (1,1,1), []))
+        name, child = candidates[0]
+        self.assertEqual(name, "Narrow neck")
+        self.assertEqual(child[12,14,23], child[12,14,75])
+        self.assertNotEqual(child[12,14,23], child[12,32,26])
+        np.testing.assert_array_equal(child[body], np.full(body.sum(), child[12,14,23]))
+        np.testing.assert_array_equal(child[side], np.full(side.sum(), child[12,32,26]))
+
+    def test_native_preview_preserves_single_voxels_color_and_axis_order(self):
+        import base64
+        mask = np.zeros(SHAPE, dtype=np.int32)
+        mask[1:4, 3:7, 2:8] = 5
+        mask[2, 8, 12] = 5
+        self._seed_working_copy(mask)
+        seeds = [{"z": 1, "y": 3, "x": 2}, {"z": 2, "y": 8, "x": 12}]
+        preview, = self.split("preview_two", surface_format="voxels_v1", seeds=seeds).json()["candidates"]
+        self.assertNotIn("meshes", preview)
+        grid = preview["voxels"]
+        expected = mask[1:4, 3:9, 2:13].copy()
+        expected[expected == 5] = 1
+        expected[1, 5, 10] = 2
+        data = np.frombuffer(base64.b64decode(grid["data"]), dtype=np.uint8)
+        indices = np.arange(expected.size)
+        labels = (data[indices // 4] >> ((indices % 4) * 2)) & 3
+        np.testing.assert_array_equal(labels.reshape(grid["shape"]), expected)
+
+    def test_automatic_split_skips_speck_but_can_split_the_main_body(self):
+        mask = self._two_blobs()
+        mask[2, 6, 6:15] = 5
+        mask[2, 6:15, 14] = 5
+        mask[0, 0, 0] = 5
+        self._seed_working_copy(mask)
+        candidates = self.split("preview_two").json()["candidates"]
+        self.assertTrue(candidates)
+        for candidate in candidates:
+            self.assertGreaterEqual(min(candidate["counts"]), 32)
+            self.assertEqual(sum(candidate["counts"]), np.count_nonzero(mask == 5))
+            plan = self.split("apply_two", choice=candidate["key"]).json()
+            after = self._apply_z_plan(mask, plan)
+            self.assertEqual(after[0, 0, 0], 5)
+            self.assertEqual(np.count_nonzero(after == plan["new_label_ids"][0]), candidate["counts"][1])
+        np.testing.assert_array_equal(self._read_working(), mask)
+
+    def test_tiny_label_offers_seeded_override_instead_of_an_automatic_split(self):
+        mask = np.zeros(SHAPE, dtype=np.int32)
+        mask[1, 1, 1:12] = 5
+        self._seed_working_copy(mask)
+        response = self.split("preview_two")
+        original, = response.json()["candidates"]
+        self.assertEqual(original["counts"], [11, 0])
+        self.assertEqual(self.split("apply_two", choice=original["key"]).status_code, 400)
+        plane = {"frame": original["frame"], "normal": [1, 0, 0], "offset": 0.5}
+        manual, = self.split("preview_two", plane=plane).json()["candidates"]
+        self.assertEqual(manual["counts"], [10, 1])
+        self.assertEqual(self.split("apply_two", plane=plane, choice=manual["key"]).status_code, 200)
+        seeds = [{"z": 1, "y": 1, "x": x} for x in (1, 10)]
+        candidates = self.split("preview_two", seeds=seeds).json()["candidates"]
+        self.assertTrue(candidates)
+        self.assertEqual(sum(candidates[0]["counts"]), 11)
+
+    def test_large_parent_rejects_attached_splinter_even_above_32_voxels(self):
+        from annotation.cellable_port.binary_split import binary_candidates
+
+        z, y, x = np.ogrid[:41, :41, :65]
+        mask = (z-20)**2 + (y-20)**2 + (x-20)**2 <= 18**2
+        mask |= (z-20)**2 + (y-20)**2 + (x-53)**2 <= 3**2
+        mask[20, 20, 37:54] = True
+        image = np.zeros(mask.shape, dtype=np.uint8)
+        self.assertEqual(list(binary_candidates(mask, image, (1,1,1), [])), [])
+        guided = list(binary_candidates(mask, image, (1,1,1), [(20,20,20), (20,20,53)]))
+        self.assertTrue(any(32 < min(child.sum(), mask.sum() - child.sum()) < mask.sum() / 100
+                            for _, child in guided))
+
+    def test_fragment_removal_and_transfer_preserve_the_body_and_neighbor(self):
+        mask = np.zeros(SHAPE, dtype=np.int32)
+        mask[:, 2:10, 2:10] = 5
+        mask[2, 5, 10:14] = 5  # attached spur and two disconnected islands
+        mask[3, 12, 15:17] = 5
+        mask[4, 8, 16] = 5
+        mask[1, 6, 12:17] = 17
+        self._seed_working_copy(mask)
+        original, = self.split("preview_fragment").json()["candidates"]
+        self.assertEqual(len(original["meshes"]), 1)
+        region = {"frame": original["frame"], "projection": np.diag([.05,.05,.05,1]).flatten().tolist(),
+                  "polygon": [[.375,-1],[1,-1],[1,1],[.375,1]]}
+        candidate, = self.split("preview_fragment", region=region).json()["candidates"]
+        self.assertEqual(candidate["counts"][1], 7)
+        self.assertEqual(len(candidate["meshes"]), 2)
+        for dest in (0, 17):
+            plan = self.split("apply_fragment", region=region, choice=candidate["key"], destination=dest).json()
+            self.assertEqual(plan["new_label_ids"], [])
+            expected = mask.copy()
+            expected[(mask == 5) & (np.indices(SHAPE)[2] >= 10)] = dest
+            np.testing.assert_array_equal(self._apply_z_plan(mask, plan), expected)
+        # In Split 2-way the outlined voxels get a fresh ID, even if they form
+        # several islands or cover the larger side of the original label.
+        for left, right, inside in ((.375, 1, np.indices(SHAPE)[2] >= 10),
+                                    (-1, .375, np.indices(SHAPE)[2] < 10)):
+            outline = dict(region, polygon=[[left,-1],[right,-1],[right,1],[left,1]])
+            preview, = self.split("preview_two", region=outline).json()["candidates"]
+            plan = self.split("apply_two", region=outline, choice=preview["key"]).json()
+            fresh, = plan["new_label_ids"]
+            self.assertGreater(fresh, 17)
+            expected = mask.copy()
+            expected[(mask == 5) & inside] = fresh
+            np.testing.assert_array_equal(self._apply_z_plan(mask, plan), expected)
+        for dest in (5, 99, -1, None):
+            self.assertEqual(self.split("apply_fragment", region=region, choice=candidate["key"], destination=dest).status_code, 400)
+        for polygon in ([[.9,.9],[1,.9],[1,1]], [[-1,-1],[1,-1],[1,1],[-1,1]]):
+            self.assertEqual(self.split("preview_fragment", region=dict(region, polygon=polygon)).status_code, 400)
+        self.assertEqual(self.split("preview_fragment", region=dict(region, frame="stale")).status_code, 400)
+        self.client.post(f"/api/tasks/{self.task.pk}/labels/17/lifecycle/", {"action":"verify"}, content_type="application/json")
+        self.assertEqual(self.split("apply_fragment", region=region, choice=candidate["key"], destination=17).status_code, 409)
+        np.testing.assert_array_equal(self._read_working(), mask)
+
+    def test_grouped_3d_points_separate_overlapping_xy_projections_and_keep_ids(self):
+        mask = np.zeros(SHAPE, dtype=np.int32)
+        mask[:2, 5:11, 5:15] = 5
+        mask[3:, 3:14, 2:17] = 5
+        mask[2, 7, 10] = 5  # one contact joining the overlapping slabs
+        mask[2, 18, 18] = 5  # unmarked island
+        mask[1, 17, 4] = 8
+        self._seed_working_copy(mask)
+        overlapping = [(7, 8), (8, 12)]
+        points = [{"group": group, "z": z, "y": y, "x": x}
+                  for group, z in (("A", 1), ("B", 4)) for y, x in overlapping]
+        for swap in (False, True):
+            seeds = [dict(point, group=("B" if point["group"] == "A" else "A"))
+                     for point in points] if swap else points
+            candidates = self.split("preview_two", seeds=seeds).json()["candidates"]
+            self.assertTrue(candidates)
+            for candidate in candidates:
+                plan = self.split("apply_two", seeds=seeds, choice=candidate["key"]).json()
+                after = self._apply_z_plan(mask, plan)
+                fresh, = plan["new_label_ids"]
+                for point in seeds:
+                    self.assertEqual(after[point["z"], point["y"], point["x"]],
+                                     fresh if point["group"] == "B" else 5)
+                self.assertEqual(int((after == fresh).sum()), candidate["counts"][1])
+                self.assertEqual(after[2, 18, 18], 5)
+                np.testing.assert_array_equal(after[mask != 5], mask[mask != 5])
+            if not swap:
+                self.assertGreater(candidates[0]["counts"][1], candidates[0]["counts"][0])
+        for invalid in (points[:2], [*points, dict(points[0], group="B")],
+                        [*points, dict(points[0], z=100)]):
+            self.assertEqual(self.split("preview_two", seeds=invalid).status_code, 400)
+        np.testing.assert_array_equal(self._read_working(), mask)
+
+    def test_outlines_from_two_camera_views_preview_and_apply_the_same_voxels(self):
+        mask = np.zeros(SHAPE, dtype=np.int32)
+        mask[:, 4:14, 3:13] = 5
+        self._seed_working_copy(mask)
+        original, = self.split("preview_fragment").json()["candidates"]
+        matrix = np.diag([.05, .05, .05, 1])
+        # First select high X, then rotate the camera to select high Y instead.
+        rotated = matrix[[1, 0, 2, 3]]
+        polygon = [[.33,-1],[1,-1],[1,1],[.33,1]]
+        views = [{"projection": m.flatten(order="F").tolist(), "polygon": polygon}
+                 for m in (matrix, rotated)]
+        region = {"frame": original["frame"], "outlines": views}
+        _, y, x = np.indices(SHAPE)
+        refined = [views[0], dict(views[1], operation="intersect")]
+        for strokes, spatial_mask in (
+            (views, (x >= 10) | (y >= 11)),
+            (refined, (x >= 10) & (y >= 11)),
+            ([*refined, views[1]], y >= 11),
+        ):
+            chosen = (mask == 5) & spatial_mask
+            selection = dict(region, outlines=strokes)
+            for mode in ("fragment", "two"):
+                preview, = self.split("preview_" + mode, region=selection).json()["candidates"]
+                self.assertEqual(preview["counts"][1], chosen.sum())
+                plan = self.split("apply_" + mode, region=selection, destination=0,
+                                  choice=preview["key"]).json()
+                expected = mask.copy()
+                expected[chosen] = 0 if mode == "fragment" else plan["new_label_ids"][0]
+                np.testing.assert_array_equal(self._apply_z_plan(mask, plan), expected)
+        missed = dict(views[0], operation="intersect", polygon=[[-1,-1],[-.5,-1],[-.5,1],[-1,1]])
+        for invalid in ([], [views[0], views[0]], [None], views * 33,
+                        [refined[1]], [views[0], dict(views[0], operation="intersect")],
+                        [views[0], missed], [dict(views[0], operation="invalid")]):
+            self.assertEqual(self.split("preview_fragment", region=dict(region, outlines=invalid)).status_code, 400)
+        np.testing.assert_array_equal(self._read_working(), mask)
+
+    def test_manual_plane_preview_and_apply_use_the_same_full_resolution_partition(self):
+        mask = np.zeros(SHAPE, dtype=np.int32)
+        mask[:, 4:15, 3:17] = 5
+        mask[:, 1, 1] = 19
+        self._seed_working_copy(mask)
+        auto = self.split("preview_two").json()["candidates"][0]
+        # World-space X is local to the label bbox, regardless of viewing axis.
+        plane = {"frame": auto["frame"], "normal": [1, 0, 0], "offset": 3.5}
+        response = self.split("preview_two", axis="x", plane=plane)
+        self.assertEqual(response.status_code, 200, response.content[:200])
+        candidate, = response.json()["candidates"]
+        self.assertEqual(candidate["name"], "Manual cut")
+        self.assertEqual(candidate["frame"], auto["frame"])
+        result = self.split("apply_two", plane=plane, choice=candidate["key"]).json()
+        after = self._apply_z_plan(mask, result)
+        expected = mask.copy()
+        expected[:, 4:15, 3:7] = result["new_label_ids"][0]
+        np.testing.assert_array_equal(after, expected)
+        for invalid in (dict(plane, offset=1000), dict(plane, normal=[0,0,0]), dict(plane, frame="stale")):
+            self.assertEqual(self.split("preview_two", plane=invalid).status_code, 400)
+        self.assertEqual(self.split("apply_two", plane=dict(plane, offset=5.5), choice=candidate["key"]).status_code, 400)
+        np.testing.assert_array_equal(self._read_working(), mask)
+
+    def test_manual_plane_uses_physical_xyz_and_rejects_fragmented_sides(self):
+        from annotation.cellable_port.binary_split import manual_partition
+
+        mask = np.ones((5, 9, 11), dtype=bool)
+        plane = {"normal": [0, 0, 1], "offset": 3.5, "frame": "parent"}
+        cut = manual_partition(mask, (3,1,1), plane, "parent")
+        self.assertFalse(cut[:2].any())
+        self.assertTrue(cut[2:].all())
+        mask[:, 3:6, 2:] = False  # A U; splitting across both arms gives three pieces.
+        with self.assertRaisesRegex(ValueError, "disconnected fragments"):
+            manual_partition(mask, (3,1,1), dict(plane, normal=[1,0,0]), "parent")
+
+    def test_partition_cache_uses_image_mask_spacing_and_seeds(self):
+        from unittest.mock import patch
+        from annotation.cellable_port import binary_split as binary
+
+        shape = (4, 9, 12)
+        mask = np.ones(shape, dtype=bool)
+        image = np.zeros(shape, dtype=np.uint8)
+        spacing = (2.0, 1.0, 1.0)
+        seeds = [(1, 2, 2), (2, 6, 8)]
+        with patch.object(binary, "binary_candidates", wraps=binary.binary_candidates) as calculate:
+            base = list(binary.cached_binary_candidates(mask, image, spacing, seeds))
+            repeated = list(binary.cached_binary_candidates(mask.copy(), image.copy(), spacing, seeds))
+            self.assertEqual(calculate.call_count, 1)
+            for (name, child), (again, cached) in zip(base, repeated, strict=True):
+                self.assertEqual(name, again)
+                np.testing.assert_array_equal(child, cached)
+            mask[0, 0, 0] = False
+            list(binary.cached_binary_candidates(mask, image, spacing, seeds))
+            image[0, 1] = 100
+            list(binary.cached_binary_candidates(mask, image, spacing, seeds))
+            list(binary.cached_binary_candidates(mask, image, (1.0, 1.0, 1.0), seeds))
+            list(binary.cached_binary_candidates(mask, image, spacing, seeds[::-1]))
+            self.assertEqual(calculate.call_count, 5)
+
+    def test_connected_merge_previews_then_applies_exact_candidate_without_writing(self):
+        mask = self._two_blobs()
+        mask[2, 6, 6:15] = 5
+        mask[2, 6:15, 14] = 5
+        mask[-1, 3, 14] = 9
+        self._seed_working_copy(mask)
+        seeds = [{"z": 1, "y": 4, "x": 4}, {"z": 1, "y": 14, "x": 14}]
+        for markers in ([], seeds):
+            preview = self.split("preview_two", seeds=markers)
+            self.assertEqual(preview.status_code, 200, preview.content[:200])
+            candidates = preview.json()["candidates"]
+            self.assertGreaterEqual(len(candidates), 1)
+            keys = set()
+            for candidate in candidates:
+                self.assertNotIn(candidate["key"], keys)
+                keys.add(candidate["key"])
+                self.assertTrue(candidate["section"]["png"])
+                self.assertEqual(len(candidate["meshes"]), 2)
+                self.assertTrue(all(m["triangles"] for m in candidate["meshes"]))
+                response = self.split("apply_two", choice=candidate["key"], seeds=markers)
+                self.assertEqual(response.status_code, 200, response.content[:200])
+                plan = response.json()
+                after = self._apply_z_plan(mask, plan)
+                new, = plan["new_label_ids"]
+                np.testing.assert_array_equal(after[mask != 5], mask[mask != 5])
+                self.assertEqual(list(candidate["counts"]), [int((after == 5).sum()), int((after == new).sum())])
+                self.assertEqual(sum(candidate["counts"]), int((mask == 5).sum()))
+                if markers:
+                    self.assertNotEqual(after[1, 4, 4], after[1, 14, 14])
+        np.testing.assert_array_equal(self._read_working(), mask)
+        pending = self._verified_pending_erase(9)
+        self.assertEqual(self.split("preview_two", pending_slices=pending).status_code, 409)
+
+    def test_disconnected_and_stale_choices(self):
+        from annotation.visualization.slice_io import encode_label_rle
+        mask = self._two_blobs()
+        self._seed_working_copy(mask)
+        candidate, = self.split("preview_two").json()["candidates"]
+        self.assertEqual(candidate["name"], "Disconnected pieces")
+        changed = mask[0].copy()
+        changed[2, 2] = 0
+        pending = [{"index": 0, "shape": list(changed.shape), "runs": encode_label_rle(changed)}]
+        response = self.split("apply_two", choice=candidate["key"], pending_slices=pending)
+        self.assertEqual(response.status_code, 400)
+        np.testing.assert_array_equal(self._read_working(), mask)
+        self.assertEqual(self.split("preview_two", seeds=[{"z": 0, "y": 0, "x": 0}] * 2).status_code, 400)
+
+
 class SaveRejectsAnOutOfRangeSlice(WholeVolumeOpsApiTestCase):
     """A destructive whole-slice write must not be silently redirected.
 

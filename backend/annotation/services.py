@@ -3368,6 +3368,7 @@ class _LazyPlanLabels:
         image = None
         self.axis = axis
         self.source = None
+        self.source_path = None
         candidates = [resolve_path(working_label_rel_path(task.volume))]
         if task.volume.label_location:
             candidates.append(resolve_path(task.volume.label_location))
@@ -3379,6 +3380,7 @@ class _LazyPlanLabels:
                 if tuple(int(value) for value in source.shape) != self.shape:
                     continue
                 self.source = source
+                self.source_path = path
                 break
             except Exception:
                 continue
@@ -3560,6 +3562,47 @@ def _scan_label_bbox(
         max(0, y0 - p), min(reader.shape[1], y1 + p + 1),
         max(0, x0 - p), min(reader.shape[2], x1 + p + 1),
     ), max_label, used_labels
+
+
+def _binary_label_extent(reader, target):
+    """Use the editor's current index or search bounded slabs in their native dtype."""
+    import numpy as np
+    from .cellable_port.labels_3d import cached_label_extent
+
+    boxes = []
+    highest = 0
+    indexed = None
+    if reader.source_path is not None and (not reader.pending or reader.axis == "z"):
+        indexed = cached_label_extent(reader.source_path, target, reader.pending)
+
+    def include(slab, z):
+        nonlocal highest
+        highest = max(highest, int(slab.max()))
+        hit = slab == target
+        zs = np.flatnonzero(hit.any(axis=(1, 2)))
+        if zs.size:
+            ys = np.flatnonzero(hit.any(axis=(0, 2)))
+            xs = np.flatnonzero(hit.any(axis=(0, 1)))
+            boxes.append((z + int(zs[0]), z + int(zs[-1]) + 1, int(ys[0]),
+                          int(ys[-1]) + 1, int(xs[0]), int(xs[-1]) + 1))
+
+    if indexed is not None:
+        bounds, highest = indexed
+        if bounds is not None:
+            boxes.append(bounds)
+        for z, plane in reader.pending.items():
+            include(plane[None], z)
+    else:
+        step = max(1, (8 << 20) // (4 * reader.shape[1] * reader.shape[2]))
+        for z in range(0, reader.shape[0], step):
+            stop = min(z + step, reader.shape[0])
+            if reader.source is not None and not reader.pending:
+                include(np.asarray(reader.source[z:stop]), z)
+            else:
+                include(reader.read_z_slab(z, stop), z)
+    if not boxes:
+        return None, highest
+    return tuple((min if i % 2 == 0 else max)(v) for i, v in enumerate(zip(*boxes))), highest
 
 
 def _load_label_crop(reader: _LazyPlanLabels, bbox):
@@ -3744,6 +3787,154 @@ def plan_split_components_task(
         )
         return {**result, "axis": axis, "slices": slices}
     finally:
+        reader.close()
+
+
+def plan_binary_split_task(task, target_label, *, axis, pending_slices, seeds, choice=None, plane=None,
+                           fragment=False, region=None, destination=None, voxel_preview=False):
+    """Complete response for Apply and clients that request all previews together."""
+    results = iter_binary_split_results(task, target_label, axis=axis, pending_slices=pending_slices,
+                                       seeds=seeds, choice=choice, plane=plane, fragment=fragment,
+                                       region=region, destination=destination, voxel_preview=voxel_preview)
+    if choice is None:
+        return {"candidates": list(results)}
+    try:
+        return next(results)
+    finally:
+        results.close()
+
+
+def iter_binary_split_results(task, target_label, *, axis, pending_slices, seeds, choice=None, plane=None,
+                           fragment=False, region=None, destination=None, voxel_preview=False):
+    from itertools import chain
+    import math
+    import os
+    import numpy as np
+    from .cellable_port.binary_split import (cached_binary_candidates, manual_partition, partition_id,
+                                            preview_frame, preview_geometry, preview_section, projected_fragment, preview_voxels)
+    from .visualization.slice_io import _open_volume, resolve_path
+
+    if target_label < 1:
+        raise ValueError("Select a foreground label.")
+    if not isinstance(seeds, list) or not all(isinstance(seed, dict) for seed in seeds):
+        raise ValueError("Invalid seed coordinates.")
+    groups = []
+    if any("group" in seed for seed in seeds):
+        groups = [seed.get("group") for seed in seeds]
+        if any(group not in ("A", "B") for group in groups) or set(groups) != {"A", "B"}:
+            raise ValueError("Place at least one point for A and one for B inside the merged label.")
+    elif len(seeds) not in (0, 2):
+        raise ValueError("Use automatic seeds or place exactly two seeds.")
+    try:
+        points = [tuple(int(seed[k]) for k in ("z", "y", "x")) for seed in seeds]
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Invalid seed coordinates.") from exc
+    _assert_labels_unverified(task.volume, [target_label])
+    if fragment and choice is not None:
+        if region is None or type(destination) is not int or not 0 <= destination <= np.iinfo(np.int32).max or destination == target_label:
+            raise ValueError("Choose background or a different existing label for the selected fragment.")
+        if destination:
+            _assert_labels_unverified(task.volume, [destination])
+    def current_revision():
+        path = _visible_label_path(task.volume)
+        return _working_label_revision(path) if path else None
+
+    revision = current_revision()
+    reader = _LazyPlanLabels(task, axis, pending_slices)
+    large_split_lock = None
+    try:
+        from contextlib import nullcontext
+        from .visualization.slice_io import read_committed_labels
+
+        lock = read_committed_labels(reader.source_path) if reader.source_path is not None else nullcontext()
+        with lock:
+            _assert_pending_verified_labels_unchanged(task.volume, reader)
+            bbox, max_id = _binary_label_extent(reader, target_label)
+            if bbox is None:
+                raise ValueError(f"Label {target_label} is empty.")
+            crop = tuple(slice(a, b) for a, b in zip(bbox[::2], bbox[1::2]))
+            shape = tuple(s.stop - s.start for s in crop)
+            voxels = math.prod(shape)
+            limit = min(int(os.environ.get("MITO_BINARY_PREVIEW_MAX_VOXELS", "8000000")),
+                        int(os.environ.get("MITO_TOOL_PLAN_MAX_VOXELS", "32000000")))
+            if voxels > limit:
+                dims = "×".join(map(str, shape))
+                raise ValueError(f"Label #{target_label} spans {dims} (Z×Y×X), {voxels:,} bounding-box "
+                                 f"voxels. The 2-way preview limit is {limit:,}. Use Seeds → Run Watershed.")
+            if voxels > 16_000_000:
+                # A separate file description per request coordinates all web workers.
+                import fcntl
+                from django.conf import settings
+                large_split_lock = (settings.MITO_DATA_ROOT / ".large-binary-split.lock").open("a+b")
+                try:
+                    fcntl.flock(large_split_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise ValueError("Another large split is in progress. Retry when it finishes.") from exc
+            labels = _load_label_crop(reader, bbox)
+            mask = labels == target_label
+            if choice is None:
+                del labels
+            image = np.asarray(_open_volume(resolve_path(task.volume.image_location))[crop])
+        spacing = _render_voxel_size(task.volume)
+        seeds_local = [tuple(p - s.start for p, s in zip(point, crop)) for point in points]
+        produced = False
+        total = int(mask.sum())
+        frame = preview_frame(mask, bbox, spacing)
+        if region is not None and plane is not None:
+            raise ValueError("Choose a line or an outline.")
+        if fragment or region is not None:
+            selection = np.zeros_like(mask) if region is None else projected_fragment(mask, spacing, region, frame)
+            candidates = [("Fragment selection" if region is not None else "Original", selection)]
+        elif plane is None:
+            candidates = cached_binary_candidates(mask, image, spacing, seeds_local, groups)
+            if not seeds_local and choice is None:
+                first = next(candidates, None)
+                # Keep the native 3D drawing surface available for manual cuts.
+                # The unsplit view is never a choice accepted by apply_two.
+                candidates = ([("Original", np.zeros_like(mask))] if first is None
+                              else chain((first,), candidates))
+        else:
+            candidates = [("Manual cut", manual_partition(mask, spacing, plane, frame))]
+        for name, child in candidates:
+            size = int(child.sum())
+            if not fragment and region is None and (not groups or plane is not None) and size > total - size:
+                child = mask & ~child
+                size = total - size
+            key = partition_id(mask, child, bbox)
+            if choice is not None:
+                if choice != key:
+                    continue
+                if fragment:
+                    new_id = destination
+                    if destination and _binary_label_extent(reader, destination)[0] is None:
+                        raise ValueError(f"Destination label {destination} does not exist.")
+                else:
+                    new_id = max(max_id, max(_reserved_label_ids(task.volume), default=0)) + 1
+                if new_id > np.iinfo(np.int32).max:
+                    raise ValueError("No free instance ID in the supported range.")
+                labels[child] = new_id
+                slices = _planned_crop_slices(reader, axis, bbox, labels, volume=task.volume,
+                                               protected=_verified_label_ids(task.volume))
+                if current_revision() != revision:
+                    raise ValueError("The labels changed during planning. Generate a new preview.")
+                yield {"axis": axis, "slices": slices, "new_label_ids": [] if fragment else [new_id]}
+                return
+            parts = mask.astype(np.uint8)
+            parts[child] = 2
+            if current_revision() != revision:
+                raise ValueError("The labels changed during planning. Generate a new preview.")
+            produced = True
+            geometry = ({"voxels": preview_voxels(parts, spacing)} if voxel_preview
+                        else {"meshes": preview_geometry(parts, spacing)})
+            yield {"key": key, "frame": frame, "origin": list(bbox[::2]), "name": name, "counts": [total - size, size], **geometry,
+                   "section": preview_section(image, parts, bbox[0], focus_fragment=fragment or region is not None)}
+        if choice is not None:
+            raise ValueError("This split has changed. Close the preview and generate new candidates.")
+        if not produced:
+            raise ValueError("No two-way partition found. Place one seed in each mitochondrion.")
+    finally:
+        if large_split_lock is not None:
+            large_split_lock.close()
         reader.close()
 
 

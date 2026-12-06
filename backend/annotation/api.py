@@ -74,6 +74,7 @@ from .services import (
     plan_delete_label_task,
     plan_merge_labels_task,
     plan_split_components_task,
+    plan_binary_split_task,
     plan_watershed_task,
     plan_track_task_batch,
     predict_ai_mask,
@@ -1594,6 +1595,52 @@ class TaskWatershedView(APIView):
         return Response(result)
 
 
+def _stream_split_candidates(request, results):
+    """A newline per complete candidate, including a flush through HTTP gzip."""
+    from gzip import GzipFile
+    from io import BytesIO
+    from secrets import randbelow
+    from django.http import StreamingHttpResponse
+    from django.utils.cache import patch_vary_headers
+    from rest_framework.renderers import JSONRenderer
+    from django.middleware.gzip import re_accepts_gzip
+
+    first = next(results)  # Return normal HTTP errors before sending any headers.
+    renderer = JSONRenderer()
+
+    def records():
+        try:
+            yield renderer.render({"candidate": first}) + b"\n"
+            for candidate in results:
+                yield renderer.render({"candidate": candidate}) + b"\n"
+            yield b'{"done":true}\n'
+        except (ValueError, SliceIOError, OSError) as exc:
+            yield renderer.render({"error": str(exc)}) + b"\n"
+        finally:
+            results.close()
+
+    def compressed():
+        buffer = BytesIO()
+        # Random gzip header padding, as in Django's GZipMiddleware.
+        with GzipFile(filename="a" * randbelow(100), mode="wb", fileobj=buffer, compresslevel=6, mtime=0) as stream:
+            for record in records():
+                stream.write(record)
+                stream.flush()
+                yield buffer.getvalue()
+                buffer.seek(0)
+                buffer.truncate()
+        yield buffer.getvalue()
+
+    gzip_ok = re_accepts_gzip.search(request.headers.get("Accept-Encoding", ""))
+    response = StreamingHttpResponse(compressed() if gzip_ok else records(), content_type="application/x-ndjson")
+    if gzip_ok:
+        response["Content-Encoding"] = "gzip"
+    patch_vary_headers(response, ["Accept-Encoding"])
+    response["Cache-Control"] = "no-store"
+    response["X-Accel-Buffering"] = "no"
+    return response
+
+
 class TaskSplitComponentsView(APIView):
     """3D connected-component split (Split 3D tool) —
     ``POST /api/tasks/<id>/split-components/``. Body: ``{"label": int}``.
@@ -1615,12 +1662,28 @@ class TaskSplitComponentsView(APIView):
         except (TypeError, ValueError):
             return Response({"detail": "label is required."}, status=400)
         try:
-            result = plan_split_components_task(
-                task,
-                target_label,
-                axis=request.data.get("axis", "z"),
-                pending_slices=request.data.get("pending_slices") or [],
-            )
+            args = {"axis": request.data.get("axis", "z"),
+                    "pending_slices": request.data.get("pending_slices") or []}
+            mode = request.data.get("mode", "components")
+            if mode == "components":
+                result = plan_split_components_task(task, target_label, **args)
+            elif mode in ("preview_two", "apply_two", "preview_fragment", "apply_fragment"):
+                args["voxel_preview"] = request.data.get("surface_format") == "voxels_v1"
+                fragment = mode in ("preview_fragment", "apply_fragment")
+                args["region"] = request.data.get("region")
+                if fragment:
+                    args.update(fragment=True, destination=request.data.get("destination"))
+                choice = request.data.get("choice") if mode in ("apply_two", "apply_fragment") else None
+                if mode in ("apply_two", "apply_fragment") and (not isinstance(choice, str) or len(choice) != 64):
+                    raise ValueError("Select a previewed split.")
+                if mode in ("preview_two", "preview_fragment") and request.data.get("stream") is True:
+                    from .services import iter_binary_split_results
+                    return _stream_split_candidates(request, iter_binary_split_results(
+                        task, target_label, **args, seeds=request.data.get("seeds", []), plane=request.data.get("plane")))
+                result = plan_binary_split_task(task, target_label, **args,
+                                                seeds=request.data.get("seeds", []), choice=choice, plane=request.data.get("plane"))
+            else:
+                raise ValueError("Unknown split mode.")
         except VerifiedLabelConflict as exc:
             return Response(
                 {"detail": str(exc), "reason": "verified_label_locked"}, status=409

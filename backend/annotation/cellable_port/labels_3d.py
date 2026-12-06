@@ -289,6 +289,26 @@ def prime_empty_summary(path) -> None:
     }
 
 
+def cached_label_extent(path, target, replaced_z):
+    """Exact disk bounds and maximum ID outside the editor's replaced z planes.
+    Return None on a cold worker so a preview never builds the whole 3D index.
+    """
+    entry = _summary_cache.get(str(path))
+    if entry is None:
+        return None
+    stat = path.stat()
+    if (entry["mtime_ns"] != stat.st_mtime_ns or
+            entry["identity"] != (stat.st_dev, stat.st_ino, stat.st_size)):
+        return None
+    stats = entry["stats"]
+    if not replaced_z and entry["derived"] is not None:
+        return entry["derived"]["bboxes"].get(target), max(stats, default=0)
+    per_z = {z: values for z, values in stats.get(target, {}).items() if z not in replaced_z}
+    bounds = _derive_summary({target: per_z})["bboxes"].get(target)
+    highest = max((lid for lid, planes in stats.items() if any(z not in replaced_z for z in planes)), default=0)
+    return bounds, highest
+
+
 def label_bboxes(path) -> dict:
     """``{label_id: (z1, z2, y1, y2, x1, x2)}`` for the whole working copy —
     one cached scan (see :func:`label_summary`), not one scan per label."""

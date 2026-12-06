@@ -16,6 +16,7 @@ const harness = vi.hoisted(() => ({
   runSplitComponents: vi.fn(),
   runWatershed: vi.fn(),
   predictMaskFromBox: vi.fn(),
+  binarySplitProps: vi.fn(),
 }));
 
 vi.mock("../../auth/AuthContext", () => ({ useAuth: () => ({ user: { id: 4 } }) }));
@@ -24,6 +25,13 @@ vi.mock("../rendering", () => ({
   ChunkRenderedImageSource: class {},
 }));
 vi.mock("./Labels3DPanel", () => ({ default: () => <div /> }));
+// The 3D split dialog needs WebGL; the canvas only needs its Apply callback.
+vi.mock("./BinarySplitReview", () => ({
+  default: (props: unknown) => {
+    harness.binarySplitProps(props);
+    return <div />;
+  },
+}));
 vi.mock("../../api/viewer", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../api/viewer")>()),
   fetchObjectUrl: harness.fetchObjectUrl,
@@ -311,5 +319,28 @@ describe("tool-created labels are saved with their origin", () => {
       [0, { 9: "split" }],
       [1, { 9: "split" }],
     ]);
+  });
+
+  it("sends split for the new id of an applied two-way split", async () => {
+    mount();
+    await ready();
+    setActive(5);
+    fireEvent.click(screen.getByRole("button", { name: "Split" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Preview 2-way split" }));
+    await waitFor(() => expect(harness.binarySplitProps).toHaveBeenCalled());
+    const props = harness.binarySplitProps.mock.lastCall![0] as {
+      onApply: (axis: "z", slices: unknown[], newLabelIds: number[]) => Promise<boolean>;
+    };
+    let applied = false;
+    await act(async () => {
+      applied = await props.onApply(
+        "z",
+        [{ index: 0, shape: [H, W], before_runs: storedRuns(), runs: plannedRuns() }],
+        [9],
+      );
+    });
+    expect(applied).toBe(true);
+    await save();
+    expect(sentOrigins()).toEqual([{ 9: "split" }]);
   });
 });
