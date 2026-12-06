@@ -1065,6 +1065,10 @@ export default function AnnotationCanvas({
     trackedIds?: number[];
   } | null>(null);
   const trackPromptFinalizeWhenReadyRef = useRef(false);
+  /** Classes queued with "Track selected class": their id already belongs to
+   * a label the annotator made, so propagating them never registers it as a
+   * tool-made (tracking) label, even before it is saved. */
+  const existingTrackClassesRef = useRef(new Set<number>());
   const trackPromptDrawingRef = useRef(false);
   const trackPromptLastRef = useRef<[number, number] | null>(null);
   const trackPromptBoxRef = useRef<BoxDrag | null>(null);
@@ -5203,6 +5207,55 @@ export default function AnnotationCanvas({
     }
   }, [allocateFreshLabelId, index, persistTrackingPrompt, selectTrackingPrompt, trackingPrompts]);
 
+  // Reuse is separate from Add: Add must keep minting a fresh instance ID.
+  // Read the displayed plane (including unsaved edits), never the initial
+  // prediction, and copy its mask into a prompt without touching label pixels.
+  const existingTrackClassIssue = sliceLoading || idsIndexRef.current !== index
+    ? "Wait for this layer to finish loading."
+    : verifiedIds.has(activeId)
+      ? `Unverify class ${activeId} before tracking it.`
+      : activeId < 1 || !instances.includes(activeId)
+        ? "Select an existing label on this layer first."
+        : null;
+
+  const queueExistingTrackingPrompt = useCallback(async () => {
+    if (axis !== "z" || sliceLoading || idsIndexRef.current !== indexRef.current || tracking || trackingPendingReview) return;
+    const classId = activeIdRef.current;
+    if (verifiedIdsRef.current.has(classId)) {
+      showError(`Unverify class ${classId} before tracking it.`);
+      return;
+    }
+    const ids = idsRef.current;
+    const [h, w] = shapeRef.current;
+    if (classId < 1 || !ids || ids.length !== h * w || !ids.some((id) => id === classId)) {
+      showError("Select an existing label on this layer first.");
+      return;
+    }
+    existingTrackClassesRef.current.add(classId);
+    if (trackingPrompts.some((prompt) => prompt.parent_id === classId)) {
+      selectTrackingPrompt(classId);
+      return; // Preserve any hand-edited seeds and explicit range already queued.
+    }
+    const seedZ = indexRef.current;
+    const mask = Uint8Array.from(ids, (id) => Number(id === classId));
+    const prompt: TrackingPrompt = {
+      parent_id: classId,
+      subclasses: [{ index: 1, seeds: [{ z: seedZ, shape: [h, w], rle: trueRunsRLE(mask) }] }],
+      start_z: seedZ,
+      end_z: seedZ,
+      z_range: [seedZ, seedZ],
+      status: "ready",
+    };
+    try {
+      await persistTrackingPrompt(prompt);
+      // Re-adding a previously removed ID must not reuse its old seed canvas.
+      trackPromptDraftRef.current = null;
+      setSelectedTrackParent(classId);
+    } catch (e) {
+      showError(e instanceof Error ? e.message : "Could not queue the existing class");
+    }
+  }, [axis, sliceLoading, tracking, trackingPendingReview, trackingPrompts, selectTrackingPrompt, persistTrackingPrompt]);
+
   /** Commit the annotator's explicit inclusive Start/End for one parent.
    *
    * Applied optimistically so the fields respond immediately, then persisted.
@@ -5287,7 +5340,9 @@ export default function AnnotationCanvas({
         (result.results ?? []).flatMap((item) => [item.final_id, ...(item.branch_ids ?? [])]),
       )];
       if (!(await applyPendingToolPlan(result.axis, result.slices, {
-        origins: trackedIds.map((id) => [id, "tracking"]),
+        origins: trackedIds
+          .filter((id) => !existingTrackClassesRef.current.has(id))
+          .map((id) => [id, "tracking"]),
         retainForTrackReview: true,
       }))) {
         throw new Error("Track result became stale before it could be applied.");
@@ -7332,6 +7387,8 @@ export default function AnnotationCanvas({
             onSelectPrompt={selectTrackingPrompt}
             onRange={(parentId, startZ, endZ) => void setTrackingPromptRange(parentId, startZ, endZ)}
             onQueueActive={() => void queueActiveTrackingPrompt()}
+            onQueueExisting={() => void queueExistingTrackingPrompt()}
+            existingClassIssue={existingTrackClassIssue}
             onPromptTool={changeTrackPromptTool}
             onSaveProgress={() => void saveTrackProgress()}
             onPromptBrushSize={setTrackPromptBrushSize}

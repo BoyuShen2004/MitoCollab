@@ -42,7 +42,7 @@ export default function TrackRail({
   axisIsZ, prompts, selectedParentId,
   pendingReview, reviewAction, promptUndoCount, promptRedoCount,
   overwriteMode, layerCount, historyBusy = false,
-  onSelectPrompt, onQueueActive, onRange,
+  onSelectPrompt, onQueueActive, onQueueExisting, existingClassIssue, onRange,
   onPromptTool, onSaveProgress, onPromptBrushSize, onPromptEraserSize,
   onClearSeed, onRemovePrompt,
   onPromptUndo, onPromptRedo, onOverwriteMode, onPropagateAll, onPropagateSelected, onReview,
@@ -68,6 +68,9 @@ export default function TrackRail({
   /** Commit an explicit inclusive range, in 0-based API z. */
   onRange: (parentId: number, startZ: number | null, endZ: number | null) => void;
   onQueueActive: () => void;
+  /** Reuse the selected instance ID with its current-layer mask as a seed. */
+  onQueueExisting?: () => void;
+  existingClassIssue?: string | null;
   onPromptTool: (tool: TrackingPromptTool | null) => void;
   onSaveProgress: () => void;
   onPromptBrushSize: (size: number) => void; onPromptEraserSize: (size: number) => void;
@@ -199,6 +202,14 @@ export default function TrackRail({
             {!prompts.length && <p className="muted track-queue-empty">No classes queued. Add a class, then draw a seed.</p>}
           </div>
           <button type="button" className="track-add-class" onClick={onQueueActive} disabled={reviewLocked} title="Mint a fresh class id (same as Select → New), set it Active, and add it to the Track queue">Add class {addClassId} to queue</button>
+          {onQueueExisting && <>
+            <button type="button" className="secondary track-add-class"
+              onClick={onQueueExisting}
+              disabled={reviewLocked || tracking || historyBusy || Boolean(existingClassIssue)}
+              title={existingClassIssue ?? "Keep the selected label ID and use its mask on this layer as a seed. Existing queued prompts are kept."}
+            >Track selected class {activeId}</button>
+            <p className="muted">{existingClassIssue ?? "Uses the current layer as a seed; keeps the original class ID."}</p>
+          </>}
           {/* The range belongs to the selected class, so with nothing selected
               these are a placeholder rather than an editable "1" that would
               read as a real value the annotator had chosen. */}

@@ -152,4 +152,30 @@ describe("Track result origin", () => {
     // Reject restores the empty plane; whatever Save writes carries no origin.
     for (const call of track.putLabelIds.mock.calls) expect(call[8]).toBeUndefined();
   });
+
+  it("sends no tracking origin for an existing class the annotator tracked", async () => {
+    // Label 9 is drawn on this layer but unknown to the server (as an unsaved
+    // hand-drawn label is). "Track selected class" keeps its id, so the
+    // propagated label is the annotator's, not a tool-made one.
+    api.getLabelIds.mockResolvedValue({ shape: [4, 4], runs: [[9, 2], [0, 14]] });
+    track.getTrackingPrompts.mockResolvedValue({ version: 1, items: [], pending_review: null });
+    track.putTrackingPrompt.mockImplementation(async (_id: number, prompt: unknown) => prompt);
+    render(
+      <AnnotationCanvas taskId={5} volumeId={3} zStart={0} zEnd={3} initialActiveId={9} editable api={api as never} />,
+    );
+    const trackExisting = await screen.findByRole("button", { name: "Track selected class 9" });
+    await waitFor(() => expect((trackExisting as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(trackExisting);
+    await waitFor(() => expect(track.putTrackingPrompt).toHaveBeenCalledTimes(1));
+    await screen.findByText("Class 9");
+    await waitFor(() => expect(propagateButton().disabled).toBe(false));
+    await userEvent.click(propagateButton());
+    await waitFor(() => expect(confirmButton().disabled).toBe(false));
+    await userEvent.click(confirmButton());
+    await waitFor(() => expect(confirmButton().disabled).toBe(true));
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(track.putLabelIds).toHaveBeenCalled());
+    for (const call of track.putLabelIds.mock.calls) expect(call[8]).toBeUndefined();
+  });
 });
+

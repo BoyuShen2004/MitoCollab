@@ -161,9 +161,9 @@ function pointer(
   el.dispatchEvent(ev);
 }
 
-function mount(zStart = 0) {
+function mount(zStart = 0, initialActiveId?: number) {
   return render(
-    <AnnotationCanvas taskId={5} volumeId={3} zStart={zStart} zEnd={3} editable api={api as never} />,
+    <AnnotationCanvas taskId={5} volumeId={3} zStart={zStart} zEnd={3} initialActiveId={initialActiveId} editable api={api as never} />,
   );
 }
 
@@ -498,5 +498,91 @@ describe("Track seeds on one layer", () => {
     // 8-connected components once the server looks at the 4x4 grid.
     expect(seeds[0].rle).toEqual([[0, 2], [14, 2]]);
     expect(prompt.status).toBe("ready");
+  });
+});
+
+
+describe("Track an existing label", () => {
+  beforeEach(() => {
+    for (const fn of Object.values(track)) fn.mockReset();
+    track.fetchObjectUrl.mockImplementation(async (path: string) => `blob:${path}`);
+    track.getTrackingPrompts.mockResolvedValue({ version: 1, items: [], pending_review: null });
+    track.putTrackingPrompt.mockImplementation(async (_id: number, prompt: unknown) => prompt);
+    api.getLabelIds.mockReset().mockResolvedValue({
+      shape: [4, 4], runs: [[1, 2], [7, 2], [0, 12]],
+    });
+    api.getLabelsSummary.mockReset().mockResolvedValue({
+      labels: [], stats: { total: 0, proposed: 0, edited: 0, verified: 0 },
+    });
+  });
+
+  it("queues the selected ID and its current-layer mask without propagation or relabeling", async () => {
+    mount(2, 1);
+    const button = await screen.findByRole("button", { name: "Track selected class 1" });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(button);
+    await waitFor(() => expect(track.putTrackingPrompt).toHaveBeenCalledTimes(1));
+    expect(track.putTrackingPrompt.mock.calls[0][1]).toEqual({
+      parent_id: 1,
+      subclasses: [{ index: 1, seeds: [{ z: 2, shape: [4, 4], rle: [[0, 2]] }] }],
+      start_z: 2, end_z: 2, z_range: [2, 2], status: "ready",
+    });
+    await screen.findByText("Class 1");
+    expect(track.trackTaskBatch).not.toHaveBeenCalled();
+    // Clicking again selects the saved queue entry, preserving hand edits.
+    await userEvent.click(button);
+    expect(track.putTrackingPrompt).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves existing seeds and the chosen range when the class is already queued", async () => {
+    const queued = {
+      ...emptyPrompt, parent_id: 1, start_z: 0, end_z: 3,
+      subclasses: [{ index: 1, seeds: [{ z: 0, shape: [4, 4], rle: [[6, 2]] }] }],
+      status: "ready",
+    };
+    track.getTrackingPrompts.mockResolvedValue({ version: 1, items: [queued], pending_review: null });
+    mount(0, 1);
+    const button = await screen.findByRole("button", { name: "Track selected class 1" });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(button);
+    expect(track.putTrackingPrompt).not.toHaveBeenCalled();
+    expect(track.trackTaskBatch).not.toHaveBeenCalled();
+  });
+
+  it("uses unsaved mask corrections as the seed, without forcing Save", async () => {
+    track.predictMaskFromPoints.mockResolvedValue({ shape: [4, 4], runs: bottomRightPair });
+    mount(0, 1);
+    const button = await screen.findByRole("button", { name: "Track selected class 1" });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(screen.getByRole("button", { name: /^Point Mask$/ }));
+    const overlay = document.querySelector(".canvas-stage canvas:not([aria-label])")!;
+    pointer(overlay, "pointerdown", { clientX: 390, clientY: 390 });
+    await waitFor(() => expect(track.predictMaskFromPoints).toHaveBeenCalledTimes(1));
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() => expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(button);
+    await waitFor(() => expect(track.putTrackingPrompt).toHaveBeenCalledTimes(1));
+    expect(track.putTrackingPrompt.mock.calls[0][1].subclasses[0].seeds[0].rle)
+      .toEqual([[0, 2], [14, 2]]);
+  });
+
+  it("requires an actual label on the displayed layer", async () => {
+    mount(0, 19);
+    await screen.findByText("Select an existing label on this layer first.");
+    const button = screen.getByRole("button", { name: "Track selected class 19" });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.click(button);
+    expect(track.putTrackingPrompt).not.toHaveBeenCalled();
+  });
+
+  it("does not allow verified labels to enter propagation", async () => {
+    api.getLabelsSummary.mockResolvedValue({
+      labels: [{ id: 1, state: "verified", voxel_count: 2, origin: "imported", z_start: 0, z_end: 0, verified_at: "2026-10-29T20:00:00Z" }],
+      stats: { total: 1, proposed: 0, edited: 0, verified: 1 },
+    } as never);
+    mount(0, 1);
+    await screen.findByText("Unverify class 1 before tracking it.");
+    expect((screen.getByRole("button", { name: "Track selected class 1" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(track.putTrackingPrompt).not.toHaveBeenCalled();
   });
 });
