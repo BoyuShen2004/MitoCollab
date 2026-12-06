@@ -5,7 +5,7 @@
 // each slice with the header and hand back an object URL. Volume SliceViewer
 // keeps those URLs in a bounded LRU; task View/Annotate share AnnotationCanvas.
 
-import { api, ApiError } from "./client";
+import { api, apiRequest, ApiError } from "./client";
 import {
   authedChunkEndpoints,
   type ChunkEndpoints,
@@ -275,6 +275,12 @@ export const getLabelIds = (taskId: number, axis: Axis, index: number, signal?: 
     signal,
   );
 
+/** A label-layer write. `changed_label_ids` lists every id whose voxels the
+ * write changed on disk (absent from servers that predate it). */
+export interface LabelWriteResult extends LabelState {
+  changed_label_ids?: number[];
+}
+
 export const putLabelIds = (
   taskId: number,
   axis: Axis,
@@ -284,8 +290,11 @@ export const putLabelIds = (
   origin: "manual" | "ai" = "manual",
   roiOnly = false,
   expectedRevision = "",
+  /** Brand-new ids on this plane that a tool made: they register as Proposed
+   * with this origin instead of as hand-drawn Edited labels. */
+  newLabelOrigins?: Record<number, "ai" | "tracking" | "split" | "watershed">,
 ) =>
-  api.put<LabelState>(`/tasks/${taskId}/label-ids/`, {
+  api.put<LabelWriteResult>(`/tasks/${taskId}/label-ids/`, {
     axis,
     index,
     shape,
@@ -293,7 +302,45 @@ export const putLabelIds = (
     origin,
     roi_only: roiOnly,
     expected_revision: expectedRevision,
+    ...(newLabelOrigins ? { new_label_origins: newLabelOrigins } : {}),
   });
+
+export interface LabelSavePlane {
+  index: number;
+  runs: [number, number][];
+  roi_only: boolean;
+  /** As `putLabelIds`'s `newLabelOrigins`, for the new ids on this plane. */
+  new_label_origins?: Record<number, "ai" | "tracking" | "split" | "watershed">;
+}
+
+export const putLabelBatch = (
+  taskId: number, axis: Axis, shape: [number, number], slices: LabelSavePlane[],
+  origin: "manual" | "ai", expectedRevision: string,
+) => api.put<LabelWriteResult>(`/tasks/${taskId}/label-ids/`, {
+  axis, shape, slices, origin, expected_revision: expectedRevision,
+});
+
+/** Bound both the decoded backend working set and the JSON request size.
+ * A single unusually dense plane still uses the original single-plane PUT. */
+export function* labelSaveBatches<T extends LabelSavePlane>(
+  planes: Iterable<T>, pixelsPerPlane: number, hasRevision: boolean,
+): Generator<T[]> {
+  const maxCount = hasRevision
+    ? Math.max(1, Math.min(64, Math.floor(32 * 1024 * 1024 / pixelsPerPlane)))
+    : 1;
+  let group: T[] = [];
+  let runs = 0;
+  for (const plane of planes) {
+    if (group.length && (group.length >= maxCount || runs + plane.runs.length > 250_000)) {
+      yield group;
+      group = [];
+      runs = 0;
+    }
+    group.push(plane);
+    runs += plane.runs.length;
+  }
+  if (group.length) yield group;
+}
 
 /** Decode row-major RLE runs into a flat Int32Array of instance ids. */
 export function decodeRuns(runs: [number, number][], size: number): Int32Array {
@@ -438,6 +485,8 @@ export const warmEmbedding = (
     signal,
   );
 
+export type SeedGroup = "A" | "B";
+
 export interface WatershedSeed {
   z: number;
   y: number;
@@ -517,6 +566,92 @@ export const runSplitComponents = (
   label, axis, pending_slices: pendingSlices,
 });
 
+export interface SplitPlane {
+  frame: string;
+  normal: [number, number, number];
+  offset: number;
+}
+
+export interface PreviewVoxels {
+  shape: [number, number, number];
+  spacing: [number, number, number];
+  data: string;
+}
+
+export interface BinarySplitCandidate {
+  origin?: [number, number, number];
+  voxels?: PreviewVoxels;
+  frame?: string;
+  key: string;
+  name: string;
+  counts: [number, number];
+  meshes?: { xyz: number[]; triangles: number[] }[];
+  section: { z: number; png: string };
+}
+
+export interface FragmentOutline {
+  operation?: "add" | "intersect";
+  polygon: [number, number][];
+  projection: number[];
+}
+
+export interface FragmentRegion {
+  frame: string;
+  outlines: FragmentOutline[];
+}
+
+export interface BinarySplitInput {
+  fragment?: boolean;
+  region?: FragmentRegion;
+  destination?: number;
+  plane?: SplitPlane;
+  label: number;
+  axis: Axis;
+  seeds: (WatershedSeed & { group?: SeedGroup })[];
+  pending_slices: PendingToolSlice[];
+}
+
+export async function previewBinarySplit(
+  task: number, input: BinarySplitInput, signal: AbortSignal,
+  onCandidate: (candidate: BinarySplitCandidate) => void,
+) {
+  const response = await apiRequest<Response>(`/tasks/${task}/split-components/`, {
+    method: "POST", body: { ...input, surface_format: "voxels_v1", mode: input.fragment ? "preview_fragment" : "preview_two", stream: true }, signal, responseType: "response",
+  });
+  if (!response.headers.get("Content-Type")?.includes("application/x-ndjson")) {
+    // Existing workers return the original aggregate response during a rollout.
+    for (const candidate of (await response.json()).candidates) onCandidate(candidate);
+    return;
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("No split preview response was received.");
+  const decoder = new TextDecoder();
+  let pending = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      pending += decoder.decode(value, { stream: !done });
+      let newline: number;
+      while ((newline = pending.indexOf("\n")) >= 0) {
+        const record = JSON.parse(pending.slice(0, newline));
+        pending = pending.slice(newline + 1);
+        if (record.error) throw new Error(record.error);
+        if (record.done === true) return;
+        if (!record.candidate) throw new Error("Invalid split preview response.");
+        onCandidate(record.candidate);
+      }
+      if (done) throw new Error("The split preview was interrupted. Generate candidates again.");
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+export const chooseBinarySplit = (task: number, input: BinarySplitInput, choice: string, signal: AbortSignal) =>
+  api.post<{ axis: Axis; slices: PlannedLabelSlice[]; new_label_ids: number[] }>(
+    `/tasks/${task}/split-components/`, { ...input, mode: input.fragment ? "apply_fragment" : "apply_two", choice }, signal);
+
 export interface MergeLabelsResult {
   kept_label: number;
   removed_label: number;
@@ -525,15 +660,16 @@ export interface MergeLabelsResult {
   slices: PlannedLabelSlice[];
 }
 
-/** Merge two labels; the larger id is absorbed into the smaller. */
+/** Keep the smaller ID by default, or the explicit focus for a 3D neighbor merge. */
 export const runMergeLabels = (
   taskId: number,
   a: number,
   b: number,
   axis: Axis,
   pendingSlices: PendingToolSlice[],
+  keepLabel?: number,
 ) => api.post<MergeLabelsResult>(`/tasks/${taskId}/merge-labels/`, {
-  a, b, axis, pending_slices: pendingSlices,
+  a, b, axis, pending_slices: pendingSlices, keep_label: keepLabel,
 });
 
 export interface DeleteLabelPlanResult {
@@ -658,8 +794,18 @@ export interface LabelStats {
   verified: number;
 }
 
+/** `state_source` is set only on snapshot reads: `"submission"` when the
+ * lifecycle states were frozen with the snapshot at submit, `"current"` when
+ * the submission predates that (or was an upload) and the states shown are the
+ * working copy's current ones. */
+export interface LabelsSummaryResponse {
+  labels: LabelSummaryRow[];
+  stats: LabelStats;
+  state_source?: "submission" | "current";
+}
+
 export const getLabelsSummary = (taskId: number) =>
-  api.get<{ labels: LabelSummaryRow[]; stats: LabelStats }>(`/tasks/${taskId}/labels-summary/`);
+  api.get<LabelsSummaryResponse>(`/tasks/${taskId}/labels-summary/`);
 
 export type LabelLifecycleAction = "verify" | "unverify" | "reject";
 
@@ -689,6 +835,8 @@ export interface LabelMesh {
 }
 
 export interface Labels3DMesh {
+  neighbors?: { id: number; distance: number }[];
+  neighborFocus?: number;
   meshes: LabelMesh[];
   /** Min corner + extent of all returned geometry, voxel units (z, y, x). */
   origin: [number, number, number];
@@ -722,21 +870,36 @@ function decodeLabels3DMesh(buf: ArrayBuffer): Labels3DMesh {
     offset += numTriangles * 12;
     meshes.push({ id, vertices, indices });
   }
-  return { meshes, origin, size, voxelSize, truncated };
+  const neighbors = [];
+  for (let i = 0; i < view.getUint32(12, true); i++, offset += 8) {
+    neighbors.push({id: view.getInt32(offset, true), distance: f(offset+4)});
+  }
+  return { meshes, origin, size, voxelSize, truncated, neighbors };
+}
+
+/** Request body for a mesh fetch; `detail` (the 3D focus) is meshed at
+ * inspection resolution and is omitted when empty. */
+function labels3DMeshBody(labelIds: number[], detailIds?: number[]) {
+  return detailIds && detailIds.length > 0
+    ? { labels: labelIds, detail: detailIds }
+    : { labels: labelIds };
 }
 
 export async function fetchLabels3DMesh(
   taskId: number,
   labelIds: number[],
   signal?: AbortSignal,
+  detailIds?: number[],
+  neighborsOf?: number,
 ): Promise<Labels3DMesh> {
-  return decodeLabels3DMesh(
+  const data = decodeLabels3DMesh(
     await api.postArrayBuffer(
       `/tasks/${taskId}/labels-3d-mesh/`,
-      { labels: labelIds },
+      { ...labels3DMeshBody(labelIds, detailIds), neighbors_of: neighborsOf },
       signal,
     ),
   );
+  return { ...data, neighborFocus: neighborsOf };
 }
 
 // --- Hard cases (project-scoped + the public token link) -------------------
@@ -807,6 +970,7 @@ export interface ViewerReadApi {
     taskId: number,
     labelIds: number[],
     signal?: AbortSignal,
+    detailIds?: number[],
   ) => Promise<Labels3DMesh>;
 }
 
@@ -824,6 +988,46 @@ export const authedViewerApi: ViewerReadApi = {
   getRegionLabelIds,
   fetchLabels3DMesh,
 };
+
+/**
+ * The authed viewer API, reading labels from one submission's frozen snapshot
+ * instead of the live working copy.
+ *
+ * A submit copies the working mask into an immutable snapshot and approval
+ * installs exactly that file, while the annotator may keep painting in
+ * between. Review must therefore look at the snapshot or the manager judges a
+ * version other than the one their decision installs. Image and region reads
+ * are unchanged (they do not differ between versions); every label read adds
+ * `submission=<id>`, which the backend serves from the snapshot. Nothing here
+ * writes — the backend also refuses any write carrying the parameter.
+ */
+export function submissionSnapshotApi(
+  submissionId: number,
+): ViewerReadApi & { snapshotSubmissionId: number } {
+  const q = `submission=${encodeURIComponent(String(submissionId))}`;
+  return {
+    ...authedViewerApi,
+    snapshotSubmissionId: submissionId,
+    getLabelState: (taskId) => api.get<LabelState>(`/tasks/${taskId}/label-state/?${q}`),
+    getLabelsSummary: (taskId) =>
+      api.get<LabelsSummaryResponse>(`/tasks/${taskId}/labels-summary/?${q}`),
+    getLabelIds: (taskId, axis, index, signal) =>
+      api.get<LabelIdsResponse>(
+        `/tasks/${taskId}/label-ids/?axis=${axis}&index=${index}&${q}`,
+        signal,
+      ),
+    getRegionLabelIds: (taskId) =>
+      api.get<RegionLabelIds>(`/tasks/${taskId}/region-label-ids/?${q}`),
+    fetchLabels3DMesh: async (taskId, labelIds, signal, detailIds) =>
+      decodeLabels3DMesh(
+        await api.postArrayBuffer(
+          `/tasks/${taskId}/labels-3d-mesh/?${q}`,
+          labels3DMeshBody(labelIds, detailIds),
+          signal,
+        ),
+      ),
+  };
+}
 
 /** A `ViewerReadApi` backed by the public token endpoints (ids in the closure,
  * so the id arguments the canvas passes are ignored — the token identifies the
@@ -868,10 +1072,10 @@ function publicViewerApi(base: string): ViewerReadApi {
     getRegionIndex: (_volumeId, axis) =>
       api.get<RegionIndex>(`${base}/region-index/?axis=${axis}`),
     getRegionLabelIds: () => api.get<RegionLabelIds>(`${base}/region-label-ids/`),
-    fetchLabels3DMesh: async (_taskId, labelIds, signal) => {
+    fetchLabels3DMesh: async (_taskId, labelIds, signal, detailIds) => {
       const buffer = await api.postArrayBuffer(
         `${base}/labels-3d-mesh/`,
-        { labels: labelIds },
+        labels3DMeshBody(labelIds, detailIds),
         signal,
       );
       return decodeLabels3DMesh(buffer);

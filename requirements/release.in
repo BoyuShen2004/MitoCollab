@@ -35,3 +35,6 @@ iopath==0.1.10
 tqdm==4.69.1
 torch==2.5.1+cu124
 torchvision==0.20.1+cu124
+# Optional micro-SAM single-plane mask model (MITO_AI_MASK_PROVIDER=microsam;
+# annotation/cellable_port/ai/microsam_masks.py). Imported only when selected.
+segment-anything==1.0

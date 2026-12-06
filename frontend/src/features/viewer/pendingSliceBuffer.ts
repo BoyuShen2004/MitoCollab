@@ -18,10 +18,17 @@ export type PendingVerifiedRepair = {
 
 type PendingSliceEntry = {
   ids: Int32Array;
+  labelIds: number[];
   /** Original server value only for pixels this tab has changed. */
   baselines: Map<number, number>;
   revision: number;
 };
+
+function positiveIds(ids: Int32Array): number[] {
+  const labels = new Set<number>();
+  for (const id of ids) if (id > 0) labels.add(id);
+  return [...labels];
+}
 
 /**
  * Tracks only slices whose pixels actually changed.
@@ -53,7 +60,9 @@ export class PendingSliceBuffer {
     const revision = this.nextRevision++;
     const existing = this.entries.get(index);
     const baselines = new Map(existing?.baselines);
+    const labels = new Set<number>();
     for (let offset = 0; offset < ids.length; offset += 1) {
+      if (ids[offset] > 0) labels.add(ids[offset]);
       const original = baselines.get(offset);
       if (original !== undefined) {
         if (ids[offset] === original) baselines.delete(offset);
@@ -65,6 +74,7 @@ export class PendingSliceBuffer {
     // (flood fill, brush) must not mutate a pending entry after Undo.
     this.entries.set(index, {
       ids: ids.slice(),
+      labelIds: [...labels],
       // Sparse originals distinguish this tab's intent from untouched pixels
       // in the full-plane PUT without retaining a second full raster.
       baselines,
@@ -79,6 +89,7 @@ export class PendingSliceBuffer {
     if (!entry) return false;
     this.entries.set(index, {
       ids: ids.slice(),
+      labelIds: positiveIds(ids),
       baselines: entry.baselines,
       revision: entry.revision,
     });
@@ -119,6 +130,7 @@ export class PendingSliceBuffer {
     } else {
       this.entries.set(index, {
         ids: rebased,
+        labelIds: positiveIds(rebased),
         baselines: rebasedBaselines,
         revision: this.nextRevision++,
       });
@@ -176,6 +188,7 @@ export class PendingSliceBuffer {
     } else {
       this.entries.set(index, {
         ids: rebased,
+        labelIds: positiveIds(rebased),
         baselines,
         revision: this.nextRevision++,
       });
@@ -197,6 +210,27 @@ export class PendingSliceBuffer {
       ids: entry.ids.slice(),
       revision: entry.revision,
     }));
+  }
+
+  /**
+   * Borrow stable versions for read-only encoding/save. Every buffer mutation
+   * replaces its raster, so later strokes, freezes and rebases cannot change
+   * these versions. Callers must not mutate ids; use snapshots() for an owned
+   * writable copy. Keeping the revision preserves acknowledge's conflict guard.
+   */
+  readSnapshots(): PendingSliceSnapshot[] {
+    return [...this.entries].map(([index, entry]) => ({
+      index, ids: entry.ids, revision: entry.revision,
+    }));
+  }
+
+  /** Small metadata index; never scan voxel arrays during a React render. */
+  labelIds(): number[] {
+    const labels = new Set<number>();
+    for (const entry of this.entries.values()) {
+      for (const id of entry.labelIds) labels.add(id);
+    }
+    return [...labels];
   }
 
   /**

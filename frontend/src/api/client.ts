@@ -53,7 +53,7 @@ interface RequestOptions {
   // — see AnnotationCanvas.tsx) — the browser drops the response, this
   // function still rejects with an AbortError the caller can filter out.
   signal?: AbortSignal;
-  responseType?: "json" | "blob" | "arrayBuffer";
+  responseType?: "json" | "blob" | "arrayBuffer" | "response";
 }
 
 function extractMessage(data: unknown, fallback: string): string {
@@ -102,6 +102,7 @@ export async function apiRequest<T>(
 
   if (res.status === 204) return undefined as T;
 
+  if (res.ok && responseType === "response") return res as T;
   if (res.ok && responseType === "blob") return (await res.blob()) as T;
   if (res.ok && responseType === "arrayBuffer") {
     return (await res.arrayBuffer()) as T;

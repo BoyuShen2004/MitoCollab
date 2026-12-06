@@ -37,8 +37,7 @@ describe("layer button and keyboard pan wiring", () => {
   });
 
   it("maps AnnotationCanvas A/D to layers and all arrow keys to pan", () => {
-    expect(annotationSource).toMatch(/e\.key === "a"[\s\S]{0,80}jump\(-1\)/);
-    expect(annotationSource).toMatch(/e\.key === "d"[\s\S]{0,80}jump\(1\)/);
+    expect(annotationSource).toMatch(/const layerStep = sliceStepForKey\(e\);[\s\S]{0,100}jump\(layerStep\)/);
     expect(annotationSource).toMatch(/e\.key === "ArrowLeft"[\s\S]{0,100}panViewport\("left"\)/);
     expect(annotationSource).toMatch(/e\.key === "ArrowRight"[\s\S]{0,100}panViewport\("right"\)/);
     expect(annotationSource).toMatch(/e\.key === "ArrowUp"[\s\S]{0,100}panViewport\("up"\)/);
@@ -46,8 +45,7 @@ describe("layer button and keyboard pan wiring", () => {
   });
 
   it("maps SliceViewer A/D to layers and all arrow keys to pan", () => {
-    expect(sliceViewerSource).toMatch(/e\.key === "a"[\s\S]{0,80}step\(-1\)/);
-    expect(sliceViewerSource).toMatch(/e\.key === "d"[\s\S]{0,80}step\(1\)/);
+    expect(sliceViewerSource).toMatch(/const layerStep = sliceStepForKey\(e\);[\s\S]{0,100}step\(layerStep\)/);
     expect(sliceViewerSource).toMatch(/e\.key === "ArrowLeft"[\s\S]{0,130}panCanvasHorizontally\(viewportRef\.current, -1\)/);
     expect(sliceViewerSource).toMatch(/e\.key === "ArrowRight"[\s\S]{0,130}panCanvasHorizontally\(viewportRef\.current, 1\)/);
     expect(sliceViewerSource).toMatch(/e\.key === "ArrowUp"[\s\S]{0,130}panCanvasVertically\(viewportRef\.current, -1\)/);
@@ -71,7 +69,7 @@ describe("Track review wiring", () => {
 });
 
 describe("3D working-geometry refresh wiring", () => {
-  it("bumps the pinned mesh revision after a successful Save", () => {
+  it("bumps the pinned mesh revision from the server-reported changed ids on every Save exit", () => {
     const start = annotationSource.indexOf("const saveLabels = useCallback");
     const end = annotationSource.indexOf("useEffect(() => {", start);
     expect(start).toBeGreaterThan(-1);
@@ -79,8 +77,13 @@ describe("3D working-geometry refresh wiring", () => {
     const save = annotationSource.slice(start, end);
 
     expect(save).toContain("await putLabelIds(");
+    // Collected per successful PUT, decided in `finally` (so a partial save
+    // still refreshes), and forced when the server cannot say what changed.
+    expect(save).toContain("res.changed_label_ids");
     expect(save).toMatch(
-      /setLabelsSummaryToken\(\(v\) => v \+ 1\);[\s\S]{0,400}setLabels3DRefreshKey\(\(v\) => v \+ 1\)/,
+      /finally \{[\s\S]{0,800}changeUnknown \|\| \[\.\.\.changedOnServer\]\.some\(\(id\) => pinned3DRef\.current\.has\(id\)\)[\s\S]{0,120}setLabels3DRefreshKey\(\(v\) => v \+ 1\)/,
     );
+    // Behaviour (pinned / disjoint / legacy / partial failure) is covered in
+    // AnnotationCanvasVerifyFlow.test.tsx.
   });
 });

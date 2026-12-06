@@ -83,7 +83,7 @@ a:hover {
 }
 .navbar .brand {
   font-weight: 600;
-  font-size: 0.875rem;
+  font-size: 1.125rem;
   color: var(--text);
   user-select: none;
   cursor: default;
@@ -1562,6 +1562,37 @@ button.dev-reset-btn:hover:not(:disabled) {
   min-width: 0;
   min-height: 0;
 }
+/* 3D | Labels splitter in the stacked right column (drag; double-click resets).
+   Grid rows/areas are set inline from canvasLayout.ts; in the side-by-side
+   layout this element is not rendered. */
+.dock-split {
+  grid-area: dock-split;
+  width: 100%;
+  height: 100%;
+  border-radius: 4px;
+  background: #e8ebf0;
+  border: 1px solid var(--border);
+  cursor: row-resize;
+  touch-action: none;
+  position: relative;
+  box-sizing: border-box;
+}
+.dock-split::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 28px;
+  height: 3px;
+  transform: translate(-50%, -50%);
+  border-radius: 2px;
+  background: #9aa3b2;
+  pointer-events: none;
+}
+.dock-split:hover,
+.dock-split:active {
+  background: color-mix(in srgb, var(--accent) 22%, #e8ebf0);
+}
 /* Excel-style full-height side rails — one per side (not per panel).
    Drag to resize the adjacent column; click (no drag) to collapse/expand. */
 .side-rail {
@@ -2170,6 +2201,31 @@ button.dev-reset-btn:hover:not(:disabled) {
   line-height: 1.2;
   border-radius: 4px;
 }
+/* 3D focus: header chip, and the focused label's highlighted 3D button. */
+.labels-3d-focus-chip {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex: 0 0 auto;
+  min-width: 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+.labels-3d-neighbors { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; font-size: .75rem; }
+.labels-3d-neighbors button[aria-pressed="true"] { outline: 2px solid var(--accent); }
+.neighbor-swatch { display: inline-block; width: .65em; height: .65em; border-radius: 50%; }
+.labels-3d-focus-label {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.labels-3d-focused {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+  font-weight: 700;
+}
 .labels-3d-status-error {
   color: var(--danger);
 }
@@ -2180,6 +2236,26 @@ button.dev-reset-btn:hover:not(:disabled) {
   border-radius: 4px;
   overflow: hidden;
   background: #0b0d10;
+}
+/* In the grid the cell sets the size (its minimum is in canvasLayout.ts); a
+   fixed 140px floor here overflowed the top cell on short windows and hid
+   the bottom of the 3D view. The renderer follows via its ResizeObserver. */
+.canvas-main-row .labels-3d-view {
+  min-height: 0;
+}
+/* When the splitter or an open Filters block leaves Labels less height than
+   its controls need, the whole panel scrolls instead of the row list being
+   squeezed to nothing; the list itself always keeps its sticky count row
+   plus ~3 label rows. */
+.canvas-main-row .labels-panel {
+  overflow-y: auto;
+}
+.canvas-main-row .labels-list-scroll {
+  min-height: 150px;
+}
+.dock-split:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 .labels-3d-view canvas {
   display: block;
@@ -2874,6 +2950,27 @@ button.dev-reset-btn:hover:not(:disabled) {
 }
 
 /* Editor topbar note shown in place of Submit once a task is locked. */
+/* One-line strip under the editor topbar saying what the canvas shows — the
+   read-only submission snapshot, or that a commented object has changed. */
+.editor-notice {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding: 0.35rem 0.9rem;
+  font-size: 0.85rem;
+  background: #fff4d6;
+  color: #5a4300;
+  border-bottom: 1px solid #e8d39a;
+}
+.editor-notice a {
+  color: inherit;
+  font-weight: 600;
+}
+.editor-notice-action {
+  margin-left: auto;
+}
+
 .editor-lock-note {
   font-size: 0.78rem;
   white-space: nowrap;
@@ -3946,3 +4043,32 @@ input[type="checkbox"], input[type="radio"] {
 .account-dropdown summary { cursor: pointer; }
 .account-dropdown-panel { position: absolute; right: 0; top: 100%; z-index: 1000; display: grid; gap: 8px; padding: 12px; background: white; border: 1px solid #cbd5e1; border-radius: 6px; width: 240px; max-width: calc(100vw - 32px); box-shadow: 0 6px 18px #0002; }
 .account-dropdown-panel button { white-space: normal; }
+
+.binary-split-review {
+  width: min(880px, 92vw); max-height: 90vh; overflow: auto; padding: 20px;
+  border: 1px solid #8998a7; border-radius: 8px; color: #203242; background: white;
+}
+.binary-split-review::backdrop { background: rgb(10 20 30 / 60%); }
+.binary-split-review h2 { margin: 0 0 12px; }
+.binary-split-views { display: grid; grid-template-columns: 3fr 2fr; gap: 12px; margin-top: 12px; }
+.binary-split-views figure { margin: 0; min-width: 0; }
+.binary-split-surfaces, .binary-split-views img { width: 100%; height: min(38vh, 340px); background: #141c25; object-fit: contain; display: block; }
+.fragment-polygon-actions { position: absolute; bottom: 4px; left: 4px; }
+.split-seed-stage { height: min(38vh, 340px); display: grid; place-items: center; background: #141c25; }
+.split-inspect-image { position: relative; }
+.binary-split-views .split-inspect-image img { height: auto; object-fit: fill; cursor: crosshair; }
+.split-image-reticle { position: absolute; transform: translate(-50%,-50%); pointer-events: none; color: #ffe34d; font: bold 24px/1 sans-serif; text-shadow: 0 0 2px black, 0 0 3px black; }
+.split-seed-stage canvas { display: block; height: auto; cursor: crosshair; }
+.split-cut-stage { position: relative; }
+.split-cut-line { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+.binary-split-surfaces p { color: white; padding: 12px; }
+.binary-split-views figcaption { margin-top: 4px; font-size: .8rem; }
+.split-parent { color: #087c76; }
+.split-child { color: #a34c00; }
+@media (max-width: 600px) { .binary-split-views { grid-template-columns: 1fr; } .binary-split-surfaces, .binary-split-views img { height: 23vh; } }
+
+.boundary-repair-dialog { width: min(92vw, 780px); box-sizing: border-box; }
+.boundary-repair-dialog::backdrop { background: rgb(10 20 30 / 60%); }
+.boundary-repair-crops { display: flex; gap: 12px; }
+.boundary-repair-crops figure { flex: 1; min-width: 0; margin: 0; }
+.boundary-repair-crops canvas { width: 100%; max-height: 48vh; object-fit: contain; image-rendering: pixelated; }

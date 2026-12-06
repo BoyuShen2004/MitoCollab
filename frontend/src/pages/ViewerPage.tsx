@@ -1,8 +1,14 @@
-import { useCallback, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { getTask, listProjectTasks } from "../api/tasks";
 import { getVolume } from "../api/volumes";
-import { submitInappTask } from "../api/submissions";
+import { getSubmission, submitInappTask } from "../api/submissions";
+import {
+  authedViewerApi,
+  getLabelsSummary,
+  submissionSnapshotApi,
+} from "../api/viewer";
+import type { Submission } from "../types/submission";
 import { useAsync } from "../hooks/useAsync";
 import { useAuth } from "../auth/AuthContext";
 import type { AnnotationTask } from "../types/task";
@@ -171,6 +177,30 @@ export function TaskViewerPage({ editable = false }: { editable?: boolean }) {
   const [commentLabelId, setCommentLabelId] = useState<number | null>(null);
   const [commentLocation, setCommentLocation] = useState<ViewLocation | null>(null);
   const reviewSubmissionId = Number(searchParams.get("submission"));
+  // `?submission=<id>` means "show me what was handed over in that round":
+  // labels come from the submission's frozen snapshot, on either route, and
+  // nothing is editable. Without it both routes read the live working copy.
+  const snapshotId =
+    Number.isInteger(reviewSubmissionId) && reviewSubmissionId > 0
+      ? reviewSubmissionId
+      : null;
+  const snapshotApi = useMemo(
+    () => (snapshotId != null ? submissionSnapshotApi(snapshotId) : null),
+    [snapshotId],
+  );
+  const snapshot = useSubmissionMeta(snapshotId);
+  const snapshotStateSource = useSnapshotStateSource(snapshotApi, taskId);
+  // Annotate links from feedback carry the round they came from as
+  // `from_submission`, so the editor can say when the object it lands on is no
+  // longer the one the manager commented on.
+  const fromSubmissionId = Number(searchParams.get("from_submission"));
+  const focusedLabelParam = Number(searchParams.get("label"));
+  const changedSince = useObjectChangedSince(
+    editable && snapshotId == null ? fromSubmissionId : NaN,
+    taskId,
+    focusedLabelParam,
+  );
+  const location = useLocation();
   const canCommentOnReview = Boolean(
     !editable && isManager && Number.isInteger(reviewSubmissionId) && reviewSubmissionId > 0,
   );
@@ -209,6 +239,17 @@ export function TaskViewerPage({ editable = false }: { editable?: boolean }) {
     // turned a focused review into an ordinary task open.
     const target = new URL(path, window.location.origin);
     searchParams.forEach((value, key) => target.searchParams.set(key, value));
+    // View of a round <-> Annotate of the working version. The editor never
+    // carries `submission` (that would make it a read-only snapshot); it keeps
+    // the round as `from_submission` so returning to View restores it.
+    const toEditor = path.startsWith("/editor/");
+    const want = toEditor ? "from_submission" : "submission";
+    const other = toEditor ? "submission" : "from_submission";
+    const carried = target.searchParams.get(other);
+    if (carried) {
+      target.searchParams.delete(other);
+      if (!target.searchParams.has(want)) target.searchParams.set(want, carried);
+    }
     const withLocation = withViewLocation(
       `${target.pathname}${target.search}`,
       axisControls?.currentLocation(),
@@ -229,8 +270,61 @@ export function TaskViewerPage({ editable = false }: { editable?: boolean }) {
     }
   };
 
+  const workingHref = (() => {
+    const params = new URLSearchParams(searchParams);
+    params.delete("submission");
+    const query = params.toString();
+    return `${location.pathname}${query ? `?${query}` : ""}`;
+  })();
+  const openWorkingVersion = (event: React.MouseEvent) => {
+    event.preventDefault();
+    const current = axisControls?.currentLocation();
+    const url = new URL(
+      current ? withViewLocation(workingHref, current) : workingHref,
+      window.location.origin,
+    );
+    navigate(`${url.pathname}${url.search}`);
+  };
+  const compareHref = (() => {
+    const params = new URLSearchParams(searchParams);
+    const round = params.get("from_submission");
+    params.delete("from_submission");
+    if (round) params.set("submission", round);
+    return `/viewer/tasks/${task.id}?${params.toString()}`;
+  })();
+
+  let notice: React.ReactNode = null;
+  if (snapshotId != null) {
+    const when = snapshot?.submitted_at
+      ? new Date(snapshot.submitted_at).toLocaleString()
+      : null;
+    notice = (
+      <>
+        <span>
+          {snapshot?.round_number && when
+            ? `Viewing submission round ${snapshot.round_number} (submitted ${when}) – read-only`
+            : `Viewing submission #${snapshotId} – read-only`}
+          {snapshotStateSource === "current"
+            ? " · label states shown are the current ones, not as submitted"
+            : ""}
+        </span>
+        <Link to={workingHref} onClick={openWorkingVersion} className="editor-notice-action">
+          Open current working version
+        </Link>
+      </>
+    );
+  } else if (changedSince) {
+    notice = (
+      <span>
+        {`This object has changed since round ${changedSince.round}. `}
+        <Link to={compareHref}>Compare with the submitted version.</Link>
+      </span>
+    );
+  }
+
   return (
     <ViewerShell
+      notice={notice}
       topbar={
         <>
           <div className="editor-left-slot">
@@ -240,7 +334,7 @@ export function TaskViewerPage({ editable = false }: { editable?: boolean }) {
               taskId={task.id}
               status={task.status}
             />
-            {editable && task.can_submit ? (
+            {editable && snapshotId == null && task.can_submit ? (
               <button
                 type="button"
                 className="secondary editor-submit-btn"
@@ -325,12 +419,16 @@ export function TaskViewerPage({ editable = false }: { editable?: boolean }) {
           enabled={Boolean(editable && mayPaint && task.assigned_to === user?.id)}
         />
         <AnnotationCanvas
+          // Remount when switching between a snapshot and the working copy:
+          // the canvas caches label planes per instance, keyed by plane only.
+          key={snapshotId != null ? `submission-${snapshotId}` : "working"}
           taskId={task.id}
           volumeId={task.volume}
           zStart={task.z_start}
           zEnd={task.z_end}
-          mode={editable ? "annotate" : "view"}
-          editable={Boolean(editable && mayPaint)}
+          api={snapshotApi ?? authedViewerApi}
+          mode={editable && snapshotId == null ? "annotate" : "view"}
+          editable={Boolean(editable && mayPaint && snapshotId == null)}
           initialActiveId={shouldFocusFeedback ? focusedLabel : undefined}
           initialSoloId={shouldFocusFeedback ? focusedLabel : null}
           onCommentLabel={
@@ -456,4 +554,93 @@ function ReviewLabelCommentModal({
 function AnnotationTimer({ taskId, enabled }: { taskId: number; enabled: boolean }) {
   useAnnotationTimer(taskId, enabled);
   return null;
+}
+
+/** Round number + submit time for the snapshot banner. Best effort: the banner
+ * falls back to the bare id if the submission cannot be read. */
+function useSubmissionMeta(submissionId: number | null): Submission | null {
+  const [meta, setMeta] = useState<Submission | null>(null);
+  useEffect(() => {
+    setMeta(null);
+    if (submissionId == null) return;
+    let live = true;
+    Promise.resolve(getSubmission(submissionId))
+      .then((row) => {
+        if (live && row) setMeta(row);
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [submissionId]);
+  return meta;
+}
+
+/** Whether the snapshot's Proposed/Edited/Verified states were frozen at
+ * submit (`"submission"`) or are the working copy's current ones (`"current"`,
+ * for rounds submitted before states were frozen). */
+function useSnapshotStateSource(
+  snapshotApi: ReturnType<typeof submissionSnapshotApi> | null,
+  taskId: number,
+): "submission" | "current" | null {
+  const [source, setSource] = useState<"submission" | "current" | null>(null);
+  useEffect(() => {
+    setSource(null);
+    if (!snapshotApi) return;
+    let live = true;
+    snapshotApi
+      .getLabelsSummary(taskId)
+      .then((summary) => {
+        const value = (summary as { state_source?: "submission" | "current" })?.state_source;
+        if (live) setSource(value ?? null);
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [snapshotApi, taskId]);
+  return source;
+}
+
+/** A label counts as changed when it is gone from the working copy or its
+ * voxel count moved by more than this fraction of the submitted count. */
+export const OBJECT_CHANGE_THRESHOLD = 0.2;
+
+/** `{round}` when label `labelId` in the working copy is missing or differs
+ * materially from the same id in submission `submissionId`'s snapshot. */
+function useObjectChangedSince(
+  submissionId: number,
+  taskId: number,
+  labelId: number,
+): { round: number | string } | null {
+  const [changed, setChanged] = useState<{ round: number | string } | null>(null);
+  useEffect(() => {
+    setChanged(null);
+    if (
+      !Number.isInteger(submissionId) || submissionId <= 0 ||
+      !Number.isInteger(labelId) || labelId <= 0
+    ) return;
+    let live = true;
+    Promise.all([
+      submissionSnapshotApi(submissionId).getLabelsSummary(taskId),
+      getLabelsSummary(taskId),
+      Promise.resolve(getSubmission(submissionId)).catch(() => null),
+    ])
+      .then(([submitted, working, meta]) => {
+        const before = submitted?.labels?.find((row) => row.id === labelId);
+        if (!before) return;
+        const now = working?.labels?.find((row) => row.id === labelId);
+        const drift = now
+          ? Math.abs(now.voxel_count - before.voxel_count) / Math.max(1, before.voxel_count)
+          : Infinity;
+        if (live && drift > OBJECT_CHANGE_THRESHOLD) {
+          setChanged({ round: meta?.round_number ?? `#${submissionId}` });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [submissionId, taskId, labelId]);
+  return changed;
 }

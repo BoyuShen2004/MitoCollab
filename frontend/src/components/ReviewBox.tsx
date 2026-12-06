@@ -109,11 +109,12 @@ export default function ReviewBox({
         </ul>
       )}
 
-      {/* Submission-aware on purpose: `?submission=` is what makes the viewer
-          show *this* snapshot, and it is the only route from which a manager's
-          label comment is saved against the round being decided. The task
-          header's plain View shows the current working state instead — the two
-          are different questions and carry different labels. */}
+      {/* `?submission=` puts the viewer in snapshot mode: labels are read from
+          this submission's frozen snapshot (the file Approve installs), every
+          editing tool is off, and a banner links to the current working
+          version. It is also the only route from which a manager's label
+          comment is saved against the round being decided. Annotate opens the
+          working version, which may have moved on since this round. */}
       {s.source === "inapp" && (
         <div className="row task-actions review-submission-actions">
           <Link to={`/viewer/tasks/${s.task}?submission=${submissionId}`}>

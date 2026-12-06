@@ -143,6 +143,67 @@ class Sam2AutocastContractTests(TestCase):
         return torch
 
 
+class Sam2AutocastDtypeSelectionTests(TestCase):
+    """``auto`` must not pick emulated bf16 on pre-Ampere GPUs.
+
+    torch's ``is_bf16_supported()`` reports True on a V100 through emulation,
+    which put every SAM 2 matmul on a slow path there. Uses a fake torch so
+    it runs without a GPU.
+    """
+
+    class _FakeCuda:
+        def __init__(self, major, available=True):
+            self._major = major
+            self._available = available
+
+        def is_available(self):
+            return self._available
+
+        def get_device_capability(self, _device=None):
+            return (self._major, 0)
+
+        def is_bf16_supported(self, including_emulation=True):  # pragma: no cover
+            raise AssertionError("selection must not trust emulated bf16 support")
+
+    def _fake_torch(self, major, available=True):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            bfloat16="bf16",
+            float16="fp16",
+            cuda=self._FakeCuda(major, available),
+        )
+
+    def _select(self, torch, device, preference):
+        from annotation.tracking.adapters.sam2_bridge import select_autocast_dtype
+
+        return select_autocast_dtype(torch, device, preference)
+
+    def test_auto_uses_fp16_on_volta_and_turing(self):
+        for major in (7,):
+            self.assertEqual(self._select(self._fake_torch(major), "cuda:0", "auto"), "fp16")
+
+    def test_auto_uses_bf16_on_ampere_and_newer(self):
+        for major in (8, 9):
+            self.assertEqual(self._select(self._fake_torch(major), "cuda", "auto"), "bf16")
+
+    def test_explicit_preference_overrides_capability(self):
+        self.assertEqual(self._select(self._fake_torch(7), "cuda", "bf16"), "bf16")
+        self.assertEqual(self._select(self._fake_torch(9), "cuda", "FP16"), "fp16")
+
+    def test_unknown_preference_falls_back_to_auto(self):
+        with self.assertLogs("annotation.tracking.adapters.sam2_bridge", "WARNING"):
+            self.assertEqual(self._select(self._fake_torch(7), "cuda", "int8"), "fp16")
+
+    def test_cpu_or_missing_cuda_disables_autocast(self):
+        self.assertIsNone(self._select(self._fake_torch(9), "cpu", "auto"))
+        self.assertIsNone(self._select(self._fake_torch(9, available=False), "cuda", "auto"))
+
+    @override_settings(MITO_SAM2_AUTOCAST_DTYPE="bf16")
+    def test_setting_is_read_when_no_preference_given(self):
+        self.assertEqual(self._select(self._fake_torch(7), "cuda", None), "bf16")
+
+
 @override_settings(MITO_TRACKING_PROVIDER="local")
 class ForkTrackingServiceTests(TestCase):
     def test_explicit_user_subclasses_across_slices_merge_to_parent(self):

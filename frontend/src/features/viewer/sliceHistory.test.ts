@@ -7,6 +7,56 @@ import {
 import { PendingSliceBuffer } from "./pendingSliceBuffer";
 
 describe("SliceHistory", () => {
+  it("retains compressed history without aliasing original or restored planes", () => {
+    const history = new SliceHistory();
+    const before = new Int32Array(4096), after = before.slice();
+    after.fill(7, 20, 40);
+    history.recordCompound([{ index: 4, before, after }]);
+    expect(history.compoundByteLength).toBeLessThan(100);
+    before.fill(99); after.fill(99);
+    const undone = history.undo(new Int32Array(4096));
+    if (undone?.kind !== "compound") throw Error("expected compound");
+    expect(undone.slices[0].before[20]).toBe(0);
+    undone.slices[0].after.fill(88);
+    const redone = history.redo(new Int32Array(4096));
+    if (redone?.kind !== "compound") throw Error("expected compound");
+    expect(redone.slices[0].after[20]).toBe(7);
+    expect(redone.slices[0].after[40]).toBe(0);
+  });
+
+  it("bounds older compound history and never undoes across an evicted operation", () => {
+    const history = new SliceHistory(32);
+    history.recordChange(new Int32Array([0]), new Int32Array([1]));
+    history.stash(0);
+    history.restore(5);
+    for (let n = 1; n <= 4; n++) {
+      history.recordCompound([{ index: 5, before: new Int32Array(64).fill(n - 1), after: new Int32Array(64).fill(n) }]);
+    }
+    expect(history.compoundByteLength).toBe(32);
+    expect(history.undoCount).toBe(2);
+    history.stash(5); history.restore(0);
+    expect(history.undoCount).toBe(2); // old parked slice undo was retired, too
+    const undo = history.undo(new Int32Array(64));
+    if (undo?.kind !== "compound") throw Error("expected compound");
+    expect(undo.slices[0].before[0]).toBe(3);
+    history.undo(new Int32Array(64));
+    expect(history.undo(new Int32Array(64))).toBeNull();
+    expect(history.compoundByteLength).toBe(32); // redo shares packed entries
+    expect(history.redo(new Int32Array(64))?.kind).toBe("compound");
+  });
+
+  it("keeps the latest whole operation undoable even if it exceeds the budget", () => {
+    const history = new SliceHistory(8);
+    for (let n = 1; n <= 2; n++) {
+      history.recordCompound([{ index: 2, before: new Int32Array(64).fill(n - 1), after: new Int32Array(64).fill(n) }]);
+    }
+    expect(history.undoCount).toBe(1);
+    const result = history.undo(new Int32Array(64));
+    if (result?.kind !== "compound") throw Error("expected compound");
+    expect(result.slices[0].before[0]).toBe(1);
+    expect(result.slices[0].after[0]).toBe(2);
+  });
+
   it("keeps small history and caps a large plane by bytes", () => {
     expect(historyEntryLimit(1024 * 1024)).toBe(MAX_SLICE_UNDO);
     expect(historyEntryLimit(3885 * 4544 * 4)).toBe(2);

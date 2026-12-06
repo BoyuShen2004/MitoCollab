@@ -50,6 +50,19 @@ def _serialized_volume_write(function):
     return guarded
 
 
+def _committed_volume_read(function):
+    from functools import wraps
+
+    @wraps(function)
+    def guarded(volume, *args, **kwargs):
+        from .label_paths import working_label_rel_path
+        from .visualization.slice_io import read_committed_labels, resolve_path
+
+        with read_committed_labels(resolve_path(working_label_rel_path(volume))):
+            return function(volume, *args, **kwargs)
+    return guarded
+
+
 def _serialized_task_volume_write(function):
     """Task-shaped counterpart to :func:`_serialized_volume_write`."""
     from functools import wraps
@@ -828,6 +841,11 @@ def submit_inapp_annotation(
             submission.label_file.save(
                 f"online-snapshot-{submission.pk}.tif", File(handle), save=True
             )
+        # Lifecycle state lives beside the *working* mask; freeze it with the
+        # snapshot so review shows Verified/Edited as they were handed over.
+        from .submission_snapshot import freeze_lifecycle_state
+
+        freeze_lifecycle_state(submission)
         _supersede_submissions(
             task, keep=submission, source=SubmissionSource.INAPP
         )
@@ -1052,12 +1070,14 @@ def _install_submission_as_official(submission: AnnotationSubmission) -> None:
     official.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=official.parent, delete=False) as tmp:
         temporary = tmp.name
-        with source.open("rb") as handle:
-            shutil.copyfileobj(handle, tmp)
-    # Staged at 0600 by NamedTemporaryFile; the official checkpoint must land
-    # readable on the host like every other application-owned artifact.
-    apply_owned_file_mode(temporary)
+    # From here on the staged copy is removed whatever fails: a 2 GB partial
+    # copy left behind on a full disk only makes the disk fuller.
     try:
+        with source.open("rb") as handle, open(temporary, "wb") as out:
+            shutil.copyfileobj(handle, out)
+        # Staged at 0600 by NamedTemporaryFile; the official checkpoint must land
+        # readable on the host like every other application-owned artifact.
+        apply_owned_file_mode(temporary)
         os.replace(temporary, official)
     finally:
         if os.path.exists(temporary):
@@ -2758,6 +2778,7 @@ def _visible_label_path(volume):
     return None
 
 
+@_committed_volume_read
 def get_label_slice_ids_readonly(volume, axis: str, index: int) -> dict:
     import numpy as np
 
@@ -2790,10 +2811,98 @@ def get_label_slice_ids_readonly(volume, axis: str, index: int) -> dict:
     return {"shape": list(slice_array.shape), "runs": encode_label_rle(slice_array)}
 
 
+# Which tools may register a brand-new id as Proposed through an ordinary
+# label-ids PUT (``new_label_origins``). Manual is deliberately absent: a new id
+# with no tool origin is a hand-drawn one and starts EDITED.
+TOOL_LABEL_ORIGINS = ("ai", "tracking", "split", "watershed")
+
+
+def parse_new_label_origins(raw) -> dict:
+    """Validate a ``new_label_origins`` request field into ``{id: LabelOrigin}``.
+
+    ``None``/missing means none. Anything malformed raises ``ValueError`` (the
+    API renders 400) rather than being dropped: an origin the client believes
+    it sent but the server ignored would silently file a tool's output as a
+    hand-drawn object.
+    """
+    from .cellable_port.label_state import LabelOrigin
+
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("new_label_origins must be an object of {label_id: origin}.")
+    parsed = {}
+    for key, value in raw.items():
+        try:
+            label_id = int(key)
+        except (TypeError, ValueError):
+            raise ValueError(f"new_label_origins: {key!r} is not a label id.") from None
+        if label_id <= 0 or str(label_id) != str(key).strip():
+            raise ValueError(f"new_label_origins: {key!r} is not a positive label id.")
+        if value not in TOOL_LABEL_ORIGINS:
+            raise ValueError(
+                f"new_label_origins: unknown origin {value!r} for label {label_id} "
+                f"(expected one of {', '.join(TOOL_LABEL_ORIGINS)})."
+            )
+        parsed[label_id] = LabelOrigin(value)
+    return parsed
+
+
+def _record_edited_labels(store, touched_ids, origin, axis, index, sl, *,
+                          old_sl=None, new_label_origins=None):
+    """Update lifecycle metadata for the ids one plane write touched.
+
+    ``new_label_origins`` (``{id: LabelOrigin}``, see
+    ``parse_new_label_origins``) names the tool that made a brand-new id; such
+    an id — unknown to the store and absent from ``old_sl`` — registers as
+    Proposed with that origin. A later plane of the same tool result leaves an
+    id that is still Proposed with that origin alone.
+    """
+    import numpy as np
+    from .cellable_port.label_state import LabelOrigin, LabelState
+    from .visualization.slice_io import encode_label_rle
+
+    ai_origin = LabelOrigin.AI if origin == "ai" else LabelOrigin.MANUAL
+    tool_origins = new_label_origins or {}
+    for label_id in touched_ids:
+        tool = tool_origins.get(int(label_id))
+        if str(label_id) in store:
+            meta = store.get(label_id)
+            if (
+                tool is not None
+                and meta.state == LabelState.PROPOSED
+                and meta.origin == tool
+            ):
+                continue  # another plane of the same tool result
+            store.mark_edited(label_id, default_origin=ai_origin)
+        elif tool is not None and old_sl is not None and not np.any(old_sl == label_id):
+            snapshot = {}
+            if tool == LabelOrigin.AI:
+                snapshot = {
+                    "snapshot_z": int(index) if axis == "z" else None,
+                    "snapshot_shape": tuple(sl.shape),
+                    "snapshot_rle": encode_label_rle((sl == label_id).astype(np.int32)),
+                }
+            store.create_proposed(label_id, tool, **snapshot)
+        elif origin == "ai":
+            footprint = (sl == label_id).astype(np.int32)
+            store.create_proposed(
+                label_id,
+                LabelOrigin.AI,
+                snapshot_z=int(index) if axis == "z" else None,
+                snapshot_shape=tuple(sl.shape),
+                snapshot_rle=encode_label_rle(footprint),
+            )
+        else:
+            store.get_or_create(label_id, origin=LabelOrigin.MANUAL)
+
+
 @_serialized_volume_write
 def set_label_slice_ids(
     volume, axis: str, index: int, shape, runs, *, origin: str = "manual",
     roi_only: bool = False, expected_revision: str = "",
+    new_label_origins: dict | None = None,
+    changed_ids_out: set[int] | None = None,
 ) -> int:
     """Write one label slice's raw instance ids (from the editor) and persist.
 
@@ -2820,11 +2929,20 @@ def set_label_slice_ids(
     that already has tracked state is marked EDITED on further changes,
     regardless of ``origin``. VERIFIED is the exception: its geometry is
     locked and this write is rejected until the user explicitly Unverifies.
+
+    ``new_label_origins`` (``{id: LabelOrigin}``, see
+    :func:`parse_new_label_origins`) names the tool behind brand-new ids that
+    arrive as ordinary pending planes — SAM (``ai``), Track, Split, seeded
+    watershed. Such an id starts PROPOSED with that origin. Because a tool
+    result spans many planes and Save writes them one request at a time, an id
+    that is already PROPOSED with the *same* origin stays PROPOSED when this
+    request names it again; without the origin (a later hand edit) it becomes
+    EDITED as usual. An id that was already on this plane before the write is
+    never treated as new.
     """
     import numpy as np
 
-    from .cellable_port.label_state import LabelOrigin
-    from .visualization.slice_io import AXES, _open_volume, decode_label_rle, encode_label_rle, resolve_path
+    from .visualization.slice_io import AXES, _open_volume, decode_label_rle, resolve_path
 
     if not volume.image_location:
         raise ValueError("Volume has no image.")
@@ -2876,6 +2994,14 @@ def set_label_slice_ids(
     _assert_verified_labels_unchanged(volume, old_sl, sl)
     _write_axis_slice(mm, axis, idx, sl)
     mm.flush()
+    # mmap writes on some filesystems can retain the previous mtime, which is
+    # the edit revision checked above. Advance it under the same write lock.
+    if mtime_ns_before is not None and not np.array_equal(old_sl, sl):
+        import os
+        import time
+        stat = owned_path.stat()
+        if stat.st_mtime_ns <= mtime_ns_before:
+            os.utime(owned_path, ns=(stat.st_atime_ns, max(time.time_ns(), mtime_ns_before + 1)))
 
     # Keep the Labels "All" summary current *without* rescanning the volume.
     # The summary is a sum over per-slice statistics, so a z write only has to
@@ -2902,23 +3028,16 @@ def set_label_slice_ids(
     changed = old_sl != sl
     if changed.any():
         touched_ids = (set(np.unique(old_sl[changed]).tolist()) | set(np.unique(sl[changed]).tolist())) - {0}
+        if changed_ids_out is not None:
+            # Every id whose voxels this write changed (gained or lost), so a
+            # client can refresh exactly the 3D meshes that went stale.
+            changed_ids_out.update(int(label_id) for label_id in touched_ids)
         if touched_ids:
             store, meta_path = _load_label_metadata_store(volume)
-            ai_origin = LabelOrigin.AI if origin == "ai" else LabelOrigin.MANUAL
-            for label_id in touched_ids:
-                if str(label_id) in store:
-                    store.mark_edited(label_id, default_origin=ai_origin)
-                elif origin == "ai":
-                    footprint = (sl == label_id).astype(np.int32)
-                    store.create_proposed(
-                        label_id,
-                        LabelOrigin.AI,
-                        snapshot_z=int(index) if axis == "z" else None,
-                        snapshot_shape=tuple(shape),
-                        snapshot_rle=encode_label_rle(footprint),
-                    )
-                else:
-                    store.get_or_create(label_id, origin=LabelOrigin.MANUAL)
+            _record_edited_labels(
+                store, touched_ids, origin, axis, index, sl,
+                old_sl=old_sl, new_label_origins=new_label_origins,
+            )
 
             # Delete/Merge plans commit through these ordinary slice writes.
             # Drop lifecycle ownership when the last voxel of an id is gone;
@@ -2937,6 +3056,7 @@ def set_label_slice_ids(
     return max_id
 
 
+@_committed_volume_read
 def get_label_max_id(volume) -> int:
     """Highest instance id currently in the volume's *working* label copy, or 0.
 
@@ -2958,6 +3078,7 @@ def get_label_max_id(volume) -> int:
     return label_max_id(path, arr)
 
 
+@_committed_volume_read
 def get_label_max_id_readonly(volume) -> int:
     from .visualization.slice_io import _open_volume, label_max_id
 
@@ -3247,6 +3368,7 @@ class _LazyPlanLabels:
         image = None
         self.axis = axis
         self.source = None
+        self.source_path = None
         candidates = [resolve_path(working_label_rel_path(task.volume))]
         if task.volume.label_location:
             candidates.append(resolve_path(task.volume.label_location))
@@ -3258,6 +3380,7 @@ class _LazyPlanLabels:
                 if tuple(int(value) for value in source.shape) != self.shape:
                     continue
                 self.source = source
+                self.source_path = path
                 break
             except Exception:
                 continue
@@ -3441,6 +3564,47 @@ def _scan_label_bbox(
     ), max_label, used_labels
 
 
+def _binary_label_extent(reader, target):
+    """Use the editor's current index or search bounded slabs in their native dtype."""
+    import numpy as np
+    from .cellable_port.labels_3d import cached_label_extent
+
+    boxes = []
+    highest = 0
+    indexed = None
+    if reader.source_path is not None and (not reader.pending or reader.axis == "z"):
+        indexed = cached_label_extent(reader.source_path, target, reader.pending)
+
+    def include(slab, z):
+        nonlocal highest
+        highest = max(highest, int(slab.max()))
+        hit = slab == target
+        zs = np.flatnonzero(hit.any(axis=(1, 2)))
+        if zs.size:
+            ys = np.flatnonzero(hit.any(axis=(0, 2)))
+            xs = np.flatnonzero(hit.any(axis=(0, 1)))
+            boxes.append((z + int(zs[0]), z + int(zs[-1]) + 1, int(ys[0]),
+                          int(ys[-1]) + 1, int(xs[0]), int(xs[-1]) + 1))
+
+    if indexed is not None:
+        bounds, highest = indexed
+        if bounds is not None:
+            boxes.append(bounds)
+        for z, plane in reader.pending.items():
+            include(plane[None], z)
+    else:
+        step = max(1, (8 << 20) // (4 * reader.shape[1] * reader.shape[2]))
+        for z in range(0, reader.shape[0], step):
+            stop = min(z + step, reader.shape[0])
+            if reader.source is not None and not reader.pending:
+                include(np.asarray(reader.source[z:stop]), z)
+            else:
+                include(reader.read_z_slab(z, stop), z)
+    if not boxes:
+        return None, highest
+    return tuple((min if i % 2 == 0 else max)(v) for i, v in enumerate(zip(*boxes))), highest
+
+
 def _load_label_crop(reader: _LazyPlanLabels, bbox):
     import os
     import numpy as np
@@ -3456,9 +3620,17 @@ def _load_label_crop(reader: _LazyPlanLabels, bbox):
             f"the bounded tool limit is {limit:,}. Place seeds on a smaller "
             "object or narrow the crop/ROI before retrying."
         )
-    crop = np.empty(crop_shape, dtype=np.int32)
-    for z in range(z1, z2):
-        crop[z - z1] = reader.read_axis("z", z)[y1:y2, x1:x2]
+    if reader.source is None:
+        crop = np.zeros(crop_shape, dtype=np.int32)
+    else:
+        crop = np.array(reader.source[z1:z2, y1:y2, x1:x2], dtype=np.int32, copy=True)
+    for index, plane in reader.pending.items():
+        if reader.axis == "z" and z1 <= index < z2:
+            crop[index - z1] = plane[y1:y2, x1:x2]
+        elif reader.axis == "y" and y1 <= index < y2:
+            crop[:, index - y1] = plane[z1:z2, x1:x2]
+        elif reader.axis == "x" and x1 <= index < x2:
+            crop[:, :, index - x1] = plane[z1:z2, y1:y2]
     return crop
 
 
@@ -3618,8 +3790,156 @@ def plan_split_components_task(
         reader.close()
 
 
+def plan_binary_split_task(task, target_label, *, axis, pending_slices, seeds, choice=None, plane=None,
+                           fragment=False, region=None, destination=None, voxel_preview=False):
+    """Complete response for Apply and clients that request all previews together."""
+    results = iter_binary_split_results(task, target_label, axis=axis, pending_slices=pending_slices,
+                                       seeds=seeds, choice=choice, plane=plane, fragment=fragment,
+                                       region=region, destination=destination, voxel_preview=voxel_preview)
+    if choice is None:
+        return {"candidates": list(results)}
+    try:
+        return next(results)
+    finally:
+        results.close()
+
+
+def iter_binary_split_results(task, target_label, *, axis, pending_slices, seeds, choice=None, plane=None,
+                           fragment=False, region=None, destination=None, voxel_preview=False):
+    from itertools import chain
+    import math
+    import os
+    import numpy as np
+    from .cellable_port.binary_split import (cached_binary_candidates, manual_partition, partition_id,
+                                            preview_frame, preview_geometry, preview_section, projected_fragment, preview_voxels)
+    from .visualization.slice_io import _open_volume, resolve_path
+
+    if target_label < 1:
+        raise ValueError("Select a foreground label.")
+    if not isinstance(seeds, list) or not all(isinstance(seed, dict) for seed in seeds):
+        raise ValueError("Invalid seed coordinates.")
+    groups = []
+    if any("group" in seed for seed in seeds):
+        groups = [seed.get("group") for seed in seeds]
+        if any(group not in ("A", "B") for group in groups) or set(groups) != {"A", "B"}:
+            raise ValueError("Place at least one point for A and one for B inside the merged label.")
+    elif len(seeds) not in (0, 2):
+        raise ValueError("Use automatic seeds or place exactly two seeds.")
+    try:
+        points = [tuple(int(seed[k]) for k in ("z", "y", "x")) for seed in seeds]
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Invalid seed coordinates.") from exc
+    _assert_labels_unverified(task.volume, [target_label])
+    if fragment and choice is not None:
+        if region is None or type(destination) is not int or not 0 <= destination <= np.iinfo(np.int32).max or destination == target_label:
+            raise ValueError("Choose background or a different existing label for the selected fragment.")
+        if destination:
+            _assert_labels_unverified(task.volume, [destination])
+    def current_revision():
+        path = _visible_label_path(task.volume)
+        return _working_label_revision(path) if path else None
+
+    revision = current_revision()
+    reader = _LazyPlanLabels(task, axis, pending_slices)
+    large_split_lock = None
+    try:
+        from contextlib import nullcontext
+        from .visualization.slice_io import read_committed_labels
+
+        lock = read_committed_labels(reader.source_path) if reader.source_path is not None else nullcontext()
+        with lock:
+            _assert_pending_verified_labels_unchanged(task.volume, reader)
+            bbox, max_id = _binary_label_extent(reader, target_label)
+            if bbox is None:
+                raise ValueError(f"Label {target_label} is empty.")
+            crop = tuple(slice(a, b) for a, b in zip(bbox[::2], bbox[1::2]))
+            shape = tuple(s.stop - s.start for s in crop)
+            voxels = math.prod(shape)
+            limit = min(int(os.environ.get("MITO_BINARY_PREVIEW_MAX_VOXELS", "8000000")),
+                        int(os.environ.get("MITO_TOOL_PLAN_MAX_VOXELS", "32000000")))
+            if voxels > limit:
+                dims = "×".join(map(str, shape))
+                raise ValueError(f"Label #{target_label} spans {dims} (Z×Y×X), {voxels:,} bounding-box "
+                                 f"voxels. The 2-way preview limit is {limit:,}. Use Seeds → Run Watershed.")
+            if voxels > 16_000_000:
+                # A separate file description per request coordinates all web workers.
+                import fcntl
+                from django.conf import settings
+                large_split_lock = (settings.MITO_DATA_ROOT / ".large-binary-split.lock").open("a+b")
+                try:
+                    fcntl.flock(large_split_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise ValueError("Another large split is in progress. Retry when it finishes.") from exc
+            labels = _load_label_crop(reader, bbox)
+            mask = labels == target_label
+            if choice is None:
+                del labels
+            image = np.asarray(_open_volume(resolve_path(task.volume.image_location))[crop])
+        spacing = _render_voxel_size(task.volume)
+        seeds_local = [tuple(p - s.start for p, s in zip(point, crop)) for point in points]
+        produced = False
+        total = int(mask.sum())
+        frame = preview_frame(mask, bbox, spacing)
+        if region is not None and plane is not None:
+            raise ValueError("Choose a line or an outline.")
+        if fragment or region is not None:
+            selection = np.zeros_like(mask) if region is None else projected_fragment(mask, spacing, region, frame)
+            candidates = [("Fragment selection" if region is not None else "Original", selection)]
+        elif plane is None:
+            candidates = cached_binary_candidates(mask, image, spacing, seeds_local, groups)
+            if not seeds_local and choice is None:
+                first = next(candidates, None)
+                # Keep the native 3D drawing surface available for manual cuts.
+                # The unsplit view is never a choice accepted by apply_two.
+                candidates = ([("Original", np.zeros_like(mask))] if first is None
+                              else chain((first,), candidates))
+        else:
+            candidates = [("Manual cut", manual_partition(mask, spacing, plane, frame))]
+        for name, child in candidates:
+            size = int(child.sum())
+            if not fragment and region is None and (not groups or plane is not None) and size > total - size:
+                child = mask & ~child
+                size = total - size
+            key = partition_id(mask, child, bbox)
+            if choice is not None:
+                if choice != key:
+                    continue
+                if fragment:
+                    new_id = destination
+                    if destination and _binary_label_extent(reader, destination)[0] is None:
+                        raise ValueError(f"Destination label {destination} does not exist.")
+                else:
+                    new_id = max(max_id, max(_reserved_label_ids(task.volume), default=0)) + 1
+                if new_id > np.iinfo(np.int32).max:
+                    raise ValueError("No free instance ID in the supported range.")
+                labels[child] = new_id
+                slices = _planned_crop_slices(reader, axis, bbox, labels, volume=task.volume,
+                                               protected=_verified_label_ids(task.volume))
+                if current_revision() != revision:
+                    raise ValueError("The labels changed during planning. Generate a new preview.")
+                yield {"axis": axis, "slices": slices, "new_label_ids": [] if fragment else [new_id]}
+                return
+            parts = mask.astype(np.uint8)
+            parts[child] = 2
+            if current_revision() != revision:
+                raise ValueError("The labels changed during planning. Generate a new preview.")
+            produced = True
+            geometry = ({"voxels": preview_voxels(parts, spacing)} if voxel_preview
+                        else {"meshes": preview_geometry(parts, spacing)})
+            yield {"key": key, "frame": frame, "origin": list(bbox[::2]), "name": name, "counts": [total - size, size], **geometry,
+                   "section": preview_section(image, parts, bbox[0], focus_fragment=fragment or region is not None)}
+        if choice is not None:
+            raise ValueError("This split has changed. Close the preview and generate new candidates.")
+        if not produced:
+            raise ValueError("No two-way partition found. Place one seed in each mitochondrion.")
+    finally:
+        if large_split_lock is not None:
+            large_split_lock.close()
+        reader.close()
+
+
 def plan_merge_labels_task(
-    task, label_a: int, label_b: int, *, axis: str = "z", pending_slices=None,
+    task, label_a: int, label_b: int, *, axis: str = "z", pending_slices=None, keep_label=None,
 ) -> dict:
     """Compute Merge and return every changed-axis plane, never persist it."""
     import numpy as np
@@ -3630,7 +3950,10 @@ def plan_merge_labels_task(
     if a == b:
         raise ValueError("The two label ids must be different.")
     _assert_labels_unverified(task.volume, [a, b])
-    kept, removed = min(a, b), max(a, b)
+    kept = min(a, b) if keep_label is None else keep_label
+    if type(kept) is not int or kept not in (a, b):
+        raise ValueError("keep_label must be one of the two label IDs.")
+    removed = b if kept == a else a
     reader = _LazyPlanLabels(task, axis, pending_slices)
     slices = []
     kept_voxels = removed_voxels = 0
@@ -4167,6 +4490,7 @@ def run_merge_labels_task(
 
 # --- Labels panel ("All" scope) + 3D labels preview -------------------------
 
+@_committed_volume_read
 def get_labels_summary(volume, *, readonly: bool = False) -> dict:
     """Per-instance-id voxel count + first/last z + lifecycle state across
     the volume's whole *working* label copy — backs the Labels panel's
@@ -4378,6 +4702,7 @@ def reset_working_labels_to_registered(task: AnnotationTask) -> dict:
     }
 
 
+@_committed_volume_read
 def get_region_label_ids(volume, *, readonly: bool = False) -> dict:
     """Instance ids that touch this volume's ROI **anywhere in z**.
 
@@ -4494,6 +4819,7 @@ def _working_label_path_for_read(volume):
     return resolve_path(working_label_rel_path(volume))
 
 
+@_committed_volume_read
 def get_labels_3d_preview(
     volume, label_ids: list[int], *, readonly: bool = False
 ) -> dict:
@@ -4507,8 +4833,10 @@ def get_labels_3d_preview(
     return labels_3d_preview(path, label_ids)
 
 
+@_committed_volume_read
 def get_labels_3d_mesh(
-    volume, label_ids: list[int], *, readonly: bool = False
+    volume, label_ids: list[int], *, readonly: bool = False,
+    detail_ids: list[int] | tuple[int, ...] = (), neighbors_of=None,
 ) -> dict:
     """Marching-cubes iso-surface meshes for the 3D Labels panel — one shared
     path for Annotate, task View, and the public hard-case share.
@@ -4519,14 +4847,19 @@ def get_labels_3d_mesh(
     of drawing a squashed/stretched blob. The geometry itself stays in voxel
     coordinates (and therefore stays cacheable independent of voxel size).
     """
-    from .cellable_port.labels_3d import labels_3d_mesh
+    from .cellable_port.labels_3d import labels_3d_mesh, nearby_labels
 
     path = _visible_label_path(volume) if readonly else _working_label_path_for_read(volume)
     if path is None:
         return {"origin": (0.0, 0.0, 0.0), "size": (0.0, 0.0, 0.0), "meshes": [], "truncated": 0,
                 "voxel_size": (1.0, 1.0, 1.0)}
-    result = labels_3d_mesh(path, label_ids)
-    result["voxel_size"] = _render_voxel_size(volume)
+    spacing = _render_voxel_size(volume)
+    neighbors = nearby_labels(path, neighbors_of, spacing) if neighbors_of is not None else []
+    wanted = ([neighbors_of, *(k for k, _ in neighbors), *label_ids]
+              if neighbors_of is not None else label_ids)
+    result = labels_3d_mesh(path, wanted, detail_ids=detail_ids)
+    result["neighbors"] = neighbors
+    result["voxel_size"] = spacing
     return result
 
 
@@ -4629,6 +4962,8 @@ def create_hard_case(
     view_y: int | None = None,
     view_x: int | None = None,
     view_axis: str = "",
+    label_voxel_count: int | None = None,
+    label_bbox: list[int] | None = None,
 ) -> HardCase:
     """Record ``label_id`` on ``task`` as a hard case for the whole project.
 
@@ -4657,8 +4992,67 @@ def create_hard_case(
         view_x=view_x,
         view_axis=axis,
         created_by=user,
+        label_voxel_count=label_voxel_count,
+        label_bbox=list(label_bbox) if label_bbox is not None else None,
     )
     return case
+
+
+# A hard case remembers its object's voxel count and bounding box; on open the
+# object counts as changed when the count moved by more than this fraction or
+# the box no longer overlaps the recorded one.
+HARD_CASE_CHANGE_THRESHOLD = 0.2
+HARD_CASE_MISSING_MESSAGE = "This object no longer exists in the working version."
+HARD_CASE_CHANGED_MESSAGE = "This object has changed since the case was raised."
+
+
+def label_fingerprint(volume, label_id: int) -> tuple[int, list[int]] | None:
+    """``(voxel_count, [z1, z2, y1, y2, x1, x2])`` of ``label_id`` in the
+    volume's visible label (working copy, else official), or ``None`` when the
+    id has no voxels. Read only; reuses the cached ``label_summary`` scan."""
+    from .cellable_port.labels_3d import label_summary
+
+    path = _visible_label_path(volume)
+    if path is None:
+        return None
+    summary = label_summary(path)
+    label_id = int(label_id)
+    count = next(
+        (int(row["voxel_count"]) for row in summary["labels"] if int(row["id"]) == label_id),
+        0,
+    )
+    bbox = summary.get("bboxes", {}).get(label_id)
+    if count <= 0 or bbox is None:
+        return None
+    return count, [int(v) for v in bbox]
+
+
+def _boxes_overlap(a, b) -> bool:
+    return all(a[i] < b[i + 1] and b[i] < a[i + 1] for i in (0, 2, 4))
+
+
+def hard_case_object_check(case: HardCase) -> dict:
+    """Compare a case's recorded object with what its label id holds now.
+
+    ``status`` is ``unknown`` (nothing recorded: the case predates the
+    fields), ``missing``, ``changed`` or ``unchanged``; ``message`` is the
+    sentence the case page shows, empty when there is nothing to say.
+    """
+    if case.label_voxel_count is None or not case.label_bbox:
+        return {"status": "unknown", "message": ""}
+    try:
+        current = label_fingerprint(case.volume, case.label_id)
+    except Exception:  # an unreadable file must not break the case page
+        logger.warning("hard case %s: object check failed", case.pk, exc_info=True)
+        return {"status": "unknown", "message": ""}
+    if current is None:
+        return {"status": "missing", "message": HARD_CASE_MISSING_MESSAGE}
+    count, bbox = current
+    recorded = case.label_voxel_count
+    moved = abs(count - recorded) / max(recorded, 1) > HARD_CASE_CHANGE_THRESHOLD
+    if moved or not _boxes_overlap(bbox, case.label_bbox):
+        return {"status": "changed", "message": HARD_CASE_CHANGED_MESSAGE}
+    return {"status": "unchanged", "message": ""}
 
 
 def get_public_hard_case(token: str) -> HardCase | None:

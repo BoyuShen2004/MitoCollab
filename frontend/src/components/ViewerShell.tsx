@@ -20,12 +20,16 @@ import type { ReactNode } from "react";
  */
 export default function ViewerShell({
   topbar,
+  notice,
   children,
   standalone = false,
   embedded = false,
 }: {
   /** Contents of the `.editor-topbar` strip; omit for no topbar. */
   topbar?: ReactNode;
+  /** One-line strip under the topbar that says what the canvas is showing
+   * (e.g. a read-only submission snapshot). Omit for none. */
+  notice?: ReactNode;
   children: ReactNode;
   /** True when the page is NOT inside `Layout fullBleed` (no app navbar). */
   standalone?: boolean;
@@ -39,6 +43,9 @@ export default function ViewerShell({
   const shell = (
     <div className="editor-shell">
       {topbar != null && <div className="editor-topbar">{topbar}</div>}
+      {notice != null && notice !== false && (
+        <div className="editor-notice" role="status">{notice}</div>
+      )}
       <div className="editor-body">{children}</div>
     </div>
   );

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Mito Data Studio is a browser-based system for organizing, annotating,
+mitoCollab is a browser-based system for organizing, annotating,
 proofreading, reviewing, and sharing three-dimensional microscopy instance
 segmentations. Its primary application is mitochondrial annotation in electron
 microscopy volumes, while the data model and tools operate on generic 3-D

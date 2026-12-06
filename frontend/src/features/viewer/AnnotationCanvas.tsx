@@ -13,6 +13,8 @@ import {
   planDeleteLabel,
   getTrackingPrompts,
   putLabelIds,
+  putLabelBatch,
+  labelSaveBatches,
   putTrackingPrompt,
   replaceTrackingPrompts,
   resetWorkingLabels,
@@ -29,6 +31,8 @@ import {
   type ViewerReadApi,
   type VolumeMeta,
   type WatershedSeed,
+  type SeedGroup,
+  type BinarySplitInput,
   type TrackingPrompt,
   type TrackingPromptQueue,
   type OverwriteMode,
@@ -61,6 +65,7 @@ import {
 } from "./regionOverlap";
 import { OutsideRegionEditStore } from "./outsideRegionEdits";
 import { applyProtectedLabelPlanDelta, protectLabelIds } from "./labelProtection";
+import { LabelOriginLedger, originsPresentIn, type ToolLabelOrigin } from "./labelOriginLedger";
 import {
   brushRadius,
   loadBrushCursorStyle,
@@ -68,11 +73,15 @@ import {
   type BrushCursorStyle,
 } from "./brushCursor";
 import { floodFillBlock } from "./localFloodFill";
-import { planLocalInterpolationAsync } from "./localInterpolate";
+import { labelBBox, planLocalInterpolationAsync } from "./localInterpolate";
 import { displayFilter } from "./displayAdjust";
 import { panCanvasHorizontally, panCanvasVertically } from "./canvasPan";
+import { isViewerTypingTarget, sliceStepForKey } from "./sliceNavigation";
 import { labelColor, labelColorCss } from "./labelColor";
-import LabelsPanel, { type LabelsScope } from "./LabelsPanel";
+import { BoundaryRepairReview, type RepairInput } from "./BoundaryRepairReview";
+import { cropLabels, type RepairBox, type RepairCandidate } from "./boundaryRepair";
+import BinarySplitReview from "./BinarySplitReview";
+import LabelsPanel, { type KeptVerifiedRow, type LabelsScope } from "./LabelsPanel";
 import Labels3DPanel from "./Labels3DPanel";
 import AnnotateToolChrome from "./annotate/AnnotateToolChrome";
 import TrackRail, { type TrackingPromptTool } from "./annotate/TrackRail";
@@ -122,6 +131,25 @@ import { PendingSliceBuffer } from "./pendingSliceBuffer";
 import { RevisionedFetch } from "./revisionedFetch";
 import { labelIdsForCache } from "./workingLabelRevision";
 import { SliceHistory, type CompoundSliceEdit } from "./sliceHistory";
+import { WarmScheduler } from "./warmAhead";
+import {
+  autoRightPanelWidth,
+  canvasGridLayout,
+  clampDockSplit,
+  clampRightPanel,
+  DOCK_SPLIT_DEFAULT,
+  DOCK_SPLIT_MAX,
+  DOCK_SPLIT_MIN,
+  dockSplitForKey,
+  effectiveRightWidth,
+  SWAPPED_RIGHT_MAX,
+  readLayoutPrefs,
+  reservedRowWidth,
+  SIDE_PANEL_DEFAULT,
+  SIDE_PANEL_MIN,
+  writeLayoutPrefs,
+} from "./canvasLayout";
+import { packCompoundEdits, unpackCompoundEdits, type PackedCompoundSliceEdit } from "./packedCompound";
 import { stageIntersectsViewport as canvasStageIntersectsViewport } from "./canvasRecovery";
 import type { Axis } from "../../api/viewer";
 import {
@@ -193,9 +221,9 @@ const yieldToMainThread = () =>
  * afford more entries. */
 const SLICE_IMG_CACHE_MAX = 48;
 const SLICE_RUNS_CACHE_MAX = 128;
-const SIDE_PANEL_DEFAULT = 320;
-const SIDE_PANEL_MIN = 180;
 const SIDE_PANEL_MAX = 520;
+/** Label-PUT statuses the server returns before touching the layer on disk. */
+const PRE_WRITE_REFUSALS: ReadonlySet<number> = new Set([401, 403, 409]);
 const SIDE_RAIL_W = 14;
 const clampSidePanel = (w: number) =>
   Math.max(SIDE_PANEL_MIN, Math.min(SIDE_PANEL_MAX, Math.round(w)));
@@ -236,6 +264,8 @@ function compositeMaskColor(image: ImageData, mask: Uint8Array, color: [number, 
 }
 
 /** Unique nonzero instance ids present in a flat id array, sorted ascending. */
+const NO_HIDDEN_VERIFIED_IDS: ReadonlySet<number> = new Set();
+
 function uniqueInstances(ids: Int32Array): number[] {
   const set = new Set<number>();
   for (let i = 0; i < ids.length; i++) {
@@ -542,10 +572,8 @@ interface BoxDrag {
   y1: number;
 }
 
-interface WsSeed {
-  z: number;
-  y: number;
-  x: number;
+interface WsSeed extends WatershedSeed {
+  group?: SeedGroup;
   label: number;
 }
 
@@ -801,9 +829,18 @@ export default function AnnotationCanvas({
 
   // Seeds (3D watershed) — persists across slice navigation on purpose
   // (seeds can span several z's before "Run Watershed").
-  const [wsSeeds, setWsSeeds] = useState<WsSeed[]>([]);
-  const [wsTargetLabel, setWsTargetLabel] = useState<number | null>(null);
+  const [seedMode, setSeedMode] = useState<"watershed" | SeedGroup>("watershed");
+  const [plainSeeds, setPlainSeeds] = useState<WsSeed[]>([]);
+  const [groupedSeeds, setGroupedSeeds] = useState<WsSeed[]>([]);
+  const wsSeeds = seedMode === "watershed" ? plainSeeds : groupedSeeds;
+  const setWsSeeds = seedMode === "watershed" ? setPlainSeeds : setGroupedSeeds;
+  const wsTargetLabel = wsSeeds[0]?.label ?? null;
+  const groupACount = groupedSeeds.filter(seed => seed.group === "A").length;
   const [wsRunning, setWsRunning] = useState(false);
+  const [repair, setRepair] = useState<(RepairInput & { task: number; axis: Axis; index: number }) | null>(null);
+  const repairDragPlane = useRef<Int32Array | null>(null);
+  useEffect(() => { setRepair(null); repairDragPlane.current = null; }, [taskId, axis, index, activeId, paintTool, editable]);
+  const [binaryReview, setBinaryReview] = useState<{ task: number; input: BinarySplitInput } | null>(null);
 
   // Interpolate (signed-distance blend, ADR-006) — the two endpoint slices the
   // active label is already painted on, plus the previewed intermediates. The
@@ -932,7 +969,27 @@ export default function AnnotationCanvas({
   const [swapped, setSwapped] = useState(false);
   // Excel-style side docks: drag to resize; collapse to a thin reopen strip.
   const [leftPanelW, setLeftPanelW] = useState(SIDE_PANEL_DEFAULT);
-  const [rightPanelW, setRightPanelW] = useState(SIDE_PANEL_DEFAULT);
+  const [rightPanelW, setRightPanelW] = useState(
+    () => readLayoutPrefs().rightW ?? SIDE_PANEL_DEFAULT,
+  );
+  /** 3D vs Labels height share in the stacked right column. */
+  const [dockSplit, setDockSplit] = useState(
+    () => readLayoutPrefs().dockSplit ?? DOCK_SPLIT_DEFAULT,
+  );
+  /** Set once the annotator drags the right rail; auto-sizing then stops
+   * (double-click the rail to hand it back). State so it is persisted. */
+  const [rightManual, setRightManual] = useState(() => readLayoutPrefs().rightManual === true);
+  const rightManualRef = useRef(rightManual);
+  rightManualRef.current = rightManual;
+  /** Right-area width while swapped (2D preview + Labels beside the 3D
+   * center); separate so a drag under Swap keeps the normal preference. */
+  const [swappedRightW, setSwappedRightW] = useState(SWAPPED_RIGHT_MAX);
+  const mainRowRef = useRef<HTMLDivElement | null>(null);
+  const [mainRowSize, setMainRowSize] = useState({ w: 0, h: 0 });
+  const mainRowW = mainRowSize.w;
+  /** Natural size of the displayed plane, for sizing the 2D column to it. */
+  const [imageNatural, setImageNatural] = useState<{ w: number; h: number } | null>(null);
+  const [autoFitToken, setAutoFitToken] = useState(0);
   const [leftPanelOpen, setLeftPanelOpen] = useState(true);
   const [rightPanelOpen, setRightPanelOpen] = useState(true);
 
@@ -958,6 +1015,11 @@ export default function AnnotationCanvas({
   const [pinned3D, setPinned3D] = useState<Set<number>>(
     () => new Set(initialSoloId != null && initialSoloId > 0 ? [initialSoloId] : []),
   );
+  const [inspect3DId, setInspect3DId] = useState<number | null>(null);
+  // A label selected for inspection yields its temporary pin to the next pick.
+  const picked3DPin = useRef<number | null>(null);
+  const pinned3DRef = useRef(pinned3D);
+  pinned3DRef.current = pinned3D;
   /** A Solo-only pin is temporary. Remember it so walking through labels does
    * not grow the pin set (and GPU/server work) for the rest of the session. */
   const autoPinnedSoloRef = useRef<number | null>(null);
@@ -968,6 +1030,7 @@ export default function AnnotationCanvas({
   const [regionMembershipToken, setRegionMembershipToken] = useState(0);
   // 3D mesh rebuild — pin actions and successful disk writes. Paint remains
   // client-only and cheap; Save must replace stale pinned geometry.
+  const [neighborRevision, setNeighborRevision] = useState(0);
   const [labels3DRefreshKey, setLabels3DRefreshKey] = useState(0);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -995,8 +1058,17 @@ export default function AnnotationCanvas({
   const commitTrackingProposalRef = useRef<() => Promise<boolean>>(() => Promise.resolve(false));
   /** The parents a *local* (plan-based) propagation is waiting on review for,
    * plus the compound Reject restores. Cleared by Confirm and Reject alike. */
-  const trackPreviewUndoRef = useRef<{ parentIds: number[]; edits: CompoundSliceEdit[] } | null>(null);
+  const trackPreviewUndoRef = useRef<{
+    parentIds: number[];
+    edits: PackedCompoundSliceEdit[];
+    /** Ids the propagation created, so Reject can drop their tool origin. */
+    trackedIds?: number[];
+  } | null>(null);
   const trackPromptFinalizeWhenReadyRef = useRef(false);
+  /** Classes queued with "Track selected class": their id already belongs to
+   * a label the annotator made, so propagating them never registers it as a
+   * tool-made (tracking) label, even before it is saved. */
+  const existingTrackClassesRef = useRef(new Set<number>());
   const trackPromptDrawingRef = useRef(false);
   const trackPromptLastRef = useRef<[number, number] | null>(null);
   const trackPromptBoxRef = useRef<BoxDrag | null>(null);
@@ -1073,6 +1145,10 @@ export default function AnnotationCanvas({
     stageTop: number;
   } | null>(null);
   stageLayoutRef.current = stageLayout;
+  const [labelFocus, setLabelFocus] = useState<{
+    id: number; axis: Axis; index: number; task: string; startZ?: number; forceStart: boolean;
+  } | null>(null);
+  const fitScrollGeneration = useRef(0);
   const idsRef = useRef<Int32Array | null>(null); // current slice, flat h*w
   const shapeRef = useRef<[number, number]>([0, 0]); // [h, w]
   const imageDataRef = useRef<ImageData | null>(null); // reused across renders to avoid per-stroke allocation
@@ -1082,9 +1158,27 @@ export default function AnnotationCanvas({
   // Stack containers are copied on stash/restore so a pop on one slice cannot
   // empty another slice's parked history.
   const historyRef = useRef(new SliceHistory());
+  // Which tool made each new id still only in the pending buffer, so Save can
+  // register it as Proposed (see labelOriginLedger.ts).
+  const labelOriginsRef = useRef(new LabelOriginLedger());
+  // Ids this tab has saved with a tool origin; they are no longer new.
+  const serverSavedIdsRef = useRef(new Set<number>());
+  /** Is `id` unknown to the server? Only such ids may carry a tool origin:
+   * a tool extending a label that is already saved is an ordinary edit. */
+  const isNewToServer = useCallback((id: number) => {
+    if (id <= 0 || serverSavedIdsRef.current.has(id)) return false;
+    const rows = labelsSummaryRowsRef.current;
+    if (rows.some((row) => row.id === id)) return false;
+    // Before the summary arrives, only ids past the server's max are new.
+    if (rows.length === 0) {
+      const next = labelState.data?.next_label_id;
+      return next != null && id >= next;
+    }
+    return true;
+  }, [labelState.data]);
   /** The compound most recently written by `applyPendingToolPlan` — Track's
    * Reject restores its `before` planes. */
-  const lastAppliedPlanRef = useRef<CompoundSliceEdit[] | null>(null);
+  const lastAppliedPlanRef = useRef<PackedCompoundSliceEdit[] | null>(null);
   const drawingRef = useRef(false);
   const lastPointRef = useRef<[number, number] | null>(null);
   const nextIdRef = useRef(1);
@@ -1276,6 +1370,8 @@ export default function AnnotationCanvas({
   );
   const verifiedIdsRef = useRef<ReadonlySet<number>>(verifiedIds);
   verifiedIdsRef.current = verifiedIds;
+  // Lifecycle-only changes do not alter the raster when Hide Verified is off.
+  const hiddenVerifiedIds = hideVerified ? verifiedIds : NO_HIDDEN_VERIFIED_IDS;
 
   // Heavy pass: recompute committed labels; preview/chrome are separate.
   const computeBaseImage = useCallback(() => {
@@ -1355,7 +1451,7 @@ export default function AnnotationCanvas({
       const suppressed =
         id <= 0 ||
         (soloId != null ? id !== soloId : hiddenIds.has(id)) ||
-        (hideVerified && verifiedIds.has(id)) ||
+        (hideVerified && hiddenVerifiedIds.has(id)) ||
         (regionIds !== null && !regionIds.has(id));
       if (suppressed) {
         image.data[o + 3] = 0;
@@ -1381,7 +1477,7 @@ export default function AnnotationCanvas({
     hiddenIds,
     soloId,
     hideVerified,
-    verifiedIds,
+    hiddenVerifiedIds,
     labelOpacity,
     interpPreviewCount,
     roiOnly,
@@ -1487,7 +1583,7 @@ export default function AnnotationCanvas({
       }
     }
 
-    if (paintTool === "box_mask" || paintTool === "box_eraser") {
+    if (paintTool === "box_mask" || paintTool === "box_eraser" || paintTool === "repair_boundary") {
       const box = boxDragRef.current;
       if (box) {
         const bx = Math.min(box.x0, box.x1) * sx;
@@ -1522,9 +1618,19 @@ export default function AnnotationCanvas({
         const py = sc.py * sy;
         ctx.beginPath();
         ctx.arc(px, py, seedR, 0, Math.PI * 2);
-        ctx.fillStyle = "#facc15";
+        const color = s.group === "A" ? "#3ad7ce" : s.group === "B" ? "#ffa549" : "#facc15";
+        ctx.fillStyle = color;
         ctx.fill();
-        strokeHiVis(ctx, 2.5, "#facc15", () => {
+        if (s.group) {
+          ctx.save();
+          ctx.font = "bold 13px sans-serif";
+          ctx.strokeStyle = "#18212a";
+          ctx.lineWidth = 3;
+          ctx.strokeText(s.group, px + arm, py - 3);
+          ctx.fillText(s.group, px + arm, py - 3);
+          ctx.restore();
+        }
+        strokeHiVis(ctx, 2.5, color, () => {
           ctx.beginPath();
           ctx.moveTo(px - arm, py);
           ctx.lineTo(px + arm, py);
@@ -1553,7 +1659,7 @@ export default function AnnotationCanvas({
       );
       return;
     }
-    if (paintTool === "box_mask" || paintTool === "box_eraser") {
+    if (paintTool === "box_mask" || paintTool === "box_eraser" || paintTool === "repair_boundary") {
       const color = paintTool === "box_mask" ? "#f59e0b" : "#38bdf8";
       drawCrosshairCursor(ctx, cx, cy, cssW, cssH, color, 2.5, 3.5);
       return;
@@ -1634,6 +1740,8 @@ export default function AnnotationCanvas({
 
   const clearAllHistory = useCallback(() => {
     historyRef.current.clearAll();
+    // History clocks restart; keep the origins of what is still pending.
+    labelOriginsRef.current.collapse();
   }, []);
 
   const stashCurrentSlice = useCallback(() => {
@@ -1683,6 +1791,9 @@ export default function AnnotationCanvas({
    * on unmount (see the prefetch effect for why not per navigation). */
   const prefetchAbortRef = useRef<AbortController>(new AbortController());
   const prefetchGenerationRef = useRef(0);
+  /** Single-flight SAM 2 warm queue (see warmAhead.ts). Created per mount so
+   * StrictMode's mount/unmount/mount never reuses a disposed scheduler. */
+  const warmSchedulerRef = useRef<WarmScheduler | null>(null);
   const scrubDirectionRef = useRef<1 | -1>(1);
   const previousScrubIndexRef = useRef(index);
 
@@ -2142,6 +2253,7 @@ export default function AnnotationCanvas({
           // first; clearing all entries here is the final guard against a
           // pre-operation plane being saved over the server result later.
           pendingSlicesRef.current.clear();
+          labelOriginsRef.current.clear();
           // The outside-region records describe pending pixels; those are gone.
           outsideEditsRef.current.clear();
           dirtyRef.current = false;
@@ -2300,26 +2412,57 @@ export default function AnnotationCanvas({
   // tool is active, *or* when switching into one on the current slice —
   // fire-and-forget, same ~100ms coalescing as the slice load above so
   // scrubbing quickly doesn't fire a warm request per intermediate index.
-  // Also opportunistically warms the two neighboring slices —
-  // best-effort only, failures ignored, aborted the same way on cleanup.
+  // Requests go through a single-flight scheduler: at most one warm per page
+  // in flight (each holds a server request thread and an abort does not stop
+  // the server's encode), the newest settled slice wins, and after it answers
+  // only the neighbour in the direction of travel is pre-warmed.
+  useEffect(() => {
+    const scheduler = new WarmScheduler(warmEmbedding);
+    warmSchedulerRef.current = scheduler;
+    return () => {
+      scheduler.dispose();
+      if (warmSchedulerRef.current === scheduler) warmSchedulerRef.current = null;
+    };
+  }, []);
+
   useEffect(() => {
     const trackAiTool = trackPromptTool === "box" || trackPromptTool === "point";
     if ((!AI_PREVIEW_TOOLS.includes(paintTool) && !trackAiTool) || !meta.data) return;
-    const controller = new AbortController();
     const timer = setTimeout(() => {
-      warmEmbedding(taskId, axis, index, controller.signal).catch(() => {});
-      if (index > 0) warmEmbedding(taskId, axis, index - 1, controller.signal).catch(() => {});
-      if (index < axisLen - 1) warmEmbedding(taskId, axis, index + 1, controller.signal).catch(() => {});
+      warmSchedulerRef.current?.request({ taskId, axis, index, axisLen });
     }, 100);
     return () => {
       clearTimeout(timer);
-      controller.abort();
+      // A hover ROI warm debounced for the old slice/tool must not fire
+      // after this and displace the new slice's request.
+      if (roiWarmTimerRef.current) {
+        clearTimeout(roiWarmTimerRef.current);
+        roiWarmTimerRef.current = null;
+      }
+      // Drop a not-yet-started target; the in-flight one is left to finish
+      // so the next request never overlaps it on the server.
+      warmSchedulerRef.current?.cancelPending();
     };
   }, [taskId, index, axis, paintTool, trackPromptTool, axisLen, meta.data]);
 
   useEffect(() => {
     renderOverlay();
   }, [renderOverlay]);
+
+  // The stage gets its on-screen size from `layoutStage`, which can land
+  // after the first layer's labels: a draw before that has no area and is
+  // skipped. Repaint whenever the layout changes. Re-blitting the cached
+  // labels is enough (and cheap during a panel drag); without a cache, fall
+  // back to a full draw.
+  useEffect(() => {
+    if (!stageLayout) return;
+    if (!blitCachedLabels()) {
+      renderOverlay();
+      return;
+    }
+    paintToolCursor();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stageLayout]);
 
   const markDirty = useCallback(() => {
     dirtyRef.current = true;
@@ -2355,7 +2498,7 @@ export default function AnnotationCanvas({
   /** Reload a coherent server baseline after a real concurrent-write 409 and
    * keep only this tab's non-overlapping voxel edits pending on top of it. */
   const recoverPendingAfterConflict = useCallback(async (saveAxis: Axis) => {
-    const targets = pendingSlicesRef.current.snapshots().map(({ index }) => index);
+    const targets = pendingSlicesRef.current.readSnapshots().map(({ index }) => index);
     if (targets.length === 0) return { reapplied: 0, conflicts: 0, remaining: 0 };
 
     let loaded: { index: number; response: LabelIdsResponse }[] | null = null;
@@ -2463,11 +2606,18 @@ export default function AnnotationCanvas({
   const saveLabels = useCallback(
     async (
       origin: "manual" | "ai" = "manual",
-      _purpose: "save" | "verify" = "save",
+      purpose: "save" | "verify" = "save",
     ): Promise<boolean> => {
       // A second click while the first request is still running joins it
       // instead of racing it into a duplicate write of the same plane.
       if (saveInFlightRef.current) return saveInFlightRef.current;
+      // An unreviewed Track result sits in the pending buffer as a preview.
+      // Saving now would write AI output the annotator has not accepted into
+      // the working label, so the preview must be confirmed or rejected first.
+      if (trackPreviewUndoRef.current) {
+        showError("Confirm or Reject the Track preview before saving.");
+        return false;
+      }
       const [h, w] = shapeRef.current;
       if (h === 0 || w === 0) return false;
       // Stash the loaded slice (by its real z) before flushing the pending set.
@@ -2478,7 +2628,7 @@ export default function AnnotationCanvas({
       // Snapshots are immutable, so a stroke made while the request is in
       // flight gets a newer revision and stays pending for the next Save
       // rather than being acknowledged by this one.
-      const snapshots = pendingSlicesRef.current.snapshots();
+      const snapshots = pendingSlicesRef.current.readSnapshots();
       // Saving with Region only on still protects everything outside the ROI
       // on disk — that guard is unchanged. What must not happen is doing it
       // silently now that those edits are visible: the annotator can see the
@@ -2506,69 +2656,108 @@ export default function AnnotationCanvas({
           return false;
         }
       }
+      // Ids the server reports as changed by this save's successful writes
+      // (old vs new plane on disk). Collected per PUT so a save that fails
+      // part-way still refreshes the meshes its earlier layers changed.
+      const changedOnServer = new Set<number>();
+      let changeUnknown = false;
       const operation = (async () => {
         setStatus("saving");
         let rejectedSliceIndex: number | null = null;
         try {
           let nextId = nextIdRef.current;
-          for (const snapshot of snapshots) {
-            rejectedSliceIndex = snapshot.index;
-            // Write what the annotator was shown: with Region only off and
-            // "Empty voxels only" selected, an outside edit that landed on an
-            // existing label was presented as that label, so that is what gets
-            // committed. Identity for every plane with no outside edits.
-            const committed =
-              outsideEditsRef.current.peek(snapshot.index)?.project(snapshot.ids, {
-                regionOnly: roiOnlyRef.current,
-                overwriteMode: regionOverwriteModeRef.current,
+          // Tool-made ids the server has not seen; each plane sends the ones on it.
+          const toolOrigins = new Map(
+            [...labelOriginsRef.current.active()].filter(([id]) => isNewToServer(id)),
+          );
+          const sentOriginIds = new Set<number>();
+          function* encodedPlanes() {
+            for (const snapshot of snapshots) {
+              // Write what the annotator was shown: with Region only off and
+              // "Empty voxels only" selected, an outside edit that landed on an
+              // existing label was presented as that label, so that is what gets
+              // committed. Identity for every plane with no outside edits.
+              const committed = outsideEditsRef.current.peek(snapshot.index)?.project(snapshot.ids, {
+                regionOnly: roiOnlyRef.current, overwriteMode: regionOverwriteModeRef.current,
               }) ?? snapshot.ids;
-            const preservePlannedOutside = roiPlanSaveSlicesRef.current.has(snapshot.index);
-            const runs = encodeRuns(committed as unknown as Uint32Array);
-            const res = await putLabelIds(
-              taskId,
-              saveAxis,
-              snapshot.index,
-              [h, w],
-              runs,
-              origin,
-              roiOnlyRef.current && !preservePlannedOutside,
-              workingLabelRevisionRef.current,
-            );
-            if (res.revision) workingLabelRevisionRef.current = res.revision;
-            if (
-              pendingSlicesRef.current.acknowledge(
-                snapshot.index,
-                snapshot.revision,
-              )
-            ) {
-              // This plane is on disk (or, under Region only, its outside part
-              // was deliberately left off it). Either way those pixels are no
-              // longer pending, so its sparse overwrite baseline goes too.
-              outsideEditsRef.current.delete(snapshot.index);
-              roiPlanSaveSlicesRef.current.delete(snapshot.index);
+              yield {
+                index: snapshot.index, revision: snapshot.revision,
+                runs: encodeRuns(committed as unknown as Uint32Array),
+                roi_only: roiOnlyRef.current && !roiPlanSaveSlicesRef.current.has(snapshot.index),
+                new_label_origins: originsPresentIn(toolOrigins, committed),
+              };
             }
-            // What the server now holds for this plane differs from what we
-            // cached before the write (and every plane of the other two axes
-            // cuts through it — see `invalidateSliceLabelCache`).
-            invalidateSliceLabelCache(snapshot.index, saveAxis);
+          }
+          let revision = workingLabelRevisionRef.current;
+          for (const batch of labelSaveBatches(encodedPlanes(), h * w, !!revision)) {
+            const first = batch[0];
+            rejectedSliceIndex = batch.length === 1 ? first.index : null;
+            const res = batch.length === 1
+              ? await putLabelIds(taskId, saveAxis, first.index, [h, w], first.runs, origin, first.roi_only, revision,
+                first.new_label_origins)
+              : await putLabelBatch(taskId, saveAxis, [h, w],
+                batch.map(({ index, runs, roi_only, new_label_origins }) => ({
+                  index, runs, roi_only, ...(new_label_origins ? { new_label_origins } : {}),
+                })), origin, revision);
+            for (const plane of batch) {
+              for (const id of Object.keys(plane.new_label_origins ?? {})) sentOriginIds.add(Number(id));
+            }
+            if (res.revision) {
+              revision = res.revision;
+              workingLabelRevisionRef.current = revision;
+            }
+            if (Array.isArray(res.changed_label_ids)) {
+              for (const id of res.changed_label_ids) changedOnServer.add(id);
+            } else {
+              changeUnknown = true; // an older server: refresh as before
+            }
+            for (const plane of batch) {
+              // A stroke made while awaiting this response has a newer revision.
+              if (pendingSlicesRef.current.acknowledge(plane.index, plane.revision)) {
+                // This plane is on disk (or, under Region only, its outside part
+                // was deliberately left off it). Either way those pixels are no
+                // longer pending, so its sparse overwrite baseline goes too.
+                outsideEditsRef.current.delete(plane.index);
+                roiPlanSaveSlicesRef.current.delete(plane.index);
+              }
+              // What the server now holds for this plane differs from what we
+              // cached before the write (and every plane of the other two axes
+              // cuts through it — see `invalidateSliceLabelCache`).
+              invalidateSliceLabelCache(plane.index, saveAxis);
+            }
             nextId = res.next_label_id;
           }
 
           nextIdRef.current = Math.max(nextIdRef.current, nextId);
           const remaining = syncDirtyFromPending();
+          if (remaining === 0) {
+            // Everything is on disk: these ids are the server's now. While
+            // planes remain pending, keep sending the origin so the rest of a
+            // multi-plane tool result stays Proposed.
+            for (const id of sentOriginIds) serverSavedIdsRef.current.add(id);
+            labelOriginsRef.current.forget(sentOriginIds);
+          }
           // Display a confirmed working-draft save independently of task review state.
           setStatus(remaining > 0 ? "dirty" : "saved");
           refreshInstances();
-          setLabelsSummaryToken((v) => v + 1);
-          // Only pinned ids are requested by Labels3DPanel. An empty pin set
-          // makes this a no-op there, while an open 3D view immediately tracks
-          // the working draft revision that this Save just committed.
-          setLabels3DRefreshKey((v) => v + 1);
+          // Verify refreshes once after its lifecycle write (also on failure).
+          if (purpose !== "verify") setLabelsSummaryToken((v) => v + 1);
           return remaining === 0;
         } catch (error) {
+          // Only auth refusals and write conflicts are rejected before the
+          // layer is written. Anything else (network, 5xx, and a 400 the
+          // server raises after flushing geometry, e.g. a metadata OSError)
+          // may have changed disk, so do not trust the collected ids alone.
+          if (!(error instanceof ApiError && PRE_WRITE_REFUSALS.has(error.status))) {
+            changeUnknown = true;
+          }
           const reason = error instanceof ApiError && error.data && typeof error.data === "object"
             ? (error.data as { reason?: unknown }).reason
             : null;
+          if (error instanceof ApiError && reason === "verified_label_locked") {
+            const index = (error.data as { index?: number }).index;
+            if (typeof index === "number" && Number.isInteger(index)) rejectedSliceIndex = index;
+          }
           if (
             error instanceof ApiError
             && error.status === 409
@@ -2639,6 +2828,14 @@ export default function AnnotationCanvas({
           return false;
         } finally {
           saveInFlightRef.current = null;
+          // Only pinned ids are requested by Labels3DPanel, so a save that
+          // changed none of them leaves every mesh unchanged. Rebuilding
+          // anyway re-fetched and re-meshed (0.3–1.4 MB, main thread) on every
+          // Save, autosave and Verify flush, freezing clicks for a moment.
+          if (changeUnknown || changedOnServer.size) setNeighborRevision(v => v + 1);
+          if (changeUnknown || [...changedOnServer].some((id) => pinned3DRef.current.has(id))) {
+            setLabels3DRefreshKey((v) => v + 1);
+          }
         }
       })();
       saveInFlightRef.current = operation;
@@ -2652,6 +2849,7 @@ export default function AnnotationCanvas({
       recoverPendingAfterConflict,
       recoverPendingAfterVerifiedLock,
       syncDirtyFromPending,
+      isNewToServer,
     ],
   );
 
@@ -2663,8 +2861,12 @@ export default function AnnotationCanvas({
     if (!editable) return;
     const flushSafeDraft = () => {
       if (pendingSlicesRef.current.size === 0 || saveInFlightRef.current) return;
+      // Never autosave an unreviewed Track preview: it is not part of the
+      // label until Confirm. saveLabels refuses it too, but quietly skipping
+      // here avoids an error popup every 30 seconds.
+      if (trackPreviewUndoRef.current) return;
       if (roiOnlyRef.current) {
-        const hasUnsafeOutside = pendingSlicesRef.current.snapshots().some(
+        const hasUnsafeOutside = pendingSlicesRef.current.readSnapshots().some(
           (snapshot) =>
             !roiPlanSaveSlicesRef.current.has(snapshot.index)
             && (outsideEditsRef.current.peek(snapshot.index)?.pendingCount(snapshot.ids) ?? 0) > 0,
@@ -2792,14 +2994,39 @@ export default function AnnotationCanvas({
     setCopyState("idle");
   }, []);
 
+  /** Latest navigation asked for while a save was in flight (see requestIndex). */
+  const queuedNavigationRef = useRef<{ axis: Axis; index: number } | null>(null);
+  const requestIndexRef = useRef<(next: number) => void>(() => {});
+  useEffect(() => () => {
+    queuedNavigationRef.current = null;
+  }, []);
+
   /** Navigate to another slice — keep unsaved edits in memory until Save. */
   const requestIndex = useCallback((next: number) => {
     const clamped = Math.max(0, Math.min(axisLen - 1, next));
-    if (clamped === index) return;
+    setLabelFocus((focus) => focus?.index === clamped ? focus : null);
     // A post-click navigation can otherwise display a cached pre-save plane
     // while the PUT is still in flight. Wait for Save to finish so cache
-    // invalidation and the next read have a strict order.
-    if (saveInFlightRef.current) return;
+    // invalidation and the next read have a strict order — but queue the
+    // request instead of dropping it: Verify flushes a save first, and a
+    // "jump to the next label" click made meanwhile used to do nothing.
+    const inFlightSave = saveInFlightRef.current;
+    if (inFlightSave) {
+      const queued = { axis: axisRef.current, index: clamped };
+      queuedNavigationRef.current = queued;
+      void inFlightSave.finally(() => {
+        // Newest request wins; drop it if the axis changed or it was cleared.
+        if (queuedNavigationRef.current !== queued) return;
+        queuedNavigationRef.current = null;
+        if (axisRef.current !== queued.axis) return;
+        requestIndexRef.current(queued.index);
+      });
+      // Queued even when it targets the current layer: the newest request
+      // must replace an older queued jump (it replays as a no-op).
+      return;
+    }
+    queuedNavigationRef.current = null;
+    if (clamped === index) return;
     // No response computed for the old plane may install a preview after the
     // new plane loads. Live point predicts are intentionally not individually
     // abortable, so the sequence bump is the authoritative stale-response
@@ -2839,17 +3066,41 @@ export default function AnnotationCanvas({
     }
     setIndex(clamped);
   }, [axisLen, index, stashCurrentSlice, stashHistoryForZ, syncHistoryCounts, markDirty, paintTool, rememberCommittedLabel]);
+  requestIndexRef.current = requestIndex;
 
-  /** Make one label Active without changing the open layer.
-   *
-   * Selecting (canvas Select / View eyedropper / Labels row) must not yank the
-   * viewer to that mitochondria's first layer — managers and annotators are
-   * often mid-stack reviewing. Jump to ``z_start`` only when the user asks
-   * (click the Labels z-range, search Enter, or hard-case focus on open). */
-  const selectLabel = useCallback((id: number) => {
+  /** Only an explicit pick moves the camera. Painting, Verify and programmatic
+   * changes to Active keep the annotator's current framing. */
+  const selectLabel = useCallback((id: number, explicitStartZ?: number) => {
     if (id <= 0) return;
     setActiveId(id);
-  }, []);
+    setRightPanelOpen(true);
+    setInspect3DId(id);
+    const pins = pinned3DRef.current;
+    const next = new Set(pins);
+    if (picked3DPin.current !== null) next.delete(picked3DPin.current);
+    if (soloId != null && soloId !== id) {
+      setSoloId(null);
+      if (autoPinnedSoloRef.current !== null) next.delete(autoPinnedSoloRef.current);
+      autoPinnedSoloRef.current = null;
+    }
+    picked3DPin.current = next.has(id) ? null : id;
+    next.add(id);
+    if (next.size !== pins.size || [...next].some(pin => !pins.has(pin))) setPinned3D(next);
+    setHiddenIds(previous => {
+      if (!previous.has(id)) return previous;
+      const visible = new Set(previous);
+      visible.delete(id);
+      return visible;
+    });
+    // A newer pick supersedes a previous label jump queued behind Save.
+    queuedNavigationRef.current = null;
+    const row = labelsSummaryRows.find((candidate) => candidate.id === id);
+    setLabelFocus({
+      id, axis: axisRef.current, index: indexRef.current, task: openImageKey,
+      startZ: explicitStartZ ?? (row && row.voxel_count > 0 ? row.z_start : undefined),
+      forceStart: explicitStartZ != null,
+    });
+  }, [labelsSummaryRows, openImageKey, soloId]);
 
   /** Canvas / View pick: select + scroll that row to the top of Labels. */
   const [pinActiveToTopToken, setPinActiveToTopToken] = useState(0);
@@ -2941,6 +3192,7 @@ export default function AnnotationCanvas({
       // Pending edits and undo history *are* index-keyed, and an index means
       // a different plane now, so those are what has to go.
       pendingSlicesRef.current.clear();
+      labelOriginsRef.current.clear();
       // Same reasoning: a plane index means a different plane on the new axis,
       // so its sparse overwrite baselines cannot follow the axis switch.
       outsideEditsRef.current.clear();
@@ -2957,6 +3209,7 @@ export default function AnnotationCanvas({
       aiPreviewRef.current = null;
       setHasAiPreview(false);
       setAiPointCount(0);
+      setLabelFocus(null);
       setAxis(next);
       // Always land on slice 0 of the new axis. Even if index was already 0,
       // the load effect now also keys on `axis`, so the new view fetches.
@@ -3041,6 +3294,27 @@ export default function AnnotationCanvas({
     if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return null;
     return [Math.floor(ny * h), Math.floor(nx * w)];
   }, []);
+
+  type SlicePoint = ReturnType<typeof voxelFromSlice>;
+  const [pickedPoint, setPickedPoint] = useState<{ volume: string; voxel: SlicePoint } | null>(null);
+  const pointPress = useRef<{ id: number; x: number; y: number; voxel: SlicePoint; volume: string } | null>(null);
+  const beginPointPick = (event: React.PointerEvent) => {
+    pointPress.current = null;
+    if (!event.isPrimary || event.button !== 0 || sliceLoading || idsIndexRef.current !== index) return;
+    const pixel = pixelFromEvent(event);
+    const [height, width] = shapeRef.current;
+    if (!pixel || pixel[0] >= height || pixel[1] >= width) return;
+    pointPress.current = { id: event.pointerId, x: event.clientX, y: event.clientY,
+      voxel: voxelFromSlice(axis, index, pixel[0], pixel[1]), volume: openImageKey };
+  };
+  const finishPointPick = (event: React.PointerEvent) => {
+    const press = pointPress.current;
+    pointPress.current = null;
+    if (press?.id !== event.pointerId || press.volume !== openImageKey) return;
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) <= 4) {
+      setPickedPoint({ volume: press.volume, voxel: press.voxel });
+    }
+  };
 
   // Index into `aiPointsRef` of the committed point nearest an image-space
   // click, if any is within `toleranceScreenPx` on-screen pixels. Plain-click
@@ -3427,6 +3701,9 @@ export default function AnnotationCanvas({
       setAiPointCount(0);
       renderOverlay();
       if (!changed) return;
+      if (isNewToServer(activeId)) {
+        labelOriginsRef.current.record(historyRef.current.lastClock, [[activeId, "ai"]]);
+      }
       if (before && idsIndexRef.current != null) {
         recordOutsideChanges(idsIndexRef.current, before, ids);
       }
@@ -3437,7 +3714,7 @@ export default function AnnotationCanvas({
     } finally {
       committingAiRef.current = false;
     }
-  }, [activeId, recordOutsideChanges, renderOverlay, refreshInstances, syncHistoryCounts, markDirty, rememberCommittedLabel]);
+  }, [activeId, isNewToServer, recordOutsideChanges, renderOverlay, refreshInstances, syncHistoryCounts, markDirty, rememberCommittedLabel]);
 
   useEffect(() => {
     if (
@@ -3866,7 +4143,7 @@ export default function AnnotationCanvas({
 
   const pendingToolSlices = useCallback((): PendingToolSlice[] => {
     const [h, w] = shapeRef.current;
-    return pendingSlicesRef.current.snapshots().map((snapshot) => ({
+    return pendingSlicesRef.current.readSnapshots().map((snapshot) => ({
       index: snapshot.index,
       shape: [h, w],
       runs: encodeRuns(snapshot.ids as unknown as Uint32Array),
@@ -3918,7 +4195,14 @@ export default function AnnotationCanvas({
   const applyPendingToolPlan = useCallback(async (
     plannedAxis: Axis,
     slices: PlannedLabelSlice[],
-    options: { preserveOutsideRoi?: boolean; requireBefore?: boolean } = {},
+    options: {
+      preserveOutsideRoi?: boolean;
+      requireBefore?: boolean;
+      /** New ids this plan creates and the tool that made them. */
+      origins?: [number, ToolLabelOrigin][];
+      /** Keep the applied planes for Track's Confirm/Reject review. */
+      retainForTrackReview?: boolean;
+    } = {},
   ): Promise<boolean> => {
     if (plannedAxis !== axisRef.current || idsIndexRef.current !== indexRef.current) return false;
     const liveIndex = idsIndexRef.current;
@@ -3978,14 +4262,43 @@ export default function AnnotationCanvas({
       for (const value of after) if (value > maxLabel) maxLabel = value;
       if (sliceOffset % 2 === 1) await yieldToMainThread();
     }
-    if (!historyRef.current.recordCompound(compound)) return false;
+    const packed = packCompoundEdits(compound);
+    if (!historyRef.current.recordPackedCompound(packed)) return false;
+    if (options.origins?.length) {
+      labelOriginsRef.current.record(
+        historyRef.current.lastClock,
+        options.origins.filter(([id]) => isNewToServer(id)),
+      );
+    }
     // What was applied, kept so Track's Reject can restore it exactly. The
     // plan is only in the pending buffer (never on disk), so undoing it is a
     // client-side operation, not a server snapshot restore.
-    lastAppliedPlanRef.current = compound;
+    lastAppliedPlanRef.current = options.retainForTrackReview ? packed : null;
     writeCompoundEdits(compound, liveIndex, maxLabel);
     return true;
-  }, [labelRunsFor, sliceRegionUrl, writeCompoundEdits]);
+  }, [isNewToServer, labelRunsFor, sliceRegionUrl, writeCompoundEdits]);
+
+  const previewTwo = (label: number, seeds: BinarySplitInput["seeds"], fragment = false) => {
+    if (!editable || (swapped && !fragment) || label < 1) return;
+    if (saveInFlightRef.current) {
+      showError("Wait for the current save to finish, then open the split preview.");
+      return;
+    }
+    // An unseeded two-way preview is computed from the volume and draft planes.
+    // stashCurrentSlice records a dirty buffer under its own loaded index, even
+    // when selecting a label has already navigated to a different layer.
+    if ((fragment || seeds.length > 0) && idsIndexRef.current !== index) {
+      showError("Wait for the current label layer to load, then open the preview.");
+      return;
+    }
+    if (verifiedIdsRef.current.has(label)) {
+      showError(`Label ${label} is verified. Unverify it before editing.`);
+      return;
+    }
+    stashCurrentSlice();
+    if (blockToolForVerifiedPendingEdits()) return;
+    setBinaryReview({ task: taskId, input: { label, seeds, axis, fragment, pending_slices: pendingToolSlices() } });
+  };
 
   const runSplitComponentsNow = useCallback(
     async (labelOverride?: number) => {
@@ -3999,6 +4312,7 @@ export default function AnnotationCanvas({
         await applyPendingToolPlan(result.axis, result.slices, {
           preserveOutsideRoi: true,
           requireBefore: true,
+          origins: (result.new_label_ids ?? []).map((id) => [id, "split"]),
         });
       } catch (e) {
         showError(e instanceof Error ? e.message : "Split failed");
@@ -4015,9 +4329,7 @@ export default function AnnotationCanvas({
     ],
   );
 
-  const runMergeLabelsNow = useCallback(async () => {
-    const a = mergeIdA;
-    const b = mergeIdB;
+  const runMergeLabelsNow = useCallback(async (a = mergeIdA, b = mergeIdB, keepLabel?: number) => {
     if (
       mergeRunning ||
       a == null ||
@@ -4026,27 +4338,33 @@ export default function AnnotationCanvas({
       b < 1 ||
       a === b
     ) {
-      return;
+      return false;
     }
     // Merge plans against every pending plane, including paint still live in
     // the current canvas buffer. Freeze it first, then refuse poisoned drafts
     // before they can become a larger compound plan.
     stashCurrentSlice();
-    if (blockToolForVerifiedPendingEdits()) return;
+    if (blockToolForVerifiedPendingEdits()) return false;
     setMergeRunning(true);
     try {
       const result = await runMergeLabels(
-        taskId, a, b, axisRef.current, pendingToolSlices(),
+        taskId, a, b, axisRef.current, pendingToolSlices(), keepLabel,
       );
-      if (!(await applyPendingToolPlan(result.axis, result.slices, { requireBefore: true }))) return;
+      if (keepLabel != null && result.kept_label !== keepLabel) throw new Error("Server did not preserve the focused ID. Refresh before retrying.");
+      if (!(await applyPendingToolPlan(result.axis, result.slices, { requireBefore: true, preserveOutsideRoi: keepLabel != null }))) {
+        if (keepLabel != null) showError("The merge could not be applied to this draft. Check the current labels before retrying.");
+        return false;
+      }
       setActiveId(result.kept_label);
       setMergeIdA(result.kept_label);
       // The removed label must never remain selected. Keep the surviving
       // label as the first input so the next click can merge another into it.
       setMergeIdB(null);
       mergeClickSlotRef.current = 1;
+      return true;
     } catch (e) {
       showError(e instanceof Error ? e.message : "Merge failed");
+      return false;
     } finally {
       setMergeRunning(false);
     }
@@ -4155,7 +4473,8 @@ export default function AnnotationCanvas({
         return;
       }
 
-      if (paintTool === "box_mask" || paintTool === "box_eraser") {
+      if (paintTool === "box_mask" || paintTool === "box_eraser" || paintTool === "repair_boundary") {
+        if (paintTool === "repair_boundary") repairDragPlane.current = ids;
         boxDragRef.current = { x0: px, y0: py, x1: px, y1: py };
         drawingRef.current = true;
         (e.target as Element).setPointerCapture(e.pointerId);
@@ -4167,15 +4486,18 @@ export default function AnnotationCanvas({
         if (!ids) return;
         const [, w] = shapeRef.current;
         const label = ids[py * w + px];
-        if (wsSeeds.length === 0) {
-          if (label <= 0) return;
-          setWsTargetLabel(label);
-          const v = voxelFromSlice(axis, index, py, px);
-          setWsSeeds([{ ...v, label }]);
-        } else {
-          if (label !== wsTargetLabel) return;
-          setWsSeeds((prev) => [...prev, { ...voxelFromSlice(axis, index, py, px), label }]);
+        if (label <= 0 || (wsTargetLabel !== null && label !== wsTargetLabel)) return;
+        const voxel = voxelFromSlice(axis, index, py, px);
+        if (seedMode !== "watershed") {
+          const existing = wsSeeds.find(seed => seed.z === voxel.z && seed.y === voxel.y && seed.x === voxel.x);
+          if (existing) {
+            if (existing.group !== seedMode) showError("This voxel already has a point from the other group.");
+            return;
+          }
         }
+        const seed: WsSeed = { ...voxel, label };
+        if (seedMode !== "watershed") seed.group = seedMode;
+        setWsSeeds(previous => [...previous, seed]);
         renderOverlay();
         return;
       }
@@ -4251,6 +4573,8 @@ export default function AnnotationCanvas({
       pixelFromEvent,
       paintTool,
       wsSeeds,
+      seedMode,
+      setWsSeeds,
       wsTargetLabel,
       index,
       strokeTo,
@@ -4404,7 +4728,8 @@ export default function AnnotationCanvas({
           if (roiWarmTimerRef.current) clearTimeout(roiWarmTimerRef.current);
           roiWarmTimerRef.current = setTimeout(() => {
             lastRoiWarmRef.current = roiKey;
-            warmEmbedding(taskId, axis, index, undefined, [pt[1], pt[0]]).catch(() => {});
+            // Same single-flight queue as the slice-settle warm.
+            warmSchedulerRef.current?.request({ taskId, axis, index, axisLen, point: [pt[1], pt[0]] });
           }, 120);
         }
       }
@@ -4426,7 +4751,7 @@ export default function AnnotationCanvas({
         scheduleLivePredict();
         return;
       }
-      if (paintTool === "box_mask" || paintTool === "box_eraser") {
+      if (paintTool === "box_mask" || paintTool === "box_eraser" || paintTool === "repair_boundary") {
         if (drawingRef.current && boxDragRef.current && pt) {
           boxDragRef.current = { ...boxDragRef.current, x1: pt[1], y1: pt[0] };
         }
@@ -4461,6 +4786,7 @@ export default function AnnotationCanvas({
       paintTool,
       axis,
       index,
+      axisLen,
       taskId,
       strokeTo,
       renderCursorOverlay,
@@ -4475,6 +4801,56 @@ export default function AnnotationCanvas({
     [],
   );
 
+  const previewRepair = (box: RepairBox) => {
+    const ids = idsRef.current;
+    if (!editable || sliceLoading || !ids || repairDragPlane.current !== ids || idsIndexRef.current !== index) return;
+    const w = shapeRef.current[1];
+    const width = box.x1 - box.x0 + 1, height = box.y1 - box.y0 + 1;
+    if (width < 3 || height < 3 || width > 128 || height > 128) {
+      showError("Draw a contact box between 3 and 128 pixels on each side."); return;
+    }
+    const before = cropLabels(ids, w, box);
+    const blocked = new Set([...hiddenIds, ...verifiedIdsRef.current]);
+    if (activeId <= 0 || !before.includes(activeId)) {
+      showError("Draw a box that includes the active label."); return;
+    }
+    if (blocked.has(activeId) || soloId != null) {
+      showError("Select a visible, unverified label and leave solo mode."); return;
+    }
+    const region = roiOnly ? regionMaskBitsRef.current : null;
+    if (roiOnly && (!region || region.url !== regionMaskUrl || region.mask.length !== ids.length)) {
+      showError("Wait for the region mask before repairing."); return;
+    }
+    const allowed = new Uint8Array(before.length);
+    for (let i = 0; i < allowed.length; i++) {
+      allowed[i] = region ? region.mask[(box.y0 + Math.floor(i / width)) * w + box.x0 + i % width] : 1;
+    }
+    setRepair({ task: taskId, axis, index, box, active: activeId, blocked, before, allowed });
+  };
+
+  const applyRepair = (candidate: RepairCandidate) => {
+    if (!repair) return;
+    const { box, active, before } = repair;
+    const ids = idsRef.current;
+    const w = shapeRef.current[1];
+    const width = box.x1 - box.x0 + 1;
+    const at = (i: number) => (box.y0 + Math.floor(i / width)) * w + box.x0 + i % width;
+    const roi = regionMaskBitsRef.current;
+    if (!editable || !ids || sliceLoading || saveInFlightRef.current || idsIndexRef.current !== index ||
+        repair.task !== taskId || repair.axis !== axis || repair.index !== index || active !== activeId ||
+        [active, candidate.from, candidate.to].some(id => verifiedIdsRef.current.has(id) || hiddenIds.has(id)) || soloId != null ||
+        before.some((v, i) => ids[at(i)] !== v) || candidate.pixels.some(i => roiOnly &&
+          (!roi || roi.url !== regionMaskUrl || !roi.mask[at(i)]))) {
+      setRepair(null); showError("The plane or edit permissions changed. Preview the repair again."); return;
+    }
+    if (historyRef.current.withChange(ids, () => {
+      for (const i of candidate.pixels) ids[at(i)] = candidate.to;
+    })) {
+      renderOverlay(); refreshInstances(); syncHistoryCounts(); markDirty();
+    }
+    setRepair(null);
+  };
+
   const onPointerUp = useCallback(() => {
     if (draggingPointIdxRef.current != null) {
       // Drag ends — re-predict once more, non-live, so the settled position
@@ -4483,7 +4859,7 @@ export default function AnnotationCanvas({
       runPredictPoints();
       return;
     }
-    if (paintTool === "box_mask" || paintTool === "box_eraser") {
+    if (paintTool === "box_mask" || paintTool === "box_eraser" || paintTool === "repair_boundary") {
       const box = boxDragRef.current;
       drawingRef.current = false;
       if (!box) return;
@@ -4492,7 +4868,11 @@ export default function AnnotationCanvas({
       const y0 = Math.min(box.y0, box.y1);
       const y1 = Math.max(box.y0, box.y1);
       const hasArea = x1 > x0 && y1 > y0;
-      if (paintTool === "box_eraser") {
+      if (paintTool === "repair_boundary") {
+        boxDragRef.current = null;
+        renderOverlay();
+        if (hasArea) previewRepair({ x0, x1, y0, y1 });
+      } else if (paintTool === "box_eraser") {
         boxDragRef.current = null;
         if (hasArea) applyBoxErase(y0, y1, x0, x1);
         else renderOverlay();
@@ -4505,7 +4885,7 @@ export default function AnnotationCanvas({
     }
     if (!drawingRef.current) return;
     finishOpenStroke();
-  }, [paintTool, applyBoxErase, runPredictBox, renderOverlay, markDirty, runPredictPoints, finishOpenStroke]);
+  }, [paintTool, previewRepair, applyBoxErase, runPredictBox, renderOverlay, markDirty, runPredictPoints, finishOpenStroke]);
 
   const onPointerCancel = useCallback(() => {
     finishOpenStroke();
@@ -4597,6 +4977,7 @@ export default function AnnotationCanvas({
       syncHistoryCounts();
       return;
     }
+    labelOriginsRef.current.undo(prev.clock);
     applyHistoryResult(prev, "undo");
   }, [status, applyHistoryResult, syncHistoryCounts]);
 
@@ -4613,6 +4994,7 @@ export default function AnnotationCanvas({
       syncHistoryCounts();
       return;
     }
+    labelOriginsRef.current.redo(next.clock);
     applyHistoryResult(next, "redo");
   }, [status, applyHistoryResult, syncHistoryCounts]);
 
@@ -4669,6 +5051,7 @@ export default function AnnotationCanvas({
       // Order matters: drop local state *before* reloading, so nothing can
       // re-stash a pending plane over the freshly restored mask.
       pendingSlicesRef.current.clear();
+      labelOriginsRef.current.clear();
       outsideEditsRef.current.clear();
       clearAllHistory();
       historyRef.current.clearAll();
@@ -4713,12 +5096,11 @@ export default function AnnotationCanvas({
 
   const clearWsSeeds = useCallback(() => {
     setWsSeeds([]);
-    setWsTargetLabel(null);
     renderOverlay();
-  }, [renderOverlay]);
+  }, [setWsSeeds, renderOverlay]);
 
   const runWatershedNow = useCallback(async () => {
-    if (!wsTargetLabel || wsSeeds.length === 0) return;
+    if (seedMode !== "watershed" || !wsTargetLabel || wsSeeds.length === 0) return;
     if (verifiedIdsRef.current.has(wsTargetLabel)) {
       showError(
         `Verified label(s) ${wsTargetLabel} are locked. Unverify them before running this tool.`,
@@ -4741,15 +5123,15 @@ export default function AnnotationCanvas({
       if (!(await applyPendingToolPlan(result.axis, result.slices, {
         preserveOutsideRoi: true,
         requireBefore: true,
+        origins: (result.new_label_ids ?? []).map((id) => [id, "watershed"]),
       }))) return;
       setWsSeeds([]);
-      setWsTargetLabel(null);
     } catch (e) {
       showError(e instanceof Error ? e.message : "Watershed failed");
     } finally {
       setWsRunning(false);
     }
-  }, [taskId, wsTargetLabel, wsSeeds, applyPendingToolPlan,
+  }, [taskId, wsTargetLabel, wsSeeds, setWsSeeds, seedMode, applyPendingToolPlan,
     blockToolForVerifiedPendingEdits, pendingToolSlices, stashCurrentSlice]);
 
   // --- Track (SAM2): durable parent-class queue + local child classes -----
@@ -4788,9 +5170,8 @@ export default function AnnotationCanvas({
    * so clicking New twice without painting keeps returning the same id. */
   const allocateFreshLabelId = useCallback(() => {
     const planes: (Int32Array | null)[] = [idsRef.current];
-    for (const ids of pendingSlicesRef.current.values()) planes.push(ids);
     const next = nextFreshLabelId({
-      summaryIds: labelsSummaryRows.map((row) => row.id),
+      summaryIds: [...labelsSummaryRows.map((row) => row.id), ...pendingSlicesRef.current.labelIds()],
       trackParentIds: trackingPrompts.map((prompt) => prompt.parent_id),
       planes,
     });
@@ -4802,16 +5183,15 @@ export default function AnnotationCanvas({
     return next;
   }, [labelsSummaryRows, trackingPrompts]);
 
-  /** Preview of what Add-to-queue / New will mint — same rule as Select → New. */
+  /** Preview uses the geometry-maintained ID indexes, never full rasters in render.
+   * Explicit New/Add still validates the live buffer in allocateFreshLabelId. */
   const nextTrackQueueClassId = useMemo(() => {
-    const planes: (Int32Array | null)[] = [idsRef.current];
-    for (const ids of pendingSlicesRef.current.values()) planes.push(ids);
     return nextFreshLabelId({
-      summaryIds: labelsSummaryRows.map((row) => row.id),
+      summaryIds: [...labelsSummaryRows.map((row) => row.id), ...instances, ...pendingSlicesRef.current.labelIds()],
       trackParentIds: trackingPrompts.map((prompt) => prompt.parent_id),
-      planes,
+      planes: [],
     });
-  }, [labelsSummaryRows, trackingPrompts, dirty, labelsSummaryToken, activeId]);
+  }, [labelsSummaryRows, trackingPrompts, instances, dirty, labelsSummaryToken]);
 
   const queueActiveTrackingPrompt = useCallback(async () => {
     // Same mint as Select → New: the queued class is always a fresh id, and
@@ -4841,6 +5221,55 @@ export default function AnnotationCanvas({
       showError(e instanceof Error ? e.message : "Could not queue the class");
     }
   }, [allocateFreshLabelId, index, persistTrackingPrompt, selectTrackingPrompt, trackingPrompts]);
+
+  // Reuse is separate from Add: Add must keep minting a fresh instance ID.
+  // Read the displayed plane (including unsaved edits), never the initial
+  // prediction, and copy its mask into a prompt without touching label pixels.
+  const existingTrackClassIssue = sliceLoading || idsIndexRef.current !== index
+    ? "Wait for this layer to finish loading."
+    : verifiedIds.has(activeId)
+      ? `Unverify class ${activeId} before tracking it.`
+      : activeId < 1 || !instances.includes(activeId)
+        ? "Select an existing label on this layer first."
+        : null;
+
+  const queueExistingTrackingPrompt = useCallback(async () => {
+    if (axis !== "z" || sliceLoading || idsIndexRef.current !== indexRef.current || tracking || trackingPendingReview) return;
+    const classId = activeIdRef.current;
+    if (verifiedIdsRef.current.has(classId)) {
+      showError(`Unverify class ${classId} before tracking it.`);
+      return;
+    }
+    const ids = idsRef.current;
+    const [h, w] = shapeRef.current;
+    if (classId < 1 || !ids || ids.length !== h * w || !ids.some((id) => id === classId)) {
+      showError("Select an existing label on this layer first.");
+      return;
+    }
+    existingTrackClassesRef.current.add(classId);
+    if (trackingPrompts.some((prompt) => prompt.parent_id === classId)) {
+      selectTrackingPrompt(classId);
+      return; // Preserve any hand-edited seeds and explicit range already queued.
+    }
+    const seedZ = indexRef.current;
+    const mask = Uint8Array.from(ids, (id) => Number(id === classId));
+    const prompt: TrackingPrompt = {
+      parent_id: classId,
+      subclasses: [{ index: 1, seeds: [{ z: seedZ, shape: [h, w], rle: trueRunsRLE(mask) }] }],
+      start_z: seedZ,
+      end_z: seedZ,
+      z_range: [seedZ, seedZ],
+      status: "ready",
+    };
+    try {
+      await persistTrackingPrompt(prompt);
+      // Re-adding a previously removed ID must not reuse its old seed canvas.
+      trackPromptDraftRef.current = null;
+      setSelectedTrackParent(classId);
+    } catch (e) {
+      showError(e instanceof Error ? e.message : "Could not queue the existing class");
+    }
+  }, [axis, sliceLoading, tracking, trackingPendingReview, trackingPrompts, selectTrackingPrompt, persistTrackingPrompt]);
 
   /** Commit the annotator's explicit inclusive Start/End for one parent.
    *
@@ -4922,7 +5351,15 @@ export default function AnnotationCanvas({
         trackOverwriteMode,
       );
       lastAppliedPlanRef.current = null;
-      if (!(await applyPendingToolPlan(result.axis, result.slices))) {
+      const trackedIds = [...new Set(
+        (result.results ?? []).flatMap((item) => [item.final_id, ...(item.branch_ids ?? [])]),
+      )];
+      if (!(await applyPendingToolPlan(result.axis, result.slices, {
+        origins: trackedIds
+          .filter((id) => !existingTrackClassesRef.current.has(id))
+          .map((id) => [id, "tracking"]),
+        retainForTrackReview: true,
+      }))) {
         throw new Error("Track result became stale before it could be applied.");
       }
       // The batch endpoint *plans* — it returns planes for the pending buffer
@@ -4934,7 +5371,9 @@ export default function AnnotationCanvas({
       trackPreviewUndoRef.current = {
         parentIds,
         edits: lastAppliedPlanRef.current ?? [],
+        trackedIds,
       };
+      lastAppliedPlanRef.current = null;
       setTrackingPrompts((items) => items.map((item) =>
         parentIds.includes(item.parent_id) ? { ...item, status: "pending" } : item
       ));
@@ -5228,7 +5667,7 @@ export default function AnnotationCanvas({
     const preview = trackPreviewUndoRef.current;
     const parentIds = preview?.parentIds ?? trackingPendingReview?.parent_ids ?? [];
     if (action === "reject" && preview?.edits.length) {
-      const inverse = preview.edits.map((edit) => ({
+      const inverse = unpackCompoundEdits(preview.edits).map((edit) => ({
         index: edit.index,
         before: edit.after,
         after: edit.before,
@@ -5236,6 +5675,10 @@ export default function AnnotationCanvas({
       let maxLabel = 0;
       for (const edit of inverse) for (const value of edit.after) if (value > maxLabel) maxLabel = value;
       if (historyRef.current.recordCompound(inverse)) {
+        // Rejected ids are gone; undoing the Reject brings their origin back.
+        labelOriginsRef.current.record(
+          historyRef.current.lastClock, [], preview.trackedIds ?? [],
+        );
         writeCompoundEdits(inverse, idsIndexRef.current, maxLabel);
       }
     }
@@ -5580,11 +6023,6 @@ export default function AnnotationCanvas({
     [requestIndex, index],
   );
 
-  const jumpToZ = useCallback(
-    (z: number) => requestIndex(z),
-    [requestIndex],
-  );
-
 
   /** Arrow keys pan image position; they never change the current layer. */
   const panViewport = useCallback((direction: "left" | "right" | "up" | "down") => {
@@ -5604,8 +6042,27 @@ export default function AnnotationCanvas({
     }
   }, []);
 
+  /** Verify/Unverify in flight: repeated clicks are ignored and the buttons
+   * show progress (a slow Verify used to be clicked three times). */
+  const [lifecycleBusy, setLifecycleBusy] = useState<LabelLifecycleAction | null>(null);
+  const lifecycleBusyRef = useRef<LabelLifecycleAction | null>(null);
+  /** Just-verified label that stays listed under Hide Verified until another
+   * label is selected, so rows do not shift under the next click. */
+  const [keepListedVerified, setKeepListedVerified] = useState<KeptVerifiedRow | null>(null);
+  useEffect(() => {
+    setKeepListedVerified((kept) => (kept != null && kept.id !== activeId ? null : kept));
+  }, [activeId]);
+
   const handleLifecycleAction = useCallback(
     async (labelId: number, action: LabelLifecycleAction) => {
+      const guarded = action === "verify" || action === "unverify";
+      if (guarded) {
+        if (lifecycleBusyRef.current) return false;
+        lifecycleBusyRef.current = action;
+        setLifecycleBusy(action);
+      }
+      // Its state before Verify, so the row keeps its place under State sort.
+      const stateBefore = labelsSummaryRowsRef.current.find((row) => row.id === labelId)?.state;
       try {
         if (action === "reject") {
           const result = await planDeleteLabel(
@@ -5626,16 +6083,30 @@ export default function AnnotationCanvas({
           if (!saved) return false;
         }
         const result = await setLabelLifecycle(taskId, labelId, action);
+        if (action === "verify" && labelId === activeIdRef.current) {
+          // A repeated Verify of the same label keeps its original place.
+          setKeepListedVerified((kept) =>
+            kept?.id === labelId ? kept : { id: labelId, sortState: stateBefore ?? "edited" },
+          );
+        }
         if (result.state) {
           setLabelsSummaryRows((rows) => rows.map((row) =>
             row.id === labelId ? { ...row, state: result.state! } : row
           ));
         }
-        setLabelsSummaryToken((v) => v + 1);
+        if (action !== "verify") setLabelsSummaryToken((v) => v + 1);
         return true;
       } catch (e) {
         showError(e instanceof Error ? e.message : `Failed to ${action} label ${labelId}`);
         return false;
+      } finally {
+        // Saved geometry needs reconciliation even when lifecycle verification
+        // fails; successful Verify gets just one summary refresh after saving.
+        if (action === "verify") setLabelsSummaryToken((v) => v + 1);
+        if (guarded) {
+          lifecycleBusyRef.current = null;
+          setLifecycleBusy(null);
+        }
       }
     },
     [taskId, applyPendingToolPlan, pendingToolSlices, saveLabels],
@@ -5707,8 +6178,7 @@ export default function AnnotationCanvas({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if (isViewerTypingTarget(e.target) || document.querySelector("dialog.binary-split-review[open]")) return;
       // Undo/Redo mutate the raster the same way painting does, so they
       // must respect the swap guard too (#31 item 5) — otherwise Ctrl+Z
       // could revert a stroke from before the user swapped into 3D view
@@ -5750,14 +6220,13 @@ export default function AnnotationCanvas({
         }
       }
       // Let Cmd/Ctrl+C/V/A/D/… reach the browser (copy/paste/select-all).
-      if (e.ctrlKey || e.metaKey) return;
-      // A/D change layer. Arrow keys pan image position without changing it.
-      if (e.key === "a") {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      // Physical A/D and Page Up/Down change layer, even when an IME sends
+      // key="Process". Arrow keys retain their image-panning behavior.
+      const layerStep = sliceStepForKey(e);
+      if (layerStep) {
         e.preventDefault();
-        jump(-1);
-      } else if (e.key === "d") {
-        e.preventDefault();
-        jump(1);
+        jump(layerStep);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         panViewport("left");
@@ -6006,6 +6475,7 @@ export default function AnnotationCanvas({
     const vh = shell.clientHeight;
     if (vw <= 0 || vh <= 0) return;
 
+    const cameraGeneration = fitScrollGeneration.current;
     const prevLayout = stageLayoutRef.current;
     // The plane itself changed shape (view-axis switch): its aspect no longer
     // matches the frozen base, and any remembered pan belongs to the old
@@ -6102,6 +6572,7 @@ export default function AnnotationCanvas({
       flushSync(() => {
         setStageLayout(next);
       });
+      if (cameraGeneration !== fitScrollGeneration.current) return;
       const wasPendingFit = pendingFitRef.current != null;
       pendingFitRef.current = null;
       justForcedCenterRef.current = true;
@@ -6110,15 +6581,18 @@ export default function AnnotationCanvas({
         // Annotate chrome can still be settling (rails/panels). Re-center for
         // a couple of frames; only then drop needsOpenCenter — never again
         // unless the user clicks Fit.
+        const generation = ++fitScrollGeneration.current;
         const shellW = vw;
         const shellH = vh;
         requestAnimationFrame(() => {
+          if (generation !== fitScrollGeneration.current) return;
           const vp2 = viewportRef.current;
           const layout2 = stageLayoutRef.current;
           const shell2 = shellRef.current;
           if (!vp2 || !layout2) return;
           applyFitScroll(vp2, layout2, fitModeForScroll);
           requestAnimationFrame(() => {
+            if (generation !== fitScrollGeneration.current) return;
             const shell3 = shellRef.current;
             const vp3 = viewportRef.current;
             const layout3 = stageLayoutRef.current;
@@ -6159,6 +6633,7 @@ export default function AnnotationCanvas({
       });
       // Shell resize rebuilt pad/stage without a Fit request — keep the same
       // image point under the viewport center (A/D and ◀/▶ must not drift).
+      if (cameraGeneration !== fitScrollGeneration.current) return;
       if (vp && preserveCenter && allowShellRefit) {
         const factorX =
           preserveCenter.oldStageW > 0
@@ -6262,6 +6737,92 @@ export default function AnnotationCanvas({
     }
   }, [stageLayout]);
 
+  // Resolve a pick against the editable plane, including unsaved brush strokes.
+  // A click during loading waits for its own plane. Navigation and the next
+  // pick supersede it; ordinary slice changes never re-focus a previous pick.
+  useEffect(() => {
+    if (!labelFocus || labelFocus.task !== openImageKey || labelFocus.axis !== axis ||
+        labelFocus.index !== index || sliceLoading || idsIndexRef.current !== index) return;
+    const plane = idsRef.current;
+    if (!plane) return;
+    const [h, w] = shapeRef.current;
+    const { id, startZ, forceStart } = labelFocus;
+    const bounds = !forceStart || (axis === "z" && index === startZ)
+      ? labelBBox(plane, h, w, id) : null;
+
+    if (!bounds) {
+      if (startZ == null || (axis === "z" && startZ === index)) {
+        setLabelFocus(null);
+        return;
+      }
+      let cancelled = false;
+      const focusPlane = (target: number) => {
+        if (cancelled) return;
+        requestIndex(target);
+        setLabelFocus({ ...labelFocus, index: target, startZ: undefined, forceStart: false });
+      };
+      if (axis === "z") {
+        focusPlane(startZ);
+      } else {
+        // The volume summary supplies Z extents only. One real labelled pixel
+        // on the first axial plane also identifies a valid X or Y section.
+        void labelRunsFor(startZ, undefined, "z").then(({ shape, runs }) => {
+          if (cancelled) return;
+          let offset = 0;
+          for (const [value, length] of runs) {
+            if (value === id && length > 0) {
+              const pixel = offset + Math.floor(length / 2);
+              focusPlane(axis === "x" ? pixel % shape[1] : Math.floor(pixel / shape[1]));
+              return;
+            }
+            offset += length;
+          }
+          setLabelFocus(null);
+        }).catch((error) => {
+          if (cancelled) return;
+          setLabelFocus(null);
+          showError(error instanceof Error ? error.message : "Could not locate this label.");
+        });
+      }
+      return () => { cancelled = true; };
+    }
+
+    const vp = viewportRef.current;
+    const base = fitBaseRef.current;
+    if (!vp?.clientWidth || !vp.clientHeight || !stageLayout || !base.w || !base.h) return;
+    const widthAtFit = (bounds.x1 - bounds.x0 + 1) * base.w / w;
+    const heightAtFit = (bounds.y1 - bounds.y0 + 1) * base.h / h;
+    // Keep surrounding mitochondria visible and cap magnification for small labels.
+    const viewportFraction = 0.28;
+    const next = Math.max(1, Math.min(2.5, viewportFraction * vp.clientWidth / widthAtFit,
+      viewportFraction * vp.clientHeight / heightAtFit));
+    const localX = (bounds.x0 + bounds.x1 + 1) / (2 * w) * stageLayout.stageW;
+    const localY = (bounds.y0 + bounds.y1 + 1) / (2 * h) * stageLayout.stageH;
+    const offsetX = vp.clientWidth / 2, offsetY = vp.clientHeight / 2;
+    fitScrollGeneration.current++;
+    needsOpenCenterRef.current = false;
+    pendingFitRef.current = null;
+    cmdScrollLockRef.current = null;
+    // Same-scale picks (including repeated clicks) still need to move the view.
+    vp.scrollLeft = stageLayout.stageLeft + localX - offsetX;
+    vp.scrollTop = stageLayout.stageTop + localY - offsetY;
+    zoomAnchorRef.current = next === zoom ? null : {
+      localX, localY, offsetX, offsetY, oldW: stageLayout.stageW,
+    };
+    setZoom(next);
+    setLabelFocus(null);
+  }, [labelFocus, openImageKey, axis, index, sliceLoading, instances, stageLayout, zoom, requestIndex, labelRunsFor]);
+
+  const gridLeftW = leftPanelOpen ? leftPanelW : 0;
+  const rowReservedW = reservedRowWidth({ annotateMode, leftW: gridLeftW, railW: SIDE_RAIL_W, gapPx: 7 });
+  const renderedRightW = effectiveRightWidth({
+    swapped,
+    rightW: rightPanelW,
+    swappedRightW,
+    rowW: mainRowW,
+    reservedW: rowReservedW,
+  });
+
   /** Full-height side rail: drag to resize, click (no drag) to collapse/expand. */
   const beginSideRail = useCallback(
     (side: "left" | "right", e: React.PointerEvent<HTMLDivElement>) => {
@@ -6270,7 +6831,9 @@ export default function AnnotationCanvas({
       const handle = e.currentTarget;
       handle.setPointerCapture(e.pointerId);
       const startX = e.clientX;
-      const startW = side === "left" ? leftPanelW : rightPanelW;
+      // The right rail starts from the width actually shown (Swap and the
+      // row clamp it), so the first pixels of a drag always move it.
+      const startW = side === "left" ? leftPanelW : renderedRightW;
       const open = side === "left" ? leftPanelOpen : rightPanelOpen;
       let dragged = false;
       const onMove = (ev: PointerEvent) => {
@@ -6282,7 +6845,14 @@ export default function AnnotationCanvas({
           setLeftPanelW(clampSidePanel(open ? startW + dx : SIDE_PANEL_DEFAULT + dx));
         } else {
           if (!open) setRightPanelOpen(true);
-          setRightPanelW(clampSidePanel(open ? startW - dx : SIDE_PANEL_DEFAULT - dx));
+          const next = clampRightPanel(open ? startW - dx : SIDE_PANEL_DEFAULT - dx, mainRowW, rowReservedW);
+          if (swapped) {
+            setSwappedRightW(next);
+          } else {
+            rightManualRef.current = true;
+            setRightManual(true);
+            setRightPanelW(next);
+          }
         }
       };
       const onUp = (ev: PointerEvent) => {
@@ -6297,11 +6867,98 @@ export default function AnnotationCanvas({
       handle.addEventListener("pointermove", onMove);
       handle.addEventListener("pointerup", onUp);
     },
-    [leftPanelW, rightPanelW, leftPanelOpen, rightPanelOpen],
+    [leftPanelW, renderedRightW, leftPanelOpen, rightPanelOpen, mainRowW, rowReservedW, swapped],
   );
 
-  const gridLeftW = leftPanelOpen ? leftPanelW : 0;
-  const gridRightW = rightPanelOpen ? rightPanelW : 0;
+  /** Double-click the right rail: give its width back to auto-sizing. */
+  const resetRightPanelAuto = useCallback(() => {
+    rightManualRef.current = false;
+    setRightManual(false);
+    if (!rightPanelOpen) setRightPanelOpen(true);
+    setAutoFitToken((n) => n + 1);
+  }, [rightPanelOpen]);
+
+  /** Drag the 3D | Labels splitter; double-click restores the even split. */
+  const beginDockSplit = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const handle = e.currentTarget;
+    const row = mainRowRef.current;
+    if (!row) return;
+    handle.setPointerCapture(e.pointerId);
+    const onMove = (ev: PointerEvent) => {
+      const rect = row.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      setDockSplit(clampDockSplit((ev.clientY - rect.top) / rect.height));
+    };
+    const onUp = (ev: PointerEvent) => {
+      handle.releasePointerCapture(ev.pointerId);
+      handle.removeEventListener("pointermove", onMove);
+      handle.removeEventListener("pointerup", onUp);
+    };
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("pointerup", onUp);
+  }, []);
+
+  // Track the main row's width (window / Track-panel resizes) for the right
+  // area's max share and for re-running auto-sizing. A callback ref, because
+  // the row only mounts once the volume metadata has loaded.
+  const mainRowObserverRef = useRef<ResizeObserver | null>(null);
+  const attachMainRow = useCallback((row: HTMLDivElement | null) => {
+    mainRowObserverRef.current?.disconnect();
+    mainRowObserverRef.current = null;
+    mainRowRef.current = row;
+    if (!row) return;
+    // Height too: a height-only resize changes the fitted image width.
+    const measure = () => {
+      const w = Math.round(row.clientWidth);
+      const h = Math.round(row.clientHeight);
+      setMainRowSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(row);
+    mainRowObserverRef.current = ro;
+  }, []);
+
+  // Size the right area so the 2D column is about as wide as the fitted
+  // image: a tall slice otherwise leaves wide black bars beside it while the
+  // 3D view stays a thin strip. Converges in one step (see canvasLayout).
+  useEffect(() => {
+    if (rightManualRef.current || swapped || !rightPanelOpen || !imageNatural || mainRowW <= 0) return;
+    const shell = shellRef.current;
+    if (!shell) return;
+    const next = autoRightPanelWidth({
+      rightW: clampRightPanel(rightPanelW, mainRowW, rowReservedW),
+      shellW: shell.clientWidth,
+      shellH: shell.clientHeight,
+      imageW: imageNatural.w,
+      imageH: imageNatural.h,
+      rowW: mainRowW,
+      reservedW: rowReservedW,
+    });
+    if (next != null) setRightPanelW(next);
+    // rightPanelW is read, not a trigger: our own width update must not
+    // re-run this. Every *external* change that moves the 2D shell is a dep:
+    // row width/height, Track width/open, mode, Swap, right open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [imageNatural, mainRowW, mainRowSize.h, rowReservedW, swapped, rightPanelOpen, rightManual, autoFitToken]);
+
+  useEffect(() => {
+    writeLayoutPrefs({ rightW: rightPanelW, rightManual, dockSplit });
+  }, [rightPanelW, rightManual, dockSplit]);
+
+  const gridRightW = rightPanelOpen ? renderedRightW : 0;
+  const canvasGrid = canvasGridLayout({
+    annotateMode,
+    swapped,
+    leftW: gridLeftW,
+    rightW: gridRightW,
+    railW: SIDE_RAIL_W,
+    dockSplit,
+    gapPx: 7,
+  });
 
   /** +/- zoom toward viewport center; does not change z. */
   const applyZoom = useCallback(
@@ -6333,7 +6990,16 @@ export default function AnnotationCanvas({
     setActiveId(allocateFreshLabelId());
   }, [allocateFreshLabelId]);
 
+  /** The 3D focus: the label the 3D view centres on, meshes in detail and
+   * draws solid while the other pinned labels become ghosts — for checking a
+   * single label for false merges / splits. */
+  useEffect(() => {
+    // A focus that is no longer pinned (unpin, Clear 3D, Solo cleanup) ends.
+    if (inspect3DId != null && !pinned3D.has(inspect3DId)) setInspect3DId(null);
+  }, [inspect3DId, pinned3D]);
+
   const togglePinned3D = useCallback((id: number) => {
+    if (picked3DPin.current === id) picked3DPin.current = null;
     if (autoPinnedSoloRef.current === id) autoPinnedSoloRef.current = null;
     setPinned3D((prev) => {
       const next = new Set(prev);
@@ -6345,11 +7011,30 @@ export default function AnnotationCanvas({
     setLabels3DRefreshKey((v) => v + 1);
   }, []);
 
+  /** The Labels row "3D" button: pin + focus a new label; focus an already
+   * pinned one; a second click on the focused label unpins it. */
+  const click3D = useCallback((id: number) => {
+    if (!pinned3D.has(id)) {
+      togglePinned3D(id);
+      setInspect3DId(id);
+    } else if (inspect3DId !== id) {
+      if (picked3DPin.current === id) picked3DPin.current = null;
+      // A label Solo pinned only temporarily becomes a real pin once it is
+      // explicitly focused, so leaving Solo does not drop it (and the focus).
+      if (autoPinnedSoloRef.current === id) autoPinnedSoloRef.current = null;
+      setInspect3DId(id);
+    } else {
+      setInspect3DId(null);
+      togglePinned3D(id);
+    }
+  }, [pinned3D, inspect3DId, togglePinned3D]);
+
   /** Bulk-pin labels into the 3D view (This slice / All one-click). Adds to
    * the existing pin set — does not clear other pins. Always refreshes 3D
    * even when every id was already pinned (re-click after Save). */
   const pinManyTo3D = useCallback((ids: number[]) => {
     if (ids.length === 0) return;
+    if (picked3DPin.current != null && ids.includes(picked3DPin.current)) picked3DPin.current = null;
     if (autoPinnedSoloRef.current != null && ids.includes(autoPinnedSoloRef.current)) {
       autoPinnedSoloRef.current = null;
     }
@@ -6364,6 +7049,7 @@ export default function AnnotationCanvas({
   }, []);
 
   const clearPinned3D = useCallback(() => {
+    picked3DPin.current = null;
     autoPinnedSoloRef.current = null;
     setPinned3D(new Set());
     setLabels3DRefreshKey((v) => v + 1);
@@ -6391,34 +7077,13 @@ export default function AnnotationCanvas({
 
   // Client-side visibility for already-loaded meshes (see above).
   const hidden3DIds = useMemo(() => {
-    const hidden = new Set<number>();
-    for (const id of pinned3D) {
-      if (soloId != null && soloId > 0 && id !== soloId) hidden.add(id);
-      else if (hiddenIds.has(id)) hidden.add(id);
-      else if (hideVerified && verifiedIds.has(id)) hidden.add(id);
-      // Same membership rule as Region only (an instance that reaches the ROI
-      // anywhere is in), and the same caution: an id the summary has never
-      // heard of is unsaved work, not a label proven to be outside the ROI.
-      else if (
-        hideOutsideRegion &&
-        roiVolumeIds &&
-        !roiVolumeIds.has(id) &&
-        labelsSummaryRows.some((row) => row.id === id)
-      ) {
-        hidden.add(id);
-      }
+    const hidden = new Set(hiddenIds);
+    if (hideOutsideRegion && roiVolumeIds) {
+      for (const row of labelsSummaryRows) if (!roiVolumeIds.has(row.id)) hidden.add(row.id);
     }
+    if (soloId != null) for (const id of pinned3D) if (id !== soloId) hidden.add(id);
     return hidden;
-  }, [
-    pinned3D,
-    soloId,
-    hiddenIds,
-    hideVerified,
-    verifiedIds,
-    hideOutsideRegion,
-    roiVolumeIds,
-    labelsSummaryRows,
-  ]);
+  }, [pinned3D, soloId, hiddenIds, hideOutsideRegion, roiVolumeIds, labelsSummaryRows]);
 
   const filter = displayFilter(brightness, contrast);
   // Whole-instance filtering has taken over for this plane, so the pixel clip
@@ -6441,6 +7106,25 @@ export default function AnnotationCanvas({
 
   return (
     <div className="canvas-root">
+      {repair && repair.task === taskId && repair.axis === axis && repair.index === index && editable &&
+        paintTool === "repair_boundary" && <BoundaryRepairReview input={repair} onClose={() => setRepair(null)} onApply={applyRepair} />}
+      {binaryReview?.task === taskId && (
+        <BinarySplitReview taskId={taskId} input={binaryReview.input} loadPlane={sliceImageUrl} volumeShape={meta.data.shape}
+          onClose={() => setBinaryReview(null)}
+          onReturnPoints={points => setGroupedSeeds(points.map(point => ({...point, label: binaryReview.input.label})))}
+          onApply={async (planAxis, slices, newLabelIds) => {
+            if (idsIndexRef.current !== indexRef.current) {
+              throw new Error("Wait for the current label layer to load, then click Apply to draft again.");
+            }
+            const applied = await applyPendingToolPlan(planAxis, slices, {
+              preserveOutsideRoi: true,
+              requireBefore: true,
+              origins: newLabelIds.map((id) => [id, "split"]),
+            });
+            if (applied && binaryReview.input.seeds.length) clearWsSeeds();
+            return applied;
+          }} />
+      )}
       {shareStage && (
         <div className="share-modal-backdrop" onClick={closeShareModal}>
           <div
@@ -6631,6 +7315,9 @@ export default function AnnotationCanvas({
           onClearAiPoints={clearAiPoints}
           wsTargetLabel={wsTargetLabel}
           wsSeedCount={wsSeeds.length}
+          seedMode={seedMode} onSeedMode={setSeedMode}
+          groupACount={groupACount}
+          onUndoSeed={() => setWsSeeds(previous => previous.slice(0, -1))}
           wsRunning={wsRunning}
           onClearWsSeeds={clearWsSeeds}
           onRunWatershed={runWatershedNow}
@@ -6651,6 +7338,11 @@ export default function AnnotationCanvas({
           currentIndex={index}
           splitRunning={splitRunning}
           onSplitActive={() => void runSplitComponentsNow()}
+          onEditFragment={() => previewTwo(activeId, [], true)}
+          onPreviewTwo={() => previewTwo(activeId, [])}
+          onPreviewSeededTwo={() => {
+            if (wsTargetLabel) previewTwo(wsTargetLabel, wsSeeds.map(({group, z, y, x}) => ({group, z, y, x})));
+          }}
           mergeIdA={mergeIdA}
           mergeIdB={mergeIdB}
           onMergeIdA={setMergeIdA}
@@ -6663,13 +7355,15 @@ export default function AnnotationCanvas({
       )}
 
       <div
+        ref={attachMainRow}
         className="canvas-main-row"
         data-swapped={swapped ? "true" : "false"}
         data-mode={surfaceMode}
+        data-dock-layout={canvasGrid.dockLayout}
         style={{
-          gridTemplateColumns: annotateMode
-            ? `${gridLeftW}px ${SIDE_RAIL_W}px minmax(0, 1fr) ${SIDE_RAIL_W}px ${gridRightW}px`
-            : `minmax(0, 1fr) ${SIDE_RAIL_W}px ${gridRightW}px`,
+          gridTemplateColumns: canvasGrid.columns,
+          gridTemplateRows: canvasGrid.rows,
+          gridTemplateAreas: canvasGrid.areas,
         }}
       >
         {annotateMode && (
@@ -6708,6 +7402,8 @@ export default function AnnotationCanvas({
             onSelectPrompt={selectTrackingPrompt}
             onRange={(parentId, startZ, endZ) => void setTrackingPromptRange(parentId, startZ, endZ)}
             onQueueActive={() => void queueActiveTrackingPrompt()}
+            onQueueExisting={() => void queueExistingTrackingPrompt()}
+            existingClassIssue={existingTrackClassIssue}
             onPromptTool={changeTrackPromptTool}
             onSaveProgress={() => void saveTrackProgress()}
             onPromptBrushSize={setTrackPromptBrushSize}
@@ -6770,6 +7466,9 @@ export default function AnnotationCanvas({
               >
                 <div
                   className="canvas-stage"
+                  onPointerDownCapture={beginPointPick}
+                  onPointerUpCapture={finishPointPick}
+                  onPointerCancelCapture={() => { pointPress.current = null; }}
                   style={
                     stageLayout
                       ? {
@@ -6786,11 +7485,18 @@ export default function AnnotationCanvas({
                     ref={imgRef}
                     onLoad={() => {
                       setPaintedImageKey(openImageKey);
+                      const loaded = imgRef.current;
+                      if (loaded?.naturalWidth && loaded.naturalHeight) {
+                        const w = loaded.naturalWidth;
+                        const h = loaded.naturalHeight;
+                        setImageNatural((prev) => (prev?.w === w && prev.h === h ? prev : { w, h }));
+                      }
                       updateIntensityCanvas();
                       // Preserve pan across slice swaps: capture scroll before
                       // layout may rebuild stage metrics, then restore unless
                       // layout intentionally fit-centered (open / black recovery).
                       const vp = viewportRef.current;
+                      const cameraGeneration = fitScrollGeneration.current;
                       const keepPan =
                         vp &&
                         !needsOpenCenterRef.current &&
@@ -6799,7 +7505,7 @@ export default function AnnotationCanvas({
                           ? { left: vp.scrollLeft, top: vp.scrollTop }
                           : null;
                       layoutStage();
-                      if (vp && keepPan && !justForcedCenterRef.current) {
+                      if (vp && keepPan && !justForcedCenterRef.current && cameraGeneration === fitScrollGeneration.current) {
                         vp.scrollLeft = keepPan.left;
                         vp.scrollTop = keepPan.top;
                       }
@@ -6944,19 +7650,54 @@ export default function AnnotationCanvas({
           className={`side-rail side-rail-right${rightPanelOpen ? "" : " side-rail-collapsed"}`}
           title={
             rightPanelOpen
-              ? "Drag to resize · click to hide 3D / Labels"
+              ? "Drag to resize · click to hide 3D / Labels · double-click to auto-fit to the image"
               : "Click to show 3D / Labels · drag to open"
           }
           onPointerDown={(e) => beginSideRail("right", e)}
+          onDoubleClick={resetRightPanelAuto}
         />
+
+        {canvasGrid.dockLayout === "stacked" && rightPanelOpen && (
+          <div
+            className="dock-split"
+            role="separator"
+            tabIndex={0}
+            aria-orientation="horizontal"
+            aria-label="Resize 3D Labels and Labels list"
+            aria-valuemin={Math.round(DOCK_SPLIT_MIN * 100)}
+            aria-valuemax={Math.round(DOCK_SPLIT_MAX * 100)}
+            aria-valuenow={Math.round(clampDockSplit(dockSplit) * 100)}
+            title="Drag (or ↑/↓, Home/End, Enter) to resize 3D / Labels · double-click to reset"
+            onPointerDown={beginDockSplit}
+            onDoubleClick={() => setDockSplit(DOCK_SPLIT_DEFAULT)}
+            onKeyDown={(e) => {
+              const next = dockSplitForKey(e.key, dockSplit);
+              if (next == null) return;
+              e.preventDefault();
+              e.stopPropagation();
+              setDockSplit(next);
+            }}
+          />
+        )}
 
         <Labels3DPanel
           enabled={firstImagePainted}
           taskId={taskId}
           labelIds={label3DIds}
           refreshKey={labels3DRefreshKey}
+          neighborRevision={api === authedViewerApi ? neighborRevision : undefined}
+          pickedVoxel={pickedPoint?.volume === openImageKey ? pickedPoint.voxel : null}
+          volumeShape={meta.data.shape}
+          onClearPoint={() => setPickedPoint(null)}
           hiddenIds={hidden3DIds}
+          verifiedIds={verifiedIds}
+          hideVerified={hideVerified}
           focusLabelId={soloId}
+          inspectId={inspect3DId}
+          onMergeNeighbor={editable && annotateMode ? (focus, neighbor) => runMergeLabelsNow(focus, neighbor, focus) : undefined}
+          mergeDisabled={status === "saving" || sliceLoading || mergeRunning || splitRunning || wsRunning || deleteRunning || floodRunning || interpRunning || tracking}
+          onEditFragment={editable && annotateMode ? label => previewTwo(label, [], true) : undefined}
+          onClearInspect={() => setInspect3DId(null)}
           swapped={swapped}
           onToggleSwap={toggleSwap}
           fetchMesh={api.fetchLabels3DMesh}
@@ -6967,7 +7708,7 @@ export default function AnnotationCanvas({
             scope={labelsScope}
             onScopeChange={setLabelsScope}
             activeId={activeId}
-            onSetActiveId={setActiveId}
+            onSelectLabel={selectLabel}
             sliceInstances={instances}
             rows={labelsSummaryRows}
             rowsLoading={labelsSummaryLoading}
@@ -6977,10 +7718,10 @@ export default function AnnotationCanvas({
             onToggleSolo={toggleSolo}
             onResetVisibility={resetVisibility}
             pinnedIds={pinned3D}
-            onTogglePinned={togglePinned3D}
+            onTogglePinned={click3D}
+            focus3DId={inspect3DId}
             onPinMany={pinManyTo3D}
             onClearPins={clearPinned3D}
-            onJumpToZ={jumpToZ}
             hideVerified={hideVerified}
             onHideVerifiedChange={setHideVerified}
             hasRegionMask={Boolean(meta.data?.has_region_mask)}
@@ -6988,6 +7729,8 @@ export default function AnnotationCanvas({
             onHideOutsideRegionChange={setHideOutsideRegion}
             regionMemberIds={roiVolumeIds}
             onLifecycleAction={handleLifecycleAction}
+            lifecycleBusy={lifecycleBusy}
+            keepListedVerified={keepListedVerified}
             onRefresh={() => {
               setLabelsSummaryToken((v) => v + 1);
               setRegionMembershipToken((v) => v + 1);

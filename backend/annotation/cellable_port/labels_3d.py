@@ -39,6 +39,10 @@ _summary_cache: dict[str, dict] = {}
 # pooled down to at most this many cells before marching cubes runs. Bigger =
 # more faithful + more triangles; this is a preview panel, not an export.
 DEFAULT_TARGET_SIZE = 96
+# Resolution for a label the annotator is inspecting on its own (the 3D focus):
+# fine enough to see a thin neck or a gap between two pieces — exactly what a
+# false merge / false split looks like — that 96 cells would pool away.
+DETAIL_TARGET_SIZE = 256
 # Total triangles a single request may return, across all labels. "3D all" on
 # a densely-annotated volume would otherwise ask for hundreds of surfaces at
 # once and stall both the server and the WebGL context; past this we stop and
@@ -203,16 +207,18 @@ def label_summary(path) -> dict:
     path_str = str(path)
     if not path.exists():
         return {"labels": [], "bboxes": {}}
-    mtime_ns = path.stat().st_mtime_ns
+    stat = path.stat()
+    identity = (stat.st_dev, stat.st_ino, stat.st_size)
+    mtime_ns = stat.st_mtime_ns
     entry = _summary_cache.get(path_str)
-    if entry is not None and entry["mtime_ns"] == mtime_ns:
+    if entry is not None and entry["mtime_ns"] == mtime_ns and entry["identity"] == identity:
         if entry["derived"] is None:
             entry["derived"] = _derive_summary(entry["stats"])
         return entry["derived"]
 
     stats = _scan_stats(open_label_volume_readonly(path))
     derived = _derive_summary(stats)
-    _summary_cache[path_str] = {"mtime_ns": mtime_ns, "stats": stats, "derived": derived}
+    _summary_cache[path_str] = {"mtime_ns": mtime_ns, "identity": identity, "stats": stats, "derived": derived}
     return derived
 
 
@@ -230,26 +236,35 @@ def update_summary_for_slice(path, z: int, new_slice: np.ndarray, *, mtime_ns_be
     there is what keeps this safe under more than one writer — the loser just
     pays for a rescan.
     """
+    return update_summary_for_slices(path, [(z, new_slice)], mtime_ns_before=mtime_ns_before)
+
+
+def update_summary_for_slices(path, planes, *, mtime_ns_before: int) -> bool:
+    """Update every changed plane against the same pre-commit cache revision."""
     path_str = str(path)
     entry = _summary_cache.get(path_str)
     if entry is None or entry["mtime_ns"] != mtime_ns_before:
         return False
     try:
-        mtime_ns_after = path.stat().st_mtime_ns
+        stat = path.stat()
+        mtime_ns_after = stat.st_mtime_ns
+        if entry["identity"] != (stat.st_dev, stat.st_ino, stat.st_size):
+            return False
     except OSError:
         _summary_cache.pop(path_str, None)
         return False
 
     stats = entry["stats"]
-    fresh = _slice_stats(np.asarray(new_slice))
-    for lid in list(stats):
-        per_z = stats[lid]
-        if z in per_z and lid not in fresh:
-            del per_z[z]
-            if not per_z:
-                del stats[lid]
-    for lid, value in fresh.items():
-        stats.setdefault(lid, {})[z] = value
+    for z, new_slice in planes:
+        fresh = _slice_stats(np.asarray(new_slice))
+        for lid in list(stats):
+            per_z = stats[lid]
+            if z in per_z and lid not in fresh:
+                del per_z[z]
+                if not per_z:
+                    del stats[lid]
+        for lid, value in fresh.items():
+            stats.setdefault(lid, {})[z] = value
 
     entry["mtime_ns"] = mtime_ns_after
     entry["derived"] = None
@@ -265,17 +280,86 @@ def forget_summary(path) -> None:
 
 def prime_empty_summary(path) -> None:
     """Cache a newly-created, known-empty working label without scanning it."""
+    stat = path.stat()
     _summary_cache[str(path)] = {
-        "mtime_ns": path.stat().st_mtime_ns,
+        "mtime_ns": stat.st_mtime_ns,
+        "identity": (stat.st_dev, stat.st_ino, stat.st_size),
         "stats": {},
         "derived": {"labels": [], "bboxes": {}},
     }
+
+
+def cached_label_extent(path, target, replaced_z):
+    """Exact disk bounds and maximum ID outside the editor's replaced z planes.
+    Return None on a cold worker so a preview never builds the whole 3D index.
+    """
+    entry = _summary_cache.get(str(path))
+    if entry is None:
+        return None
+    stat = path.stat()
+    if (entry["mtime_ns"] != stat.st_mtime_ns or
+            entry["identity"] != (stat.st_dev, stat.st_ino, stat.st_size)):
+        return None
+    stats = entry["stats"]
+    if not replaced_z and entry["derived"] is not None:
+        return entry["derived"]["bboxes"].get(target), max(stats, default=0)
+    per_z = {z: values for z, values in stats.get(target, {}).items() if z not in replaced_z}
+    bounds = _derive_summary({target: per_z})["bboxes"].get(target)
+    highest = max((lid for lid, planes in stats.items() if any(z not in replaced_z for z in planes)), default=0)
+    return bounds, highest
 
 
 def label_bboxes(path) -> dict:
     """``{label_id: (z1, z2, y1, y2, x1, x2)}`` for the whole working copy —
     one cached scan (see :func:`label_summary`), not one scan per label."""
     return label_summary(path)["bboxes"]
+
+
+def nearby_labels(path, focus, spacing):
+    """Rank other saved instances by the nearest pair of voxel centers in 3D.
+
+    Measure in units of the shortest voxel edge. Tile the focus bbox plus
+    its search margin, including a halo so tile seams cannot hide a contact.
+    """
+    from itertools import product
+    from scipy.ndimage import distance_transform_edt
+    from annotation.visualization.slice_io import open_label_volume_readonly
+
+    boxes = label_bboxes(path)
+    if focus not in boxes or len(boxes) < 2:
+        return []
+    radius = 8
+    step = np.asarray(spacing) / min(spacing)
+    halo = np.ceil(radius / step).astype(int)
+    volume = open_label_volume_readonly(path)
+    shape = np.asarray(volume.shape)
+    bbox = np.asarray(boxes[focus]).reshape(3, 2)
+    lo = np.maximum(0, bbox[:, 0] - halo)
+    hi = np.minimum(shape, bbox[:, 1] + halo)
+    scores = {}
+    for tile in product(*(range(a, b, 80) for a, b in zip(lo, hi))):
+        start = np.asarray(tile)
+        stop = np.minimum(start + 80, hi)
+        outer = np.maximum(start - halo, 0)
+        end = np.minimum(stop + halo, shape)
+        block = np.asarray(volume[tuple(map(slice, outer, end))])
+        inner = tuple(map(slice, start - outer, stop - outer))
+        ids = block[inner]
+        other = (ids > 0) & (ids != focus)
+        if not other.any() or not (block == focus).any():
+            continue
+        distance = distance_transform_edt(block != focus, sampling=step)[inner]
+        near = other & (distance <= radius)
+        if not near.any():
+            continue
+        labels, inverse, counts = np.unique(ids[near], return_inverse=True, return_counts=True)
+        minima = np.full(len(labels), np.inf)
+        np.minimum.at(minima, inverse, distance[near])
+        for label, dist, count in zip(labels, minima, counts):
+            old_dist, old_count = scores.get(int(label), (np.inf, 0))
+            scores[int(label)] = (min(dist, old_dist), old_count + int(count))
+    ranked = sorted(scores, key=lambda k: (scores[k][0], -scores[k][1], k))
+    return [(k, float(scores[k][0])) for k in ranked[:6]]
 
 
 def _quantized_stride(extent: int, target_size: int) -> int:
@@ -382,8 +466,14 @@ def labels_3d_mesh(
     target_size: int = DEFAULT_TARGET_SIZE,
     padding: int = 2,
     triangle_budget: int = DEFAULT_TRIANGLE_BUDGET,
+    detail_ids: list[int] | tuple[int, ...] = (),
+    detail_target_size: int = DETAIL_TARGET_SIZE,
 ) -> dict:
     """Per-label iso-surface meshes for the requested ids.
+
+    Ids in ``detail_ids`` (also requested in ``label_ids``) are meshed at
+    ``detail_target_size`` and placed first, so the triangle budget can never
+    drop the label being inspected in favour of its context.
 
     Returns::
 
@@ -414,6 +504,8 @@ def labels_3d_mesh(
         lid for lid in dict.fromkeys(int(v) for v in label_ids)
         if lid > 0 and lid in bboxes
     ]
+    detail = {int(v) for v in detail_ids} & set(wanted)
+    wanted = [lid for lid in wanted if lid in detail] + [lid for lid in wanted if lid not in detail]
     if not wanted:
         return empty
 
@@ -423,7 +515,10 @@ def labels_3d_mesh(
     triangles = 0
     truncated = 0
     for lid in wanted:
-        if triangles >= triangle_budget:
+        # Requested detail (focus) labels are never cut by the budget: the
+        # API caps them at a handful, and dropping the label being inspected
+        # in favour of context would defeat the request.
+        if lid not in detail and triangles >= triangle_budget:
             truncated += 1
             continue
         bbox = bboxes[lid]
@@ -431,7 +526,7 @@ def labels_3d_mesh(
         # Resolution belongs to this label, not to how many unrelated labels
         # happen to be pinned beside it. The request triangle budget remains
         # the aggregate resource bound.
-        strides = _axis_strides(extents, target_size)
+        strides = _axis_strides(extents, detail_target_size if lid in detail else target_size)
         key = (path_str, mtime_ns, lid, strides, padding)
         cached = _mesh_cache.get(key)
         if cached is not None:

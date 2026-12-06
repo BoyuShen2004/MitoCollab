@@ -18,6 +18,7 @@ const harness = vi.hoisted(() => ({
   decodeRegionMask: vi.fn(),
   fetchObjectUrl: vi.fn(),
   putLabelIds: vi.fn(),
+  putLabelBatch: vi.fn(),
   runSplitComponents: vi.fn(),
   confirm: vi.fn(),
   overlayPixels: null as Uint8ClampedArray | null,
@@ -41,6 +42,7 @@ vi.mock("../../api/viewer", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../api/viewer")>()),
   fetchObjectUrl: harness.fetchObjectUrl,
   putLabelIds: harness.putLabelIds,
+  putLabelBatch: harness.putLabelBatch,
   runSplitComponents: harness.runSplitComponents,
 }));
 
@@ -392,6 +394,29 @@ describe("Region only and edits outside the region", () => {
     expect(saved[0]).toBe(6); // this tab's non-overlapping brush edit survived
     expect(saved[H * W - 1]).toBe(9); // newer disk work was not overwritten
     expect(harness.putLabelIds.mock.calls[1][7]).toBe("newer-server-revision");
+  });
+
+  it("saves all planes of a split together using the loaded revision", async () => {
+    api.getLabelIds.mockResolvedValue({ shape: [H, W], runs: storedRuns(), revision: "before-split" });
+    harness.putLabelBatch.mockReset().mockResolvedValue({ next_label_id: 10, revision: "saved-split", changed_label_ids: [5, 6] });
+    const edited: [number, number][] = [[6, 1], [0, STORED_AT - 1], [5, 1], [0, H * W - STORED_AT - 1]];
+    harness.runSplitComponents.mockResolvedValue({
+      axis: "z", slices: [0, 1].map(index => ({ index, shape: [H, W], before_runs: storedRuns(), runs: edited })),
+    });
+    mount();
+    await screen.findByRole("button", { name: "Fit window" });
+    await waitFor(() => expect(api.getLabelIds).toHaveBeenCalled());
+    fireEvent.change(screen.getByTitle("Active label id"), { target: { value: "5" } });
+    fireEvent.click(screen.getByRole("button", { name: "Split" }));
+    const buttons = await screen.findAllByRole("button", { name: "Split" });
+    fireEvent.click(buttons[buttons.length - 1]);
+    await screen.findByText("Unsaved");
+    await act(async () => clickSave());
+    await waitFor(() => expect(harness.putLabelBatch).toHaveBeenCalledTimes(1));
+    const [, axis, shape, planes, , revision] = harness.putLabelBatch.mock.calls[0];
+    expect([axis, shape, revision]).toEqual(["z", [H, W], "before-split"]);
+    expect(planes).toEqual([0, 1].map(index => ({ index, runs: edited, roi_only: false })));
+    expect(harness.putLabelIds).not.toHaveBeenCalled();
   });
 
   it("repairs verified pixels after a lock 409 and keeps unrelated pending edits", async () => {

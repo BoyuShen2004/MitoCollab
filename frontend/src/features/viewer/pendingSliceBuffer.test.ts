@@ -2,6 +2,41 @@ import { describe, expect, it } from "vitest";
 import { PendingSliceBuffer } from "./pendingSliceBuffer";
 
 describe("PendingSliceBuffer", () => {
+  it("borrows stable save versions across later edits, freezes and repairs", () => {
+    const pending = new PendingSliceBuffer();
+    const revision = pending.markChanged(2, new Int32Array([7, 0, 3]), new Int32Array(3));
+    const saved = pending.readSnapshots()[0];
+    expect(saved.ids).toBe(pending.get(2)); // no extra full-plane allocation
+    pending.freeze(2, new Int32Array([7, 8, 3]));
+    expect([...saved.ids]).toEqual([7, 0, 3]);
+    pending.markChanged(2, new Int32Array([9, 0, 3]), new Int32Array(3));
+    expect(pending.acknowledge(2, revision)).toBe(false);
+    pending.rebase(2, new Int32Array([0, 6, 0]));
+    pending.repairProtected(2, new Int32Array([5, 6, 0]), new Set([5]));
+    pending.clear();
+    expect([...saved.ids]).toEqual([7, 0, 3]);
+  });
+
+  it("keeps its small label index correct through all raster replacement paths", () => {
+    const pending = new PendingSliceBuffer();
+    const labels = () => pending.labelIds().sort((a, b) => a - b);
+    pending.markChanged(1, new Int32Array([7, 7, 0]), new Int32Array(3));
+    pending.markChanged(2, new Int32Array([8, 0, 0]), new Int32Array(3));
+    expect(labels()).toEqual([7, 8]);
+    pending.freeze(2, new Int32Array([9, 0, 0]));
+    expect(labels()).toEqual([7, 9]);
+    pending.rebase(2, new Int32Array([0, 6, 0]));
+    expect(labels()).toEqual([6, 7, 9]);
+    pending.repairProtected(2, new Int32Array([5, 6, 0]), new Set([5]));
+    expect(labels()).toEqual([7]);
+    const snapshot = pending.readSnapshots()[0];
+    pending.acknowledge(snapshot.index, snapshot.revision);
+    expect(labels()).toEqual([]);
+    pending.markChanged(3, new Int32Array([99]), new Int32Array(1));
+    pending.delete(3);
+    expect(labels()).toEqual([]);
+  });
+
   it("retains only slices whose pixels actually changed", () => {
     const pending = new PendingSliceBuffer();
     const edited = new Int32Array([0, 7, 0]);

@@ -16,7 +16,7 @@ export default defineConfig({
       name: "development-tab-title",
       transformIndexHtml: (html) =>
         process.env.VITE_SHOW_DEMO_ACCOUNTS === "true"
-          ? html.replace("<title>Mito Data Studio</title>", "<title>Mito Data Studio — Dev</title>")
+          ? html.replace("<title>mitoCollab</title>", "<title>mitoCollab — Dev</title>")
           : html,
     },
   ],

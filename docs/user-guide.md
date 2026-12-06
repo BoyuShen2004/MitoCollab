@@ -1,6 +1,6 @@
-# Mito Data Studio user guide
+# mitoCollab user guide
 
-This guide describes the current main-branch behavior of Mito Data Studio.
+This guide describes the current main-branch behavior of mitoCollab.
 Controls follow the active workspace: a requester, manager, annotator, and public-link
 visitor can open the same data but see different actions.
 

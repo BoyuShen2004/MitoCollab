@@ -8,6 +8,7 @@ import tifffile
 from django.test import SimpleTestCase
 
 from annotation.measurement_spacing import measurement_spacing
+from core.utils import clear_header_cache
 
 
 class MeasurementSpacingTests(SimpleTestCase):
@@ -51,6 +52,8 @@ class MeasurementSpacingTests(SimpleTestCase):
             self.assertEqual(self.spacing(path)['voxel_size_um_zyx'], [None] * 3)
             image.header.set_xyzt_units('micron')
             nib.save(image, path)
+            # Rewritten in place within the same clock tick: stat cannot tell.
+            clear_header_cache()
             np.testing.assert_allclose(self.spacing(path)['voxel_size_um_zyx'], [0.03, 0.016, 0.016])
 
     def test_hdf5_element_size_um(self):

@@ -23,6 +23,39 @@ export interface RenderRequest {
   onRefine?: (frame: RenderedFrame) => void;
 }
 
+/**
+ * Decoded-chunk budget for the image layer. The client fetches chunks with
+ * `cache: "no-store"`, so this LRU is the only cache: at the 64 MiB
+ * ChunkDataSource default, scrubbing back over planes seen a few minutes
+ * earlier re-downloaded them: in live access logs 43% of a task's chunk
+ * fetches were repeats, ~80% of those came after more than 64 MiB of other
+ * chunks, and ~82% of that group came back within 384 MiB. The region layer
+ * is uint8 and sparse, so it keeps the default.
+ *
+ * Scaled by `navigator.deviceMemory` (Chromium; rounded and capped at 8 GiB)
+ * so a constrained client is not pushed towards a tab kill with unsaved
+ * annotations. Browsers that do not report it keep the original 64 MiB.
+ */
+const MIB = 1024 * 1024;
+export const IMAGE_LAYER_CACHE_BYTES = 384 * MIB;
+export const IMAGE_LAYER_CACHE_BYTES_MEDIUM = 192 * MIB;
+export const IMAGE_LAYER_CACHE_BYTES_LOW = 64 * MIB;
+
+export function imageLayerCacheBytes(deviceMemoryGiB?: number): number {
+  if (deviceMemoryGiB === undefined || !Number.isFinite(deviceMemoryGiB)) {
+    return IMAGE_LAYER_CACHE_BYTES_LOW;
+  }
+  if (deviceMemoryGiB >= 8) return IMAGE_LAYER_CACHE_BYTES;
+  if (deviceMemoryGiB >= 4) return IMAGE_LAYER_CACHE_BYTES_MEDIUM;
+  return IMAGE_LAYER_CACHE_BYTES_LOW;
+}
+
+function clientDeviceMemory(): number | undefined {
+  if (typeof navigator === "undefined") return undefined;
+  const value = (navigator as Navigator & { deviceMemory?: unknown }).deviceMemory;
+  return typeof value === "number" ? value : undefined;
+}
+
 export interface ChunkRenderedImageSourceOptions {
   volumeId: number;
   deployment: string;
@@ -66,7 +99,8 @@ export class ChunkRenderedImageSource {
       volumeId: options.volumeId,
       deployment: options.deployment,
       authorizationScope: options.authorizationScope,
-      cacheBytes: options.cacheBytes,
+      cacheBytes:
+        options.cacheBytes ?? (layer === "image" ? imageLayerCacheBytes(clientDeviceMemory()) : undefined),
       endpoints: options.endpoints,
       layer,
       // Separate viewports per layer: the two sources scrub together, and one
@@ -129,6 +163,7 @@ export class ChunkRenderedImageSource {
   inspect() {
     return {
       cacheBytes: this.source.cache.bytes,
+      cacheLimitBytes: this.source.cache.maxBytes,
       cacheEntries: this.source.cache.size,
       queued: this.source.queue.inspectQueue().length,
       inFlight: this.source.queue.inspectInFlight().length,

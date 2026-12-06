@@ -131,7 +131,12 @@ assigned to alice · volume cortex_01 · 3 submissions
   assignee. Whoever cannot act sees the state rather than a disabled button.
 - **Labels** is the annotation canvas. **View** is read-only; **Annotate**
   paints. These two also sit in the header, because they are the primary verbs
-  of this application and nothing on the page outranks them.
+  of this application and nothing on the page outranks them. Both show the
+  current **working draft**. A submitted round is opened from its review box
+  (**View this submission**) or from a feedback item's **View**: that shows the
+  round's read-only **snapshot**, under a banner with **Open current working
+  version**. Switching to Annotate from a snapshot always lands on the working
+  draft. See [Submit and review](07-submit-and-review.md#manager-review).
 - **History** is the earlier submission rounds and their decisions.
 
 The right-hand sidebar holds assignee, priority, difficulty, deadline, task

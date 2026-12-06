@@ -10,12 +10,12 @@ Requirements: Git LFS, conda or mamba, Node (provided by the conda environment),
 and about 10 GB of free space. A compatible NVIDIA GPU is optional.
 
 ```bash
-git clone https://github.com/BoyuShen2004/mito-data-studio.git
-cd mito-data-studio
+git clone https://github.com/BoyuShen2004/MitoCollab.git
+cd MitoCollab
 git lfs install
 git lfs pull
 conda env create -f environment.yml
-conda activate mito-data-studio
+conda activate mitocollab
 docker compose -f docker-compose.dev.yml up -d
 make setup
 make dev
@@ -53,6 +53,10 @@ Stop with `make docker-dev-down`.
 `scripts/dev/setup.sh` creates `.env` only when it is missing, checks the environment,
 installs frontend packages when needed, runs Django checks, and applies additive
 migrations. It does not modify an existing `.env` or reshape a conda environment.
+If the SAM 2.1 checkpoint is still a Git LFS pointer (no `git lfs pull` yet), it
+stops when PyTorch sees a CUDA GPU and only warns otherwise, so a laptop without
+a GPU can finish setup and annotate manually; see
+[AI tools need the SAM 2.1 weights](getting-started/README.md#ai-tools-need-the-sam-21-weights-git-lfs).
 
 Useful variants:
 
@@ -65,7 +69,7 @@ make check-git                       # reject staged runtime data, DBs, and secr
 ## Daily work
 
 ```bash
-conda activate mito-data-studio
+conda activate mitocollab
 docker compose -f docker-compose.dev.yml up -d
 make dev
 ```

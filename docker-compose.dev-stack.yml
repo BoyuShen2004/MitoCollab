@@ -1,4 +1,4 @@
-# Mito Data Studio — full development stack in Docker.
+# mitoCollab — full development stack in Docker.
 #
 # For contributors who want a running instance without conda/CUDA on the host.
 # Same image as production (`Dockerfile`), but dev-friendly defaults:
@@ -70,7 +70,7 @@ services:
         FRONTEND_BUILD_SCRIPT: ${FRONTEND_BUILD_SCRIPT:-build}
         APP_UID: ${APP_UID:-1000}
         APP_GID: ${APP_GID:-1000}
-    image: mito-data-studio:dev-stack
+    image: mitocollab:dev-stack
     ports:
       - "127.0.0.1:${MITO_HOST_PORT:-8000}:8000"
 
@@ -85,7 +85,7 @@ services:
         FRONTEND_BUILD_SCRIPT: ${FRONTEND_BUILD_SCRIPT:-build}
         APP_UID: ${APP_UID:-1000}
         APP_GID: ${APP_GID:-1000}
-    image: mito-data-studio:dev-stack-gpu
+    image: mitocollab:dev-stack-gpu
     ports:
       - "127.0.0.1:${MITO_HOST_PORT:-8000}:8000"
     deploy:

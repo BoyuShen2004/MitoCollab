@@ -1,6 +1,7 @@
 from django.contrib.auth import get_user_model
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -57,6 +58,9 @@ from .services import (
     get_labels_3d_mesh,
     get_labels_3d_preview,
     get_labels_summary,
+    hard_case_object_check,
+    label_fingerprint,
+    parse_new_label_origins,
     get_region_label_ids,
     reset_working_labels_to_registered,
     get_visualization_state,
@@ -71,6 +75,7 @@ from .services import (
     plan_delete_label_task,
     plan_merge_labels_task,
     plan_split_components_task,
+    plan_binary_split_task,
     plan_watershed_task,
     plan_track_task_batch,
     predict_ai_mask,
@@ -1313,6 +1318,17 @@ class TaskTrackReviewView(APIView):
         return Response(result)
 
 
+def _review_snapshot(request, task):
+    """``(submission, None)`` for ``?submission=<id>``, ``(None, None)`` without
+    it, or ``(None, error_response)``. See ``annotation/submission_snapshot.py``."""
+    from .submission_snapshot import SnapshotUnavailable, requested_submission
+
+    try:
+        return requested_submission(request, task), None
+    except SnapshotUnavailable as exc:
+        return None, Response({"detail": exc.detail}, status=exc.status)
+
+
 class TaskLabelStateView(APIView):
     """Editor bootstrap info: the next free instance id for this task's volume."""
 
@@ -1324,8 +1340,16 @@ class TaskLabelStateView(APIView):
             return Response(
                 {"detail": "You do not have access to this task."}, status=403
             )
+        submission, error = _review_snapshot(request, task)
+        if error is not None:
+            return error
         try:
-            max_id = get_label_max_id(task.volume)
+            if submission is not None:
+                from .submission_snapshot import snapshot_label_max_id
+
+                max_id = snapshot_label_max_id(submission)
+            else:
+                max_id = get_label_max_id(task.volume)
         except (ValueError, SliceIOError, OSError) as exc:
             return Response({"detail": str(exc)}, status=400)
         return Response({"max_label_id": max_id, "next_label_id": max_id + 1})
@@ -1348,7 +1372,14 @@ class TaskLabelIdsView(APIView):
                 {"detail": "You do not have access to this task."}, status=403
             )
         axis, index, _window, _level = _slice_params(request)
+        submission, error = _review_snapshot(request, task)
+        if error is not None:
+            return error
         try:
+            if submission is not None:
+                from .submission_snapshot import snapshot_label_slice_ids
+
+                return Response(snapshot_label_slice_ids(submission, axis, index))
             return Response(get_label_slice_ids(task.volume, axis, index))
         except (ValueError, SliceIOError, OSError) as exc:
             return Response({"detail": str(exc)}, status=400)
@@ -1366,12 +1397,35 @@ class TaskLabelIdsView(APIView):
         # have tracked state are always marked EDITED regardless. See
         # set_label_slice_ids's docstring.
         origin = request.data.get("origin", "manual")
+        if "slices" in request.data:
+            from .label_batch import set_label_slice_batch
+
+            try:
+                result = set_label_slice_batch(
+                    task.volume, axis, request.data.get("shape") or (), request.data["slices"],
+                    origin=origin, expected_revision=request.data.get("expected_revision"),
+                )
+            except (LabelWriteConflict, VerifiedLabelConflict) as exc:
+                reason = "verified_label_locked" if isinstance(exc, VerifiedLabelConflict) else "write_conflict"
+                return Response({"detail": str(exc), "reason": reason, "index": getattr(exc, "index", None)}, status=409)
+            except (ValueError, TypeError, SliceIOError) as exc:
+                return Response({"detail": str(exc)}, status=400)
+            return Response(result)
         try:
             index = int(request.data.get("index"))
             shape = request.data["shape"]
             runs = request.data["runs"]
         except (TypeError, ValueError, KeyError):
             return Response({"detail": "axis, index, shape and runs are required."}, status=400)
+        # Optional {id: "ai"|"tracking"|"split"|"watershed"}: which tool made
+        # the brand-new ids in this plane, so they register as Proposed.
+        try:
+            new_label_origins = parse_new_label_origins(
+                request.data.get("new_label_origins")
+            )
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=400)
+        changed_ids: set[int] = set()
         try:
             max_id = set_label_slice_ids(
                 task.volume,
@@ -1382,6 +1436,8 @@ class TaskLabelIdsView(APIView):
                 origin=origin,
                 roi_only=request_roi_only(request.data.get("roi_only")),
                 expected_revision=str(request.data.get("expected_revision") or ""),
+                new_label_origins=new_label_origins,
+                changed_ids_out=changed_ids,
             )
         except (LabelWriteConflict, VerifiedLabelConflict) as exc:
             reason = (
@@ -1400,6 +1456,9 @@ class TaskLabelIdsView(APIView):
             "max_label_id": max_id,
             "next_label_id": max_id + 1,
             "revision": _working_label_revision(resolve_path(working_label_rel_path(task.volume))),
+            # Ids whose voxels this write actually changed on disk (old vs new
+            # plane), so the editor rebuilds only the 3D meshes that went stale.
+            "changed_label_ids": sorted(changed_ids),
         })
 
 
@@ -1537,6 +1596,52 @@ class TaskWatershedView(APIView):
         return Response(result)
 
 
+def _stream_split_candidates(request, results):
+    """A newline per complete candidate, including a flush through HTTP gzip."""
+    from gzip import GzipFile
+    from io import BytesIO
+    from secrets import randbelow
+    from django.http import StreamingHttpResponse
+    from django.utils.cache import patch_vary_headers
+    from rest_framework.renderers import JSONRenderer
+    from django.middleware.gzip import re_accepts_gzip
+
+    first = next(results)  # Return normal HTTP errors before sending any headers.
+    renderer = JSONRenderer()
+
+    def records():
+        try:
+            yield renderer.render({"candidate": first}) + b"\n"
+            for candidate in results:
+                yield renderer.render({"candidate": candidate}) + b"\n"
+            yield b'{"done":true}\n'
+        except (ValueError, SliceIOError, OSError) as exc:
+            yield renderer.render({"error": str(exc)}) + b"\n"
+        finally:
+            results.close()
+
+    def compressed():
+        buffer = BytesIO()
+        # Random gzip header padding, as in Django's GZipMiddleware.
+        with GzipFile(filename="a" * randbelow(100), mode="wb", fileobj=buffer, compresslevel=6, mtime=0) as stream:
+            for record in records():
+                stream.write(record)
+                stream.flush()
+                yield buffer.getvalue()
+                buffer.seek(0)
+                buffer.truncate()
+        yield buffer.getvalue()
+
+    gzip_ok = re_accepts_gzip.search(request.headers.get("Accept-Encoding", ""))
+    response = StreamingHttpResponse(compressed() if gzip_ok else records(), content_type="application/x-ndjson")
+    if gzip_ok:
+        response["Content-Encoding"] = "gzip"
+    patch_vary_headers(response, ["Accept-Encoding"])
+    response["Cache-Control"] = "no-store"
+    response["X-Accel-Buffering"] = "no"
+    return response
+
+
 class TaskSplitComponentsView(APIView):
     """3D connected-component split (Split 3D tool) —
     ``POST /api/tasks/<id>/split-components/``. Body: ``{"label": int}``.
@@ -1558,12 +1663,28 @@ class TaskSplitComponentsView(APIView):
         except (TypeError, ValueError):
             return Response({"detail": "label is required."}, status=400)
         try:
-            result = plan_split_components_task(
-                task,
-                target_label,
-                axis=request.data.get("axis", "z"),
-                pending_slices=request.data.get("pending_slices") or [],
-            )
+            args = {"axis": request.data.get("axis", "z"),
+                    "pending_slices": request.data.get("pending_slices") or []}
+            mode = request.data.get("mode", "components")
+            if mode == "components":
+                result = plan_split_components_task(task, target_label, **args)
+            elif mode in ("preview_two", "apply_two", "preview_fragment", "apply_fragment"):
+                args["voxel_preview"] = request.data.get("surface_format") == "voxels_v1"
+                fragment = mode in ("preview_fragment", "apply_fragment")
+                args["region"] = request.data.get("region")
+                if fragment:
+                    args.update(fragment=True, destination=request.data.get("destination"))
+                choice = request.data.get("choice") if mode in ("apply_two", "apply_fragment") else None
+                if mode in ("apply_two", "apply_fragment") and (not isinstance(choice, str) or len(choice) != 64):
+                    raise ValueError("Select a previewed split.")
+                if mode in ("preview_two", "preview_fragment") and request.data.get("stream") is True:
+                    from .services import iter_binary_split_results
+                    return _stream_split_candidates(request, iter_binary_split_results(
+                        task, target_label, **args, seeds=request.data.get("seeds", []), plane=request.data.get("plane")))
+                result = plan_binary_split_task(task, target_label, **args,
+                                                seeds=request.data.get("seeds", []), choice=choice, plane=request.data.get("plane"))
+            else:
+                raise ValueError("Unknown split mode.")
         except VerifiedLabelConflict as exc:
             return Response(
                 {"detail": str(exc), "reason": "verified_label_locked"}, status=409
@@ -1577,7 +1698,7 @@ class TaskSplitComponentsView(APIView):
 class TaskMergeLabelsView(APIView):
     """Merge two labels into the smaller id (Merge tool) —
     ``POST /api/tasks/<id>/merge-labels/``. Body: ``{"a": int, "b": int}``.
-    The larger id is absorbed into the smaller. Editors only; read-only plan.
+    The smaller ID survives by default; keep_label can select either input. Editors only; read-only plan.
     """
 
     permission_classes = [IsAuthenticated]
@@ -1611,6 +1732,7 @@ class TaskMergeLabelsView(APIView):
                 task,
                 label_a,
                 label_b,
+                keep_label=request.data.get("keep_label"),
                 axis=request.data.get("axis", "z"),
                 pending_slices=request.data.get("pending_slices") or [],
             )
@@ -1903,7 +2025,14 @@ class TaskRegionLabelIdsView(APIView):
             return Response(
                 {"detail": "You do not have access to this task."}, status=403
             )
+        submission, error = _review_snapshot(request, task)
+        if error is not None:
+            return error
         try:
+            if submission is not None:
+                from .submission_snapshot import snapshot_region_label_ids
+
+                return Response(snapshot_region_label_ids(submission))
             return Response(get_region_label_ids(task.volume))
         except (ValueError, SliceIOError, OSError) as exc:
             # A shape mismatch or unreadable mask must not take Region only
@@ -1924,7 +2053,14 @@ class TaskLabelsSummaryView(APIView):
             return Response(
                 {"detail": "You do not have access to this task."}, status=403
             )
+        submission, error = _review_snapshot(request, task)
+        if error is not None:
+            return error
         try:
+            if submission is not None:
+                from .submission_snapshot import snapshot_labels_summary
+
+                return Response(snapshot_labels_summary(submission))
             return Response(get_labels_summary(task.volume))
         except (ValueError, SliceIOError, OSError) as exc:
             # A corrupt/unreadable working label must not take the Labels
@@ -1953,12 +2089,17 @@ def _parse_label_ids(raw):
         return None
 
 
-def _labels_3d_grid_response(volume, label_ids, *, public: bool):
+def _labels_3d_grid_response(volume, label_ids, *, public: bool, submission=None):
     """Legacy voxel-grid body: little-endian ``uint32 dz, dy, dx, num_labels``
     then ``num_labels`` x (``int32 label_id`` + ``dz*dy*dx`` 0/1 bytes)."""
     import struct
 
-    preview = get_labels_3d_preview(volume, label_ids, readonly=public)
+    if submission is not None:
+        from .submission_snapshot import snapshot_labels_3d_preview
+
+        preview = snapshot_labels_3d_preview(submission, label_ids)
+    else:
+        preview = get_labels_3d_preview(volume, label_ids, readonly=public)
     dz, dy, dx = preview["shape"]
     grids = preview["grids"]
     body = bytearray(struct.pack("<IIII", dz, dy, dx, len(grids)))
@@ -1970,14 +2111,38 @@ def _labels_3d_grid_response(volume, label_ids, *, public: bool):
     return resp
 
 
-def _labels_3d_mesh_response(volume, label_ids, *, public: bool):
+# A detail mesh costs several times a normal one; the 3D focus is one label.
+MAX_DETAIL_LABELS = 4
+
+
+def _parse_detail_ids(data):
+    """Optional ``detail`` list: the focused label(s), meshed at inspection
+    resolution. Strict: a JSON list of real integers (no strings, floats or
+    booleans) of at most ``MAX_DETAIL_LABELS``; ``None`` (-> 400) otherwise."""
+    raw = data.get("detail", [])
+    if not isinstance(raw, list) or len(raw) > MAX_DETAIL_LABELS:
+        return None
+    if not all(isinstance(value, int) and not isinstance(value, bool) for value in raw):
+        return None
+    return [int(value) for value in raw]
+
+
+def _detail_ids_error():
+    return Response(
+        {"detail": f"detail must be a list of at most {MAX_DETAIL_LABELS} integer ids."},
+        status=400,
+    )
+
+
+def _labels_3d_mesh_response(volume, label_ids, *, public: bool, detail_ids=(), neighbors_of=None,
+                             submission=None):
     """Iso-surface mesh body (little-endian, every field 4-byte aligned so the
     client can view it as typed arrays with no copying)::
 
         uint32  version = 1
         uint32  num_meshes
         uint32  truncated          # labels dropped by the triangle budget
-        uint32  reserved = 0
+        uint32  num_neighbors   # trailing (int32 id, float32 distance) pairs
         float32 origin_z, origin_y, origin_x   # voxel coords
         float32 size_z, size_y, size_x
         float32 voxel_z, voxel_y, voxel_x      # physical voxel size (z-scale)
@@ -1990,9 +2155,17 @@ def _labels_3d_mesh_response(volume, label_ids, *, public: bool):
     """
     import struct
 
-    result = get_labels_3d_mesh(volume, label_ids, readonly=public)
+    if submission is not None:
+        from .submission_snapshot import snapshot_labels_3d_mesh
+
+        result = snapshot_labels_3d_mesh(
+            submission, label_ids, detail_ids=detail_ids, neighbors_of=neighbors_of
+        )
+    else:
+        result = get_labels_3d_mesh(volume, label_ids, readonly=public, detail_ids=detail_ids, neighbors_of=neighbors_of)
+    neighbors = result.get("neighbors", [])
     meshes = result["meshes"]
-    body = bytearray(struct.pack("<IIII", 1, len(meshes), int(result["truncated"]), 0))
+    body = bytearray(struct.pack("<IIII", 1, len(meshes), int(result["truncated"]), len(neighbors)))
     body += struct.pack("<fff", *(float(v) for v in result["origin"]))
     body += struct.pack("<fff", *(float(v) for v in result["size"]))
     body += struct.pack("<fff", *(float(v) for v in result["voxel_size"]))
@@ -2002,6 +2175,8 @@ def _labels_3d_mesh_response(volume, label_ids, *, public: bool):
         body += struct.pack("<iII", int(mesh["id"]), len(verts), len(faces))
         body += verts.astype("<f4", copy=False).tobytes()
         body += faces.astype("<u4", copy=False).tobytes()
+    for label, distance in neighbors:
+        body += struct.pack("<if", label, distance)
     resp = HttpResponse(bytes(body), content_type="application/octet-stream")
     resp["Cache-Control"] = f"{'public' if public else 'private'}, max-age=10"
     return resp
@@ -2038,8 +2213,13 @@ class TaskLabels3DView(APIView):
             return Response(
                 {"detail": "You do not have access to this task."}, status=403
             )
+        submission, error = _review_snapshot(request, task)
+        if error is not None:
+            return error
         try:
-            return _labels_3d_grid_response(task.volume, label_ids, public=False)
+            return _labels_3d_grid_response(
+                task.volume, label_ids, public=False, submission=submission
+            )
         except (ValueError, SliceIOError, OSError) as exc:
             return Response({"detail": str(exc)}, status=400)
 
@@ -2056,13 +2236,25 @@ class TaskLabels3DMeshView(APIView):
         label_ids = _parse_label_ids(request.data.get("labels", []))
         if label_ids is None:
             return Response({"detail": "labels must be a list of integer ids."}, status=400)
+        detail_ids = _parse_detail_ids(request.data)
+        if detail_ids is None:
+            return _detail_ids_error()
         task = get_object_or_404(AnnotationTask.objects.select_related("volume"), pk=pk)
         if not can_view_task(request.user, task):
             return Response(
                 {"detail": "You do not have access to this task."}, status=403
             )
+        submission, error = _review_snapshot(request, task)
+        if error is not None:
+            return error
+        focus = request.data.get("neighbors_of")
+        if focus is not None and (type(focus) is not int or focus <= 0 or focus not in detail_ids or focus not in label_ids):
+            return Response({"detail": "neighbors_of must name a requested focus label."}, status=400)
         try:
-            return _labels_3d_mesh_response(task.volume, label_ids, public=False)
+            return _labels_3d_mesh_response(
+                task.volume, label_ids, public=False, detail_ids=detail_ids, neighbors_of=focus,
+                submission=submission,
+            )
         except (ValueError, SliceIOError, OSError) as exc:
             return Response({"detail": str(exc)}, status=400)
 
@@ -2153,12 +2345,20 @@ class HardCaseCreateView(APIView):
                 {"detail": "Hard-case notes must be 1,000 characters or fewer."},
                 status=400,
             )
+        # Remember what the object looked like, so the case page can tell
+        # when a later merge/split/delete left the id pointing elsewhere.
+        try:
+            fingerprint = label_fingerprint(task.volume, label_id)
+        except Exception:
+            fingerprint = None
         try:
             case = create_hard_case(
                 task=task,
                 user=request.user,
                 label_id=label_id,
                 note=note,
+                label_voxel_count=fingerprint[0] if fingerprint else None,
+                label_bbox=fingerprint[1] if fingerprint else None,
                 **(
                     {
                         "view_z": view["z"],
@@ -2242,7 +2442,10 @@ class HardCaseDetailView(APIView):
                 {"detail": "You do not have access to this hard case."},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        return Response(HardCaseSerializer(case, context={"request": request}).data)
+        data = HardCaseSerializer(case, context={"request": request}).data
+        # Detail only: the check reads the label file, too costly per list row.
+        data["object_check"] = hard_case_object_check(case)
+        return Response(data)
 
 
 class HardCaseStatusView(APIView):
@@ -2593,8 +2796,13 @@ class PublicHardCaseLabels3DMeshView(_PublicHardCaseView):
         label_ids = _parse_label_ids(request.data.get("labels", []))
         if label_ids is None:
             return Response({"detail": "labels must be a list of integer ids."}, status=400)
+        detail_ids = _parse_detail_ids(request.data)
+        if detail_ids is None:
+            return _detail_ids_error()
         try:
-            return _labels_3d_mesh_response(case.task.volume, label_ids, public=True)
+            return _labels_3d_mesh_response(
+                case.task.volume, label_ids, public=True, detail_ids=detail_ids
+            )
         except (ValueError, SliceIOError, OSError) as exc:
             return Response({"detail": str(exc)}, status=400)
 

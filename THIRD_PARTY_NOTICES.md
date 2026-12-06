@@ -1,7 +1,7 @@
 # Third-Party Notices
 
 Third-party software distributed with, vendored into, or reused by
-mito-data-studio, with its original licence.
+mitoCollab, with its original licence.
 
 This file records components currently included or used by the project.
 Add an entry before committing copied, ported, or vendored code. Dated audit

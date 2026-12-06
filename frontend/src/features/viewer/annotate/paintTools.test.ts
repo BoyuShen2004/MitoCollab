@@ -10,7 +10,7 @@ import {
 
 const ALL_TOOLS: PaintTool[] = [
   "select", "brush", "eraser", "box_eraser", "point_mask", "box_mask",
-  "boundary", "seeds", "interpolate", "flood_fill", "split_3d", "merge", "delete",
+  "boundary", "seeds", "repair_boundary", "interpolate", "flood_fill", "split_3d", "merge", "delete",
 ];
 
 describe("canvas cursor policy", () => {
@@ -46,7 +46,7 @@ describe("canvas context menu tools", () => {
   it("contains the complete annotate tool strip in order", () => {
     expect(CONTEXT_MENU_TOOLS.map(([, label]) => label)).toEqual([
       "Select", "Brush", "Erase", "Box Erase", "Box Mask", "Point Mask",
-      "Boundary", "Seeds", "Interpolate", "Flood fill", "Split", "Merge", "Delete",
+      "Boundary", "Seeds", "Repair boundary", "Interpolate", "Flood fill", "Split", "Merge", "Delete",
     ]);
   });
 
@@ -58,7 +58,7 @@ describe("canvas context menu tools", () => {
       "brush", "eraser",
       "box_mask", "box_eraser",
       "point_mask", "boundary",
-      "seeds", null,
+      "seeds", "repair_boundary",
       "interpolate", "flood_fill",
       "split_3d", "merge",
       "delete", null,

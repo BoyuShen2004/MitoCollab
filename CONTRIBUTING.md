@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for improving Mito Data Studio. Before starting, read the
+Thank you for improving mitoCollab. Before starting, read the
 [development guide](docs/development.md) and the required
 [product invariants](docs/product-invariants.md).
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# setup.sh — verify/prepare everything Mito Data Studio needs to run.
+# setup.sh — verify/prepare everything mitoCollab needs to run.
 #
-#   conda activate mito-data-studio
+#   conda activate mitocollab
 #   scripts/dev/setup.sh                 # check + migrate (does NOT pip/conda-install)
 #   scripts/dev/setup.sh --install-deps  # also pip-install missing light packages
 #   scripts/dev/setup.sh --check-git     # fail if data/ DB / .env are tracked
@@ -17,7 +17,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
-CONDA_ENV_NAME="mito-data-studio"
+CONDA_ENV_NAME="mitocollab"
 CACHE_DIR="$REPO_ROOT/.dev-cache"
 FRONTEND_DEPS_MARKER="$CACHE_DIR/frontend-deps.sha256"
 AUTO_INSTALL=0
@@ -217,6 +217,7 @@ elif [[ "$dep_rc" -ne 0 ]]; then
 fi
 
 TORCH_NOTE=""
+TORCH_CUDA=0
 while IFS= read -r line; do
   [[ -z "$line" ]] && continue
   case "$line" in
@@ -232,6 +233,7 @@ while IFS= read -r line; do
       warn "SAM2 helpers missing (optional, Track falls back to local) — fix: pip install ${specs}"
       ;;
     TORCH_OK\ *)
+      [[ "$line" == *"cuda=True"* ]] && TORCH_CUDA=1
       if [[ "$line" == *"cuda=False"* ]]; then
         TORCH_NOTE="torch CPU-only — Track will be slow (set MITO_TRACKING_PROVIDER=local, or match pytorch-cuda in environment.yml to your GPU driver)"
       fi
@@ -255,20 +257,11 @@ fi
 
 # --- 2b. Vendored model weights (Git LFS) ----------------------------------
 SAM2_CKPT="$REPO_ROOT/vendor/sam2/checkpoints/sam2.1_hiera_large.pt"
-lfs_hint() {
-  if command -v git-lfs >/dev/null 2>&1 || git lfs version >/dev/null 2>&1; then
-    printf '%s' "Run: git lfs install && git lfs pull"
-  else
-    printf '%s' "git-lfs is not installed. Install it (conda install -c conda-forge git-lfs, apt install git-lfs, or brew install git-lfs), then: git lfs install && git lfs pull"
-  fi
-}
-if [[ ! -f "$SAM2_CKPT" ]]; then
-  die "vendor model weights missing ($(basename "$SAM2_CKPT")). $(lfs_hint)"
-fi
-sam_sz=$(wc -c <"$SAM2_CKPT" | tr -d ' ')
-if [[ "$sam_sz" -lt 1000000 ]]; then
-  die "vendor weights are a Git LFS pointer file, not the real checkpoint (${sam_sz} bytes). $(lfs_hint)"
-fi
+# Missing weights stop setup only where a GPU could run the AI tools; on a
+# CPU-only machine they warn and setup continues (see vendor_weights.sh).
+# shellcheck source=vendor_weights.sh
+source "$REPO_ROOT/scripts/dev/vendor_weights.sh"
+check_vendor_weights "$SAM2_CKPT" "$TORCH_CUDA"
 # --- 3. Local configuration (.env) -----------------------------------------
 if [[ ! -f "$REPO_ROOT/.env" ]]; then
   cp "$REPO_ROOT/config/env/host.env.example" "$REPO_ROOT/.env"

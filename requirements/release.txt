@@ -1493,6 +1493,9 @@ scipy==1.17.1 \
     #   -r requirements/release.in
     #   kimimaro
     #   scikit-image
+segment-anything==1.0 \
+    --hash=sha256:86f67d417a915823c3302098effe9008b688945772517310956bb49de0e7f02e
+    # via -r requirements/release.in
 sqlparse==0.5.5 \
     --hash=sha256:12a08b3bf3eec877c519589833aed092e2444e68240a3577e8e26148acc7b1ba \
     --hash=sha256:e20d4a9b0b8585fdf63b10d30066c7c94c5d7a7ec47c889a2d83a3caa93ff28e

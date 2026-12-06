@@ -62,6 +62,45 @@ def _setting_int(name: str, default: int) -> int:
         return default
 
 
+AUTOCAST_CHOICES = ("auto", "bf16", "fp16")
+
+
+def select_autocast_dtype(torch, device: str, preference: str | None = None):
+    """Pick the CUDA autocast dtype for SAM 2, or ``None`` off-GPU.
+
+    ``torch.cuda.is_bf16_supported()`` defaults to ``including_emulation=True``
+    and so answers True on sm_70/sm_75 (V100, RTX 2080 Ti), which have no bf16
+    tensor cores: every encoder/propagation matmul then runs on a slow
+    emulated path. ``auto`` therefore uses bf16 only on devices with native
+    support (compute capability >= 8) and fp16 elsewhere; autocast still casts
+    SAM 2's bf16 memory bank to the chosen dtype (see ``_inference_context``).
+    ``MITO_SAM2_AUTOCAST_DTYPE`` (``auto``/``bf16``/``fp16``) overrides it.
+    """
+    if not (device.startswith("cuda") and torch.cuda.is_available()):
+        return None
+    if preference is None:
+        try:
+            from django.conf import settings
+
+            preference = str(getattr(settings, "MITO_SAM2_AUTOCAST_DTYPE", "auto"))
+        except Exception:
+            preference = "auto"
+    preference = (preference or "auto").strip().lower()
+    if preference not in AUTOCAST_CHOICES:
+        logger.warning(
+            "Ignoring MITO_SAM2_AUTOCAST_DTYPE=%r; expected one of %s",
+            preference,
+            ", ".join(AUTOCAST_CHOICES),
+        )
+        preference = "auto"
+    if preference == "bf16":
+        return torch.bfloat16
+    if preference == "fp16":
+        return torch.float16
+    major, _minor = torch.cuda.get_device_capability(device)
+    return torch.bfloat16 if major >= 8 else torch.float16
+
+
 class SAM2Wrapper:
     """Expose a small API for SAM 2 video propagation over z-slices."""
 
@@ -114,11 +153,7 @@ class SAM2Wrapper:
             # longer ships setup.py/csrc; core tracking works without it.
             apply_postprocessing=False,
         )
-        self._autocast_dtype = (
-            (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
-            if self.device.startswith("cuda") and torch.cuda.is_available()
-            else None
-        )
+        self._autocast_dtype = select_autocast_dtype(torch, self.device)
         self.inference_state = None
         self._temp_dir: tempfile.TemporaryDirectory | None = None
         self._image_stack: np.ndarray | None = None

@@ -93,6 +93,35 @@ must exist in the saved volume; an unused active ID cannot be verified. Verifica
 is annotator metadata, not a submission or manager approval. Reset and approval
 re-seeding start a fresh verification lifecycle.
 
+Each label is in one of three states:
+
+| State | Meaning | How a label gets there |
+| --- | --- | --- |
+| Proposed | Created by an automatic step and **not yet checked** by a person. It is already saved in the working label; it is not a preview waiting to be accepted. | A new id from an accepted **SAM2** mask (origin `ai`), new ids from **Split** and **watershed**, a new id from a confirmed **Track**, and labels in an imported initial label that the app has no record for |
+| Edited | A person has drawn or changed it | Painting or erasing a new id, any later change to a saved label, and the label that Split or watershed acted on |
+| Verified | A person has checked it and locked it | **Verify** |
+
+Tool results reach the server on **Save**, together with which tool made each
+new id. A tool result that you touch up with the brush before saving stays
+Proposed: it still needs a Verify. A tool that only extends a label that is
+already saved does not make it Proposed; that label becomes Edited, like any
+other change. Undoing a tool step, or rejecting a Track preview, also drops its
+origin, so an id you later reuse by hand is saved as Edited.
+
+**Submit does not require labels to be verified.** Verification is the
+annotator's own bookkeeping; the manager decides on the submission.
+
+### Reopen a verified label
+
+When a reviewer asks for a change to a verified label, unverify it first; it
+returns to **Edited** and can be painted again. Any of these does it:
+
+- Labels panel: select the label, then **○ Unverify** next to the active label.
+- Labels panel: right-click the label's row → **Unverify**.
+- On the canvas: right-click the label → **Unverify**.
+
+Verify it again after the change.
+
 ## Suggested editing loop
 
 1. Select or create the intended label.
@@ -105,3 +134,16 @@ Tool previews and pending pixels are not a backup. Save before navigation,
 submission, long model runs, or closing the browser.
 
 [User guide](../user-guide.md) · Previous: [Viewer](04-viewer.md) · Next: [Region and assisted tools](06-assisted-and-track.md)
+
+### Correct a small contact between two labels
+
+Select the mitochondrion that should receive the misplaced pixels, choose **Repair boundary**, and drag a small box
+around the misplaced pixels. Include some of both labels. The box can be up
+to 128 × 128 pixels. Both labels must be visible and unverified. If a third
+label is included, draw a tighter box.
+
+Compare **EM**, **Before**, and **Proposed**. The tool combines local EM
+contrast with the labels on adjacent slices. Only the displayed slice can
+change. Background, the box rim and pixels outside an enabled region mask
+are preserved. Click **Apply to draft** to accept, or **Cancel** to discard.
+The change is one Undo step and follows the usual Save workflow.

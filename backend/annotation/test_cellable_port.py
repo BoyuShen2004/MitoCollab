@@ -56,6 +56,16 @@ def _sam2_available() -> bool:
     return bool(checkpoint) and os.path.exists(checkpoint)
 
 
+def _with_sam2_masks(test):
+    """Run an interactive-mask integration test on SAM 2 whatever provider the
+    environment selects (MITO_AI_MASK_PROVIDER), with a fresh model singleton
+    so the provider in effect is the one loaded."""
+    test = unittest.mock.patch.multiple(
+        "annotation.cellable_port.ai.registry", _mask_model=None, _load_error=None
+    )(test)
+    return override_settings(MITO_AI_MASK_PROVIDER="sam2")(test)
+
+
 class WatershedUnitTests(TestCase):
     """Pure numpy tests for the ported segmentation core — no Django/HTTP."""
 
@@ -456,6 +466,41 @@ class Labels3DMeshUnitTests(TestCase):
         after = labels_3d_mesh(path, [1])["meshes"][0]["vertices"]
         self.assertGreater(float(after[:, 0].min()), float(before[:, 0].max()))
 
+    def test_detail_label_is_meshed_finer_than_normal(self):
+        """The 3D focus asks for its label at inspection resolution: a thin
+        neck that 96 cells would pool away must survive."""
+        vol = np.zeros((40, 320, 320), dtype=np.uint16)
+        zz, yy, xx = np.ogrid[:40, :320, :320]
+        vol[((zz - 20) / 18.0) ** 2 + ((yy - 160) / 150.0) ** 2 + ((xx - 160) / 150.0) ** 2 <= 1] = 1
+        path = self._write("mesh_detail.tif", vol)
+
+        normal = labels_3d_mesh(path, [1])["meshes"][0]
+        detailed = labels_3d_mesh(path, [1], detail_ids=[1])["meshes"][0]
+        self.assertGreater(len(detailed["faces"]), 2 * len(normal["faces"]))
+
+    def test_detail_label_survives_the_triangle_budget_and_leaves_others_alone(self):
+        vol = np.zeros((20, 120, 120), dtype=np.uint16)
+        vol[2:18, 5:55, 5:55] = 1
+        vol[2:18, 65:115, 65:115] = 2
+        path = self._write("mesh_detail_budget.tif", vol)
+
+        both = labels_3d_mesh(path, [1, 2])
+        normal_2 = next(m for m in both["meshes"] if m["id"] == 2)
+        # Budget room for one label only: the focused one must be it, even
+        # when it is listed last.
+        tight = labels_3d_mesh(path, [1, 2], detail_ids=[2], triangle_budget=1)
+        self.assertEqual([m["id"] for m in tight["meshes"]], [2])
+        self.assertEqual(tight["truncated"], 1)
+        # Every requested detail label survives the budget, not just the first.
+        both_detail = labels_3d_mesh(path, [1, 2], detail_ids=[1, 2], triangle_budget=1)
+        self.assertEqual(sorted(m["id"] for m in both_detail["meshes"]), [1, 2])
+        self.assertEqual(both_detail["truncated"], 0)
+        # A detail id that was not requested adds nothing, and a context label
+        # keeps its normal geometry.
+        self.assertEqual([m["id"] for m in labels_3d_mesh(path, [1], detail_ids=[2])["meshes"]], [1])
+        context = next(m for m in labels_3d_mesh(path, [1, 2], detail_ids=[1])["meshes"] if m["id"] == 2)
+        np.testing.assert_array_equal(context["faces"], normal_2["faces"])
+
     def test_meshes_are_independent_of_the_other_requested_labels(self):
         """Per-label bbox crops + whole-volume coordinates: at a given level
         of detail, asking for one more label must not move the geometry of
@@ -677,6 +722,7 @@ class CellablePortApiTests(TestCase):
         )
         self.assertEqual(resp.status_code, 403)
 
+    @_with_sam2_masks
     def test_predict_mask_unavailable_reports_503_not_500(self):
         # The mask tools are SAM 2 only: when it cannot load there is no
         # second model to quietly drop to, so the endpoint must say so.
@@ -715,6 +761,7 @@ class CellablePortApiTests(TestCase):
         self.assertEqual(resp.status_code, 503, resp.content)
         self.assertIn("temporarily unavailable", resp.json()["detail"])
 
+    @_with_sam2_masks
     def test_warm_embedding_unavailable_reports_200_not_error(self):
         from annotation.cellable_port.ai import registry
 
@@ -733,6 +780,7 @@ class CellablePortApiTests(TestCase):
         self.assertFalse(resp.json()["warmed"])
 
     @unittest.skipUnless(_sam2_available(), "SAM 2 runtime/checkpoint not available here")
+    @_with_sam2_masks
     def test_predict_mask_from_point_finds_bright_square(self):
         resp = self._client(self.annotator).post(
             f"/api/tasks/{self.task.id}/predict-mask/",
@@ -748,6 +796,7 @@ class CellablePortApiTests(TestCase):
         self.assertLess(total_on, 32 * 32)
 
     @unittest.skipUnless(_sam2_available(), "SAM 2 runtime/checkpoint not available here")
+    @_with_sam2_masks
     def test_warm_embedding_populates_disk_cache_and_predict_still_works(self):
         # The disk cache is what lets a *different* gunicorn worker answer the
         # next click without re-encoding, so "the file exists after a warm" is
@@ -957,6 +1006,24 @@ class CellablePortApiTests(TestCase):
             len(resp.content), offset + 12 + num_vertices * 12 + num_triangles * 12
         )
 
+    def test_mesh_focus_discovers_physical_neighbors_across_slices(self):
+        import struct
+
+        for axis, value in zip("zyx", (5, 1, 1)):
+            setattr(self.volume, f"voxel_size_{axis}", value)
+        self.volume.save()
+        self._paint_instance(21, 1, 6, 10, 6, 10)
+        self._paint_instance(32, 1, 6, 10, 10, 12)  # face contact: one center spacing
+        self._paint_instance(33, 2, 6, 10, 6, 10)   # only visible in the next Z slice
+        self._paint_instance(34, 3, 6, 10, 6, 10)   # 10 physical units from the focus
+        url = f"/api/tasks/{self.task.id}/labels-3d-mesh/"
+        response = self._client(self.manager).post(url, {"labels":[21], "detail":[21], "neighbors_of":21}, format="json")
+        self.assertEqual(response.status_code, 200, response.content[:100])
+        self.assertEqual(struct.unpack_from("<IIII", response.content), (1, 3, 0, 2))
+        self.assertEqual(list(struct.iter_unpack("<if", response.content[-16:])), [(32,1.0),(33,5.0)])
+        response = self._client(self.manager).post(url, {"labels":[21], "detail":[21], "neighbors_of":33}, format="json")
+        self.assertEqual(response.status_code, 400)
+
     def test_labels_3d_mesh_response_falls_back_to_ome_voxel_size(self):
         import struct
 
@@ -1143,6 +1210,124 @@ class CellablePortApiTests(TestCase):
             format="json",
         )
         self.assertEqual(allowed.status_code, 200, allowed.content)
+
+    def test_mesh_endpoint_accepts_a_small_detail_list_only(self):
+        self._paint_instance(41, 1, 0, 4, 0, 4, origin="manual")
+        client = self._client(self.annotator)
+        url = f"/api/tasks/{self.task.id}/labels-3d-mesh/"
+        ok = client.post(url, {"labels": [41], "detail": [41]}, format="json")
+        self.assertEqual(ok.status_code, 200, ok.content)
+        self.assertGreater(len(ok.content), 16)
+        too_many = client.post(url, {"labels": [41], "detail": [1, 2, 3, 4, 5]}, format="json")
+        self.assertEqual(too_many.status_code, 400, too_many.content)
+        for bad in (["x"], "41", "5,7", [5.9], [True], [None]):
+            malformed = client.post(url, {"labels": [41], "detail": bad}, format="json")
+            self.assertEqual(malformed.status_code, 400, (bad, malformed.content))
+
+    def test_batch_preflights_every_plane_and_returns_the_locked_index(self):
+        self._paint_instance(23, 1, 0, 1, 0, 1)
+        c = self._client(self.annotator)
+        url = f"/api/tasks/{self.task.id}/label-ids/"
+        verified = c.post(f"/api/tasks/{self.task.id}/labels/23/lifecycle/", {"action": "verify"}, format="json")
+        self.assertEqual(verified.status_code, 200)
+        original = c.get(url, {"axis": "z", "index": 0}).json()
+        payload = {"axis": "z", "shape": [32, 32], "expected_revision": original["revision"],
+                   "slices": [{"index": 0, "runs": [[42, 1024]]}, {"index": 1, "runs": [[42, 1024]]}]}
+        locked = c.put(url, payload, format="json")
+        self.assertEqual((locked.status_code, locked.json()["reason"], locked.json()["index"]),
+                         (409, "verified_label_locked", 1))
+        self.assertEqual(original, c.get(url, {"axis": "z", "index": 0}).json())
+        payload["slices"][1] = {"index": 2, "runs": [[42, 1023]]}
+        self.assertEqual(c.put(url, payload, format="json").status_code, 400)
+        self.assertEqual(original, c.get(url, {"axis": "z", "index": 0}).json())
+        payload["slices"][1]["runs"] = [[42, 1024]]
+        saved = c.put(url, payload, format="json")
+        self.assertEqual(saved.status_code, 200, saved.content)
+        self.assertEqual(saved.json()["changed_label_ids"], [42])
+        self.assertEqual(c.get(url, {"index": 2}).json()["runs"], [[42, 1024]])
+        stale = c.put(url, payload, format="json")
+        self.assertEqual((stale.status_code, stale.json()["reason"]), (409, "write_conflict"))
+
+    def test_batch_preserves_roi_and_resolves_deleted_labels_across_all_planes(self):
+        from annotation import services
+        from annotation.label_batch import _absent_labels, set_label_slice_batch
+
+        for label, z in ((10, 0), (10, 3), (11, 0), (12, 0)):
+            self._paint_instance(label, z, 0, 1, label, label + 1)
+        planes = [{"index": 0, "runs": [[0, 1024]], "roi_only": True},
+                  {"index": 1, "runs": [[11, 1024]], "roi_only": False}]
+        # 10 survives outside the batch; 11 moves to a later plane; 12 is
+        # erased. An unrelated existing 13 outside the ROI must survive.
+        self._paint_instance(13, 0, 0, 1, 13, 14)
+        revision = services.get_label_slice_ids(self.volume, "z", 0)["revision"]
+        roi = np.ones((32, 32), dtype=bool)
+        roi[:, 13:] = False
+        with unittest.mock.patch("annotation.region_mask.region_mask_slice", return_value=roi), \
+             unittest.mock.patch("annotation.label_batch._absent_labels", wraps=_absent_labels) as scan:
+            result = set_label_slice_batch(self.volume, "z", [32, 32], planes, origin="manual", expected_revision=revision)
+        self.assertEqual(scan.call_args.args[1], {10, 12})
+        self.assertEqual(result["changed_label_ids"], [10, 11, 12])
+        values = tifffile.imread(os.path.join(_TMP, working_label_rel_path(self.volume)))
+        self.assertEqual((values[0, 0, 13], values[1, 0, 0], values[3, 0, 10]), (13, 11, 10))
+        store, _ = services._load_label_metadata_store(self.volume)
+        self.assertEqual(store.label_ids(), {10, 11, 13})
+
+    def test_interrupted_batch_restores_mask_and_lifecycle_on_next_read(self):
+        from pathlib import Path
+        from annotation import label_batch_journal, services
+        from annotation.label_batch import set_label_slice_batch
+        from annotation.label_paths import working_label_metadata_rel_path
+
+        self._paint_instance(18, 1, 0, 1, 0, 1)
+        mask = Path(_TMP) / working_label_rel_path(self.volume)
+        sidecar = Path(_TMP) / working_label_metadata_rel_path(self.volume)
+        backup = Path(str(sidecar) + ".bak")
+        previous = [p.read_bytes() for p in (sidecar, backup)]
+        old = tifffile.imread(mask)
+        revision = services.get_label_slice_ids(self.volume, "y", 0)["revision"]
+        save_metadata = services._save_label_metadata_store
+        def interrupt_after_write(*args):
+            save_metadata(*args)
+            raise SystemExit("simulated worker loss")
+
+        with unittest.mock.patch.object(services, "_save_label_metadata_store", side_effect=interrupt_after_write):
+            with self.assertRaises(SystemExit):
+                set_label_slice_batch(self.volume, "y", [6, 32],
+                                      [{"index": j, "runs": [[42, 192]]} for j in (0, 1)],
+                                      origin="manual", expected_revision=revision)
+        self.assertTrue(label_batch_journal.journal_path(mask).exists())
+        services.get_label_slice_ids(self.volume, "y", 0)
+        self.assertFalse(label_batch_journal.journal_path(mask).exists())
+        np.testing.assert_array_equal(tifffile.imread(mask), old)
+        self.assertEqual([p.read_bytes() for p in (sidecar, backup)], previous)
+
+    def test_label_put_reports_exactly_the_ids_it_changed(self):
+        from annotation.services import get_label_slice_ids
+        from annotation.visualization.slice_io import decode_label_rle, encode_label_rle
+
+        self._paint_instance(31, 1, 0, 2, 0, 2, origin="manual")
+        self._paint_instance(32, 1, 4, 6, 4, 6, origin="manual")
+        client = self._client(self.annotator)
+        current = get_label_slice_ids(self.volume, "z", 1)
+        plane = decode_label_rle(current["runs"], tuple(current["shape"]))
+        plane[plane == 31] = 0  # erase 31 from this layer entirely
+        plane[7, 7] = 33  # paint a brand-new id; 32 is untouched
+        response = client.put(
+            f"/api/tasks/{self.task.id}/label-ids/",
+            {"axis": "z", "index": 1, "shape": current["shape"], "runs": encode_label_rle(plane)},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["changed_label_ids"], [31, 33])
+
+        unchanged = get_label_slice_ids(self.volume, "z", 1)
+        again = client.put(
+            f"/api/tasks/{self.task.id}/label-ids/",
+            {"axis": "z", "index": 1, "shape": unchanged["shape"], "runs": unchanged["runs"]},
+            format="json",
+        )
+        self.assertEqual(again.status_code, 200, again.content)
+        self.assertEqual(again.json()["changed_label_ids"], [])
 
     def test_verified_label_cannot_be_grown_without_unverify(self):
         from annotation.services import get_label_slice_ids
