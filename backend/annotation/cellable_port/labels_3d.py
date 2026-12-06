@@ -39,6 +39,10 @@ _summary_cache: dict[str, dict] = {}
 # pooled down to at most this many cells before marching cubes runs. Bigger =
 # more faithful + more triangles; this is a preview panel, not an export.
 DEFAULT_TARGET_SIZE = 96
+# Resolution for a label the annotator is inspecting on its own (the 3D focus):
+# fine enough to see a thin neck or a gap between two pieces — exactly what a
+# false merge / false split looks like — that 96 cells would pool away.
+DETAIL_TARGET_SIZE = 256
 # Total triangles a single request may return, across all labels. "3D all" on
 # a densely-annotated volume would otherwise ask for hundreds of surfaces at
 # once and stall both the server and the WebGL context; past this we stop and
@@ -291,6 +295,53 @@ def label_bboxes(path) -> dict:
     return label_summary(path)["bboxes"]
 
 
+def nearby_labels(path, focus, spacing):
+    """Rank other saved instances by the nearest pair of voxel centers in 3D.
+
+    Measure in units of the shortest voxel edge. Tile the focus bbox plus
+    its search margin, including a halo so tile seams cannot hide a contact.
+    """
+    from itertools import product
+    from scipy.ndimage import distance_transform_edt
+    from annotation.visualization.slice_io import open_label_volume_readonly
+
+    boxes = label_bboxes(path)
+    if focus not in boxes or len(boxes) < 2:
+        return []
+    radius = 8
+    step = np.asarray(spacing) / min(spacing)
+    halo = np.ceil(radius / step).astype(int)
+    volume = open_label_volume_readonly(path)
+    shape = np.asarray(volume.shape)
+    bbox = np.asarray(boxes[focus]).reshape(3, 2)
+    lo = np.maximum(0, bbox[:, 0] - halo)
+    hi = np.minimum(shape, bbox[:, 1] + halo)
+    scores = {}
+    for tile in product(*(range(a, b, 80) for a, b in zip(lo, hi))):
+        start = np.asarray(tile)
+        stop = np.minimum(start + 80, hi)
+        outer = np.maximum(start - halo, 0)
+        end = np.minimum(stop + halo, shape)
+        block = np.asarray(volume[tuple(map(slice, outer, end))])
+        inner = tuple(map(slice, start - outer, stop - outer))
+        ids = block[inner]
+        other = (ids > 0) & (ids != focus)
+        if not other.any() or not (block == focus).any():
+            continue
+        distance = distance_transform_edt(block != focus, sampling=step)[inner]
+        near = other & (distance <= radius)
+        if not near.any():
+            continue
+        labels, inverse, counts = np.unique(ids[near], return_inverse=True, return_counts=True)
+        minima = np.full(len(labels), np.inf)
+        np.minimum.at(minima, inverse, distance[near])
+        for label, dist, count in zip(labels, minima, counts):
+            old_dist, old_count = scores.get(int(label), (np.inf, 0))
+            scores[int(label)] = (min(dist, old_dist), old_count + int(count))
+    ranked = sorted(scores, key=lambda k: (scores[k][0], -scores[k][1], k))
+    return [(k, float(scores[k][0])) for k in ranked[:6]]
+
+
 def _quantized_stride(extent: int, target_size: int) -> int:
     """Downsample factor for one axis of extent ``extent``, rounded up to a
     power of two. Quantizing keeps the mesh cache warm: two requests whose
@@ -395,8 +446,14 @@ def labels_3d_mesh(
     target_size: int = DEFAULT_TARGET_SIZE,
     padding: int = 2,
     triangle_budget: int = DEFAULT_TRIANGLE_BUDGET,
+    detail_ids: list[int] | tuple[int, ...] = (),
+    detail_target_size: int = DETAIL_TARGET_SIZE,
 ) -> dict:
     """Per-label iso-surface meshes for the requested ids.
+
+    Ids in ``detail_ids`` (also requested in ``label_ids``) are meshed at
+    ``detail_target_size`` and placed first, so the triangle budget can never
+    drop the label being inspected in favour of its context.
 
     Returns::
 
@@ -427,6 +484,8 @@ def labels_3d_mesh(
         lid for lid in dict.fromkeys(int(v) for v in label_ids)
         if lid > 0 and lid in bboxes
     ]
+    detail = {int(v) for v in detail_ids} & set(wanted)
+    wanted = [lid for lid in wanted if lid in detail] + [lid for lid in wanted if lid not in detail]
     if not wanted:
         return empty
 
@@ -436,7 +495,10 @@ def labels_3d_mesh(
     triangles = 0
     truncated = 0
     for lid in wanted:
-        if triangles >= triangle_budget:
+        # Requested detail (focus) labels are never cut by the budget: the
+        # API caps them at a handful, and dropping the label being inspected
+        # in favour of context would defeat the request.
+        if lid not in detail and triangles >= triangle_budget:
             truncated += 1
             continue
         bbox = bboxes[lid]
@@ -444,7 +506,7 @@ def labels_3d_mesh(
         # Resolution belongs to this label, not to how many unrelated labels
         # happen to be pinned beside it. The request triangle budget remains
         # the aggregate resource bound.
-        strides = _axis_strides(extents, target_size)
+        strides = _axis_strides(extents, detail_target_size if lid in detail else target_size)
         key = (path_str, mtime_ns, lid, strides, padding)
         cached = _mesh_cache.get(key)
         if cached is not None:

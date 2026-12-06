@@ -572,15 +572,16 @@ export interface MergeLabelsResult {
   slices: PlannedLabelSlice[];
 }
 
-/** Merge two labels; the larger id is absorbed into the smaller. */
+/** Keep the smaller ID by default, or the explicit focus for a 3D neighbor merge. */
 export const runMergeLabels = (
   taskId: number,
   a: number,
   b: number,
   axis: Axis,
   pendingSlices: PendingToolSlice[],
+  keepLabel?: number,
 ) => api.post<MergeLabelsResult>(`/tasks/${taskId}/merge-labels/`, {
-  a, b, axis, pending_slices: pendingSlices,
+  a, b, axis, pending_slices: pendingSlices, keep_label: keepLabel,
 });
 
 export interface DeleteLabelPlanResult {
@@ -746,6 +747,8 @@ export interface LabelMesh {
 }
 
 export interface Labels3DMesh {
+  neighbors?: { id: number; distance: number }[];
+  neighborFocus?: number;
   meshes: LabelMesh[];
   /** Min corner + extent of all returned geometry, voxel units (z, y, x). */
   origin: [number, number, number];
@@ -779,21 +782,36 @@ function decodeLabels3DMesh(buf: ArrayBuffer): Labels3DMesh {
     offset += numTriangles * 12;
     meshes.push({ id, vertices, indices });
   }
-  return { meshes, origin, size, voxelSize, truncated };
+  const neighbors = [];
+  for (let i = 0; i < view.getUint32(12, true); i++, offset += 8) {
+    neighbors.push({id: view.getInt32(offset, true), distance: f(offset+4)});
+  }
+  return { meshes, origin, size, voxelSize, truncated, neighbors };
+}
+
+/** Request body for a mesh fetch; `detail` (the 3D focus) is meshed at
+ * inspection resolution and is omitted when empty. */
+function labels3DMeshBody(labelIds: number[], detailIds?: number[]) {
+  return detailIds && detailIds.length > 0
+    ? { labels: labelIds, detail: detailIds }
+    : { labels: labelIds };
 }
 
 export async function fetchLabels3DMesh(
   taskId: number,
   labelIds: number[],
   signal?: AbortSignal,
+  detailIds?: number[],
+  neighborsOf?: number,
 ): Promise<Labels3DMesh> {
-  return decodeLabels3DMesh(
+  const data = decodeLabels3DMesh(
     await api.postArrayBuffer(
       `/tasks/${taskId}/labels-3d-mesh/`,
-      { labels: labelIds },
+      { ...labels3DMeshBody(labelIds, detailIds), neighbors_of: neighborsOf },
       signal,
     ),
   );
+  return { ...data, neighborFocus: neighborsOf };
 }
 
 // --- Hard cases (project-scoped + the public token link) -------------------
@@ -864,6 +882,7 @@ export interface ViewerReadApi {
     taskId: number,
     labelIds: number[],
     signal?: AbortSignal,
+    detailIds?: number[],
   ) => Promise<Labels3DMesh>;
 }
 
@@ -911,11 +930,11 @@ export function submissionSnapshotApi(
       ),
     getRegionLabelIds: (taskId) =>
       api.get<RegionLabelIds>(`/tasks/${taskId}/region-label-ids/?${q}`),
-    fetchLabels3DMesh: async (taskId, labelIds, signal) =>
+    fetchLabels3DMesh: async (taskId, labelIds, signal, detailIds) =>
       decodeLabels3DMesh(
         await api.postArrayBuffer(
           `/tasks/${taskId}/labels-3d-mesh/?${q}`,
-          { labels: labelIds },
+          labels3DMeshBody(labelIds, detailIds),
           signal,
         ),
       ),
@@ -965,10 +984,10 @@ function publicViewerApi(base: string): ViewerReadApi {
     getRegionIndex: (_volumeId, axis) =>
       api.get<RegionIndex>(`${base}/region-index/?axis=${axis}`),
     getRegionLabelIds: () => api.get<RegionLabelIds>(`${base}/region-label-ids/`),
-    fetchLabels3DMesh: async (_taskId, labelIds, signal) => {
+    fetchLabels3DMesh: async (_taskId, labelIds, signal, detailIds) => {
       const buffer = await api.postArrayBuffer(
         `${base}/labels-3d-mesh/`,
-        { labels: labelIds },
+        labels3DMeshBody(labelIds, detailIds),
         signal,
       );
       return decodeLabels3DMesh(buffer);

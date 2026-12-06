@@ -119,6 +119,21 @@ describe("submissionSnapshotApi", () => {
   });
 });
 
+describe("submissionSnapshotApi meshes", () => {
+  it("keeps the focus label's detail request on the snapshot mesh", async () => {
+    // A minimal valid mesh body: version 1, no meshes, no neighbours.
+    const empty = new ArrayBuffer(52);
+    new DataView(empty).setUint32(0, 1, true);
+    harness.postArrayBuffer.mockResolvedValue(empty);
+    await submissionSnapshotApi(42).fetchLabels3DMesh(7, [5, 6], undefined, [5]);
+    expect(harness.postArrayBuffer).toHaveBeenCalledWith(
+      "/tasks/7/labels-3d-mesh/?submission=42",
+      { labels: [5, 6], detail: [5] },
+      undefined,
+    );
+  });
+});
+
 describe("snapshot review mode", () => {
   it("reads the snapshot, disables editing and explains what is shown", async () => {
     renderAt("/viewer/tasks/7?submission=42&z=3&y=1&x=2&axis=z");

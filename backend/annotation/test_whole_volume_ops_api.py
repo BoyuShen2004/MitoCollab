@@ -667,6 +667,19 @@ class MergeLabelsReturnsPendingPlan(WholeVolumeOpsApiTestCase):
         # Voxels are moved, not discarded.
         self.assertEqual(int((planned == 5).sum()), int((before > 0).sum()))
 
+    def test_neighbor_merge_keeps_explicit_focus_without_writing(self):
+        with override_settings(MITO_DATA_ROOT=self.root.resolve()):
+            self._seed_working_copy(self._two_blobs())
+            before = self._read_working()
+            url = f"/api/tasks/{self.task.pk}/merge-labels/"
+            resp = self.client.post(url, {"a": 9, "b": 5, "keep_label": 9}, content_type="application/json")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual((resp.json()["kept_label"], resp.json()["removed_label"]), (9, 5))
+            np.testing.assert_array_equal(self._apply_z_plan(before, resp.json()), np.where(before == 5, 9, before))
+            np.testing.assert_array_equal(self._read_working(), before)
+            invalid = self.client.post(url, {"a": 9, "b": 5, "keep_label": 23}, content_type="application/json")
+            self.assertEqual(invalid.status_code, 400)
+
     def test_merged_away_label_stays_in_summary_until_save(self):
         with override_settings(MITO_DATA_ROOT=self.root.resolve()):
             self._seed_working_copy(self._two_blobs())

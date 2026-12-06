@@ -1562,6 +1562,37 @@ button.dev-reset-btn:hover:not(:disabled) {
   min-width: 0;
   min-height: 0;
 }
+/* 3D | Labels splitter in the stacked right column (drag; double-click resets).
+   Grid rows/areas are set inline from canvasLayout.ts; in the side-by-side
+   layout this element is not rendered. */
+.dock-split {
+  grid-area: dock-split;
+  width: 100%;
+  height: 100%;
+  border-radius: 4px;
+  background: #e8ebf0;
+  border: 1px solid var(--border);
+  cursor: row-resize;
+  touch-action: none;
+  position: relative;
+  box-sizing: border-box;
+}
+.dock-split::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 28px;
+  height: 3px;
+  transform: translate(-50%, -50%);
+  border-radius: 2px;
+  background: #9aa3b2;
+  pointer-events: none;
+}
+.dock-split:hover,
+.dock-split:active {
+  background: color-mix(in srgb, var(--accent) 22%, #e8ebf0);
+}
 /* Excel-style full-height side rails — one per side (not per panel).
    Drag to resize the adjacent column; click (no drag) to collapse/expand. */
 .side-rail {
@@ -2170,6 +2201,31 @@ button.dev-reset-btn:hover:not(:disabled) {
   line-height: 1.2;
   border-radius: 4px;
 }
+/* 3D focus: header chip, and the focused label's highlighted 3D button. */
+.labels-3d-focus-chip {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex: 0 0 auto;
+  min-width: 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+.labels-3d-neighbors { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; font-size: .75rem; }
+.labels-3d-neighbors button[aria-pressed="true"] { outline: 2px solid var(--accent); }
+.neighbor-swatch { display: inline-block; width: .65em; height: .65em; border-radius: 50%; }
+.labels-3d-focus-label {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.labels-3d-focused {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+  font-weight: 700;
+}
 .labels-3d-status-error {
   color: var(--danger);
 }
@@ -2180,6 +2236,26 @@ button.dev-reset-btn:hover:not(:disabled) {
   border-radius: 4px;
   overflow: hidden;
   background: #0b0d10;
+}
+/* In the grid the cell sets the size (its minimum is in canvasLayout.ts); a
+   fixed 140px floor here overflowed the top cell on short windows and hid
+   the bottom of the 3D view. The renderer follows via its ResizeObserver. */
+.canvas-main-row .labels-3d-view {
+  min-height: 0;
+}
+/* When the splitter or an open Filters block leaves Labels less height than
+   its controls need, the whole panel scrolls instead of the row list being
+   squeezed to nothing; the list itself always keeps its sticky count row
+   plus ~3 label rows. */
+.canvas-main-row .labels-panel {
+  overflow-y: auto;
+}
+.canvas-main-row .labels-list-scroll {
+  min-height: 150px;
+}
+.dock-split:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 .labels-3d-view canvas {
   display: block;

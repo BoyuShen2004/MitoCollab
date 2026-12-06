@@ -51,11 +51,11 @@ function Harness({
   const [scope, setScope] = useState<LabelsScope>(initialScope);
   const [activeId, setActiveId] = useState(1);
   return <>{targetId != null && <button onClick={() => setActiveId(targetId)}>Activate target</button>}<LabelsPanel
-    scope={scope} onScopeChange={setScope} activeId={activeId} onSetActiveId={setActiveId}
+    scope={scope} onScopeChange={setScope} activeId={activeId} onSelectLabel={(id, z) => { setActiveId(id); if (z != null) onJumpToZ(z); }}
     sliceInstances={data.map((row) => row.id)} rows={data} rowsLoading={false}
     hiddenIds={new Set()} soloId={soloId} onToggleHidden={vi.fn()} onToggleSolo={vi.fn()}
     onResetVisibility={onResetVisibility} pinnedIds={pinnedIds} onTogglePinned={vi.fn()}
-    onPinMany={vi.fn()} onClearPins={onClearPins} onJumpToZ={onJumpToZ} hideVerified={false}
+    onPinMany={vi.fn()} onClearPins={onClearPins} hideVerified={false}
     onHideVerifiedChange={vi.fn()} hasRegionMask={region} hideOutsideRegion={false}
     onHideOutsideRegionChange={vi.fn()} regionMemberIds={new Set(data.map((row) => row.id))}
     onLifecycleAction={onLifecycleAction} onRefresh={onRefresh} readOnly={readOnly}
@@ -236,5 +236,76 @@ describe("LabelsPanel list chrome and selection", () => {
     expect(onJumpToZ).not.toHaveBeenCalled();
     fireEvent.click(row2.querySelector(".labels-row-z")!);
     expect(onJumpToZ).toHaveBeenCalledWith(2);
+  });
+});
+
+describe("LabelsPanel Verify responsiveness", () => {
+  beforeEach(() => {
+    Object.defineProperty(globalThis, "ResizeObserver", {
+      configurable: true,
+      value: class ResizeObserver {
+        observe() {}
+        disconnect() {}
+      },
+    });
+  });
+
+  const verifiedRows: LabelSummaryRow[] = rows.map((row) =>
+    row.id === 2 ? { ...row, state: "verified" } : row,
+  );
+
+  function renderPanel(props: {
+    keepListedVerified?: { id: number; sortState: "proposed" | "edited" | "verified" } | null;
+    lifecycleBusy?: "verify" | "unverify" | null;
+    scope?: LabelsScope;
+  }) {
+    return render(
+      <LabelsPanel
+        scope={props.scope ?? "all"} onScopeChange={vi.fn()} activeId={2} onSelectLabel={vi.fn()}
+        sliceInstances={verifiedRows.map((row) => row.id)} rows={verifiedRows} rowsLoading={false}
+        hiddenIds={new Set()} soloId={null} onToggleHidden={vi.fn()} onToggleSolo={vi.fn()}
+        onResetVisibility={vi.fn()} pinnedIds={new Set()} onTogglePinned={vi.fn()}
+        onPinMany={vi.fn()} onClearPins={vi.fn()} hideVerified
+        onHideVerifiedChange={vi.fn()} onLifecycleAction={vi.fn()} onRefresh={vi.fn()}
+        keepListedVerified={props.keepListedVerified ?? null}
+        lifecycleBusy={props.lifecycleBusy ?? null}
+      />,
+    );
+  }
+
+  it("hides verified rows under Hide Verified", () => {
+    const { container } = renderPanel({});
+    expect(rowIds(container)).toEqual([1, 3]);
+  });
+
+  it("keeps the just-verified row listed in both scopes so rows do not shift", () => {
+    const all = renderPanel({ keepListedVerified: { id: 2, sortState: "edited" } });
+    expect(rowIds(all.container)).toEqual([1, 2, 3]);
+    all.unmount();
+    const slice = renderPanel({ keepListedVerified: { id: 2, sortState: "edited" }, scope: "slice" });
+    expect(rowIds(slice.container)).toEqual([1, 2, 3]);
+  });
+
+  it("keeps the just-verified row under the Not Verified filter too", () => {
+    const { container } = renderPanel({ keepListedVerified: { id: 2, sortState: "edited" } });
+    fireEvent.click(screen.getByRole("button", { name: /Filters Options/ }));
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "not_verified" } });
+    expect(rowIds(container)).toEqual([1, 2, 3]);
+  });
+
+  it("keeps the just-verified row in its pre-verify place under State sorting", () => {
+    const { container } = renderPanel({ keepListedVerified: { id: 2, sortState: "proposed" } });
+    fireEvent.click(screen.getByRole("button", { name: /Filters Options/ }));
+    fireEvent.click(screen.getByRole("button", { name: "State" }));
+    // 2 was proposed before Verify: it stays ahead of the edited rows.
+    expect(rowIds(container)).toEqual([2, 1, 3]);
+  });
+
+  it("disables Verify and Unverify and shows progress while one is in flight", () => {
+    renderPanel({ lifecycleBusy: "verify" });
+    fireEvent.click(screen.getByRole("button", { name: /Filters Options/ }));
+    const verify = screen.getByRole("button", { name: "Verifying…" });
+    expect(verify).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "○ Unverify" })).toHaveProperty("disabled", true);
   });
 });

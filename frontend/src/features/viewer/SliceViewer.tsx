@@ -15,6 +15,7 @@ import DisplayKnobs from "./DisplayKnobs";
 import JumpToRegionButton from "./JumpToRegionButton";
 import { displayFilter } from "./displayAdjust";
 import { panCanvasHorizontally, panCanvasVertically } from "./canvasPan";
+import { isViewerTypingTarget, sliceStepForKey } from "./sliceNavigation";
 import { useAuth } from "../../auth/AuthContext";
 import {
   hasViewLocation,
@@ -397,17 +398,14 @@ export default function SliceViewer({ volumeId, onViewLocation }: { volumeId: nu
     [axisLen],
   );
 
-  // A/D move through layers; arrow keys pan image position only.
+  // Physical A/D and Page Up/Down move through layers; arrows only pan.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
-      if (e.key === "a") {
+      if (isViewerTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+      const layerStep = sliceStepForKey(e);
+      if (layerStep) {
         e.preventDefault();
-        step(-1);
-      } else if (e.key === "d") {
-        e.preventDefault();
-        step(1);
+        step(layerStep);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         panCanvasHorizontally(viewportRef.current, -1);

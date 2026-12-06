@@ -266,6 +266,29 @@ describe("Select tool label picking", () => {
     await waitFor(() => expect(layerInput().value).toBe("4"));
   });
 
+  it.each([
+    { key: "D", code: "KeyD" },
+    { key: "Process", code: "KeyD", isComposing: true },
+    { key: "PageDown", code: "PageDown" },
+  ])("advances from the image for $key / $code", async (key) => {
+    mount();
+    await waitFor(() => expect(layerInput()?.value).toBe("1"));
+    act(() => window.dispatchEvent(new KeyboardEvent("keydown", key)));
+    await waitFor(() => expect(layerInput().value).toBe("2"));
+    act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "PageUp", code: "PageUp" })));
+    await waitFor(() => expect(layerInput().value).toBe("1"));
+    expect(hoisted.putLabelIds).not.toHaveBeenCalled();
+  });
+
+  it("does not advance while a layer field is being edited", async () => {
+    mount();
+    await waitFor(() => expect(layerInput()?.value).toBe("1"));
+    layerInput().focus();
+    fireEvent.keyDown(layerInput(), { key: "d", code: "KeyD" });
+    expect(layerInput().value).toBe("1");
+    expect(hoisted.putLabelIds).not.toHaveBeenCalled();
+  });
+
   it("offers only the manager label-comment action on review View", async () => {
     const onCommentLabel = vi.fn();
     mount("view", false, onCommentLabel);
@@ -295,7 +318,7 @@ describe("Select tool label picking", () => {
     expect(hoisted.setLabelLifecycle).not.toHaveBeenCalled();
   });
 
-  it("saves pending geometry before verifying it", async () => {
+  it("saves before Verify, permits selection while it waits, and refreshes once", async () => {
     mount();
     await screen.findByRole("button", { name: "Fit window" });
     await waitFor(() => expect(api.getLabelIds).toHaveBeenCalled());
@@ -321,7 +344,10 @@ describe("Select tool label picking", () => {
       target.dispatchEvent(pointer("pointerdown"));
       target.dispatchEvent(pointer("pointerup"));
     });
-
+    await act(async () => {});
+    const summaryCalls = api.getLabelsSummary.mock.calls.length;
+    let finishVerify!: (value: unknown) => void;
+    hoisted.setLabelLifecycle.mockImplementationOnce(() => new Promise(resolve => { finishVerify = resolve; }));
     fireEvent.click(screen.getByRole("button", { name: /Filters Options/ }));
     fireEvent.click(screen.getByRole("button", { name: /^✓ Verify$/ }));
     await waitFor(() => expect(hoisted.setLabelLifecycle).toHaveBeenCalledWith(5, 6, "verify"));
@@ -329,6 +355,11 @@ describe("Select tool label picking", () => {
     expect(hoisted.putLabelIds.mock.invocationCallOrder[0]).toBeLessThan(
       hoisted.setLabelLifecycle.mock.invocationCallOrder[0],
     );
+    expect(api.getLabelsSummary.mock.calls.length).toBe(summaryCalls);
+    fireEvent.change(screen.getByTitle("Active label id"), { target: { value: "7" } });
+    expect(screen.getByTitle("Active label id")).toHaveProperty("value", "7");
+    await act(async () => finishVerify({ label_id: 6, action: "verify", state: "verified", removed: false }));
+    await waitFor(() => expect(api.getLabelsSummary.mock.calls.length).toBe(summaryCalls + 1));
   });
 
   it("keeps the last known label state when a summary refresh fails", async () => {

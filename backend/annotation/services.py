@@ -3748,7 +3748,7 @@ def plan_split_components_task(
 
 
 def plan_merge_labels_task(
-    task, label_a: int, label_b: int, *, axis: str = "z", pending_slices=None,
+    task, label_a: int, label_b: int, *, axis: str = "z", pending_slices=None, keep_label=None,
 ) -> dict:
     """Compute Merge and return every changed-axis plane, never persist it."""
     import numpy as np
@@ -3759,7 +3759,10 @@ def plan_merge_labels_task(
     if a == b:
         raise ValueError("The two label ids must be different.")
     _assert_labels_unverified(task.volume, [a, b])
-    kept, removed = min(a, b), max(a, b)
+    kept = min(a, b) if keep_label is None else keep_label
+    if type(kept) is not int or kept not in (a, b):
+        raise ValueError("keep_label must be one of the two label IDs.")
+    removed = b if kept == a else a
     reader = _LazyPlanLabels(task, axis, pending_slices)
     slices = []
     kept_voxels = removed_voxels = 0
@@ -4641,7 +4644,8 @@ def get_labels_3d_preview(
 
 @_committed_volume_read
 def get_labels_3d_mesh(
-    volume, label_ids: list[int], *, readonly: bool = False
+    volume, label_ids: list[int], *, readonly: bool = False,
+    detail_ids: list[int] | tuple[int, ...] = (), neighbors_of=None,
 ) -> dict:
     """Marching-cubes iso-surface meshes for the 3D Labels panel — one shared
     path for Annotate, task View, and the public hard-case share.
@@ -4652,14 +4656,19 @@ def get_labels_3d_mesh(
     of drawing a squashed/stretched blob. The geometry itself stays in voxel
     coordinates (and therefore stays cacheable independent of voxel size).
     """
-    from .cellable_port.labels_3d import labels_3d_mesh
+    from .cellable_port.labels_3d import labels_3d_mesh, nearby_labels
 
     path = _visible_label_path(volume) if readonly else _working_label_path_for_read(volume)
     if path is None:
         return {"origin": (0.0, 0.0, 0.0), "size": (0.0, 0.0, 0.0), "meshes": [], "truncated": 0,
                 "voxel_size": (1.0, 1.0, 1.0)}
-    result = labels_3d_mesh(path, label_ids)
-    result["voxel_size"] = _render_voxel_size(volume)
+    spacing = _render_voxel_size(volume)
+    neighbors = nearby_labels(path, neighbors_of, spacing) if neighbors_of is not None else []
+    wanted = ([neighbors_of, *(k for k, _ in neighbors), *label_ids]
+              if neighbors_of is not None else label_ids)
+    result = labels_3d_mesh(path, wanted, detail_ids=detail_ids)
+    result["neighbors"] = neighbors
+    result["voxel_size"] = spacing
     return result
 
 

@@ -456,6 +456,41 @@ class Labels3DMeshUnitTests(TestCase):
         after = labels_3d_mesh(path, [1])["meshes"][0]["vertices"]
         self.assertGreater(float(after[:, 0].min()), float(before[:, 0].max()))
 
+    def test_detail_label_is_meshed_finer_than_normal(self):
+        """The 3D focus asks for its label at inspection resolution: a thin
+        neck that 96 cells would pool away must survive."""
+        vol = np.zeros((40, 320, 320), dtype=np.uint16)
+        zz, yy, xx = np.ogrid[:40, :320, :320]
+        vol[((zz - 20) / 18.0) ** 2 + ((yy - 160) / 150.0) ** 2 + ((xx - 160) / 150.0) ** 2 <= 1] = 1
+        path = self._write("mesh_detail.tif", vol)
+
+        normal = labels_3d_mesh(path, [1])["meshes"][0]
+        detailed = labels_3d_mesh(path, [1], detail_ids=[1])["meshes"][0]
+        self.assertGreater(len(detailed["faces"]), 2 * len(normal["faces"]))
+
+    def test_detail_label_survives_the_triangle_budget_and_leaves_others_alone(self):
+        vol = np.zeros((20, 120, 120), dtype=np.uint16)
+        vol[2:18, 5:55, 5:55] = 1
+        vol[2:18, 65:115, 65:115] = 2
+        path = self._write("mesh_detail_budget.tif", vol)
+
+        both = labels_3d_mesh(path, [1, 2])
+        normal_2 = next(m for m in both["meshes"] if m["id"] == 2)
+        # Budget room for one label only: the focused one must be it, even
+        # when it is listed last.
+        tight = labels_3d_mesh(path, [1, 2], detail_ids=[2], triangle_budget=1)
+        self.assertEqual([m["id"] for m in tight["meshes"]], [2])
+        self.assertEqual(tight["truncated"], 1)
+        # Every requested detail label survives the budget, not just the first.
+        both_detail = labels_3d_mesh(path, [1, 2], detail_ids=[1, 2], triangle_budget=1)
+        self.assertEqual(sorted(m["id"] for m in both_detail["meshes"]), [1, 2])
+        self.assertEqual(both_detail["truncated"], 0)
+        # A detail id that was not requested adds nothing, and a context label
+        # keeps its normal geometry.
+        self.assertEqual([m["id"] for m in labels_3d_mesh(path, [1], detail_ids=[2])["meshes"]], [1])
+        context = next(m for m in labels_3d_mesh(path, [1, 2], detail_ids=[1])["meshes"] if m["id"] == 2)
+        np.testing.assert_array_equal(context["faces"], normal_2["faces"])
+
     def test_meshes_are_independent_of_the_other_requested_labels(self):
         """Per-label bbox crops + whole-volume coordinates: at a given level
         of detail, asking for one more label must not move the geometry of
@@ -957,6 +992,24 @@ class CellablePortApiTests(TestCase):
             len(resp.content), offset + 12 + num_vertices * 12 + num_triangles * 12
         )
 
+    def test_mesh_focus_discovers_physical_neighbors_across_slices(self):
+        import struct
+
+        for axis, value in zip("zyx", (5, 1, 1)):
+            setattr(self.volume, f"voxel_size_{axis}", value)
+        self.volume.save()
+        self._paint_instance(21, 1, 6, 10, 6, 10)
+        self._paint_instance(32, 1, 6, 10, 10, 12)  # face contact: one center spacing
+        self._paint_instance(33, 2, 6, 10, 6, 10)   # only visible in the next Z slice
+        self._paint_instance(34, 3, 6, 10, 6, 10)   # 10 physical units from the focus
+        url = f"/api/tasks/{self.task.id}/labels-3d-mesh/"
+        response = self._client(self.manager).post(url, {"labels":[21], "detail":[21], "neighbors_of":21}, format="json")
+        self.assertEqual(response.status_code, 200, response.content[:100])
+        self.assertEqual(struct.unpack_from("<IIII", response.content), (1, 3, 0, 2))
+        self.assertEqual(list(struct.iter_unpack("<if", response.content[-16:])), [(32,1.0),(33,5.0)])
+        response = self._client(self.manager).post(url, {"labels":[21], "detail":[21], "neighbors_of":33}, format="json")
+        self.assertEqual(response.status_code, 400)
+
     def test_labels_3d_mesh_response_falls_back_to_ome_voxel_size(self):
         import struct
 
@@ -1143,6 +1196,19 @@ class CellablePortApiTests(TestCase):
             format="json",
         )
         self.assertEqual(allowed.status_code, 200, allowed.content)
+
+    def test_mesh_endpoint_accepts_a_small_detail_list_only(self):
+        self._paint_instance(41, 1, 0, 4, 0, 4, origin="manual")
+        client = self._client(self.annotator)
+        url = f"/api/tasks/{self.task.id}/labels-3d-mesh/"
+        ok = client.post(url, {"labels": [41], "detail": [41]}, format="json")
+        self.assertEqual(ok.status_code, 200, ok.content)
+        self.assertGreater(len(ok.content), 16)
+        too_many = client.post(url, {"labels": [41], "detail": [1, 2, 3, 4, 5]}, format="json")
+        self.assertEqual(too_many.status_code, 400, too_many.content)
+        for bad in (["x"], "41", "5,7", [5.9], [True], [None]):
+            malformed = client.post(url, {"labels": [41], "detail": bad}, format="json")
+            self.assertEqual(malformed.status_code, 400, (bad, malformed.content))
 
     def test_batch_preflights_every_plane_and_returns_the_locked_index(self):
         self._paint_instance(23, 1, 0, 1, 0, 1)

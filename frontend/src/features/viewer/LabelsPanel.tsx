@@ -8,6 +8,13 @@ import { useVirtualRows } from "./useVirtualRows";
 // solo / show-all, sort, per-state counts, and verify / unverify lifecycle
 // actions, not just a thin id-filter box.
 export type LabelsScope = "slice" | "all";
+
+/** A just-verified row kept listed until the next selection; `sortState` is
+ * its state before Verify, used for State sorting so it keeps its place. */
+export interface KeptVerifiedRow {
+  id: number;
+  sortState: LabelLifecycleState;
+}
 type ShowFilter = "all" | "proposed" | "edited" | "verified" | "not_verified";
 type SortMode = "id_asc" | "id_desc" | "size_asc" | "size_desc" | "state";
 
@@ -31,7 +38,7 @@ export default function LabelsPanel({
   scope,
   onScopeChange,
   activeId,
-  onSetActiveId,
+  onSelectLabel,
   sliceInstances,
   rows,
   rowsLoading,
@@ -44,7 +51,6 @@ export default function LabelsPanel({
   onTogglePinned,
   onPinMany,
   onClearPins,
-  onJumpToZ,
   hideVerified,
   onHideVerifiedChange,
   hasRegionMask = false,
@@ -52,19 +58,19 @@ export default function LabelsPanel({
   onHideOutsideRegionChange,
   regionMemberIds = null,
   onLifecycleAction,
+  lifecycleBusy = null,
+  keepListedVerified = null,
+  focus3DId = null,
   onRefresh,
   readOnly = false,
   focusId = null,
   pinActiveToTopToken = 0,
 }: {
-  /** Which list the panel is showing. Controlled by `AnnotationCanvas` because
-   * the canvas needs it too: picking a label with the Select tool follows the
-   * same rule as clicking a row here — jump to the label in All, stay put in
-   * This layer. */
+  /** The canvas owns the list scope and handles 2D framing for explicit picks. */
   scope: LabelsScope;
   onScopeChange: (scope: LabelsScope) => void;
   activeId: number;
-  onSetActiveId: (id: number) => void;
+  onSelectLabel: (id: number, startZ?: number) => void;
   sliceInstances: number[];
   rows: LabelSummaryRow[];
   rowsLoading: boolean;
@@ -79,7 +85,6 @@ export default function LabelsPanel({
   onPinMany: (ids: number[]) => void;
   /** Remove every label from the shared 3D view. */
   onClearPins: () => void;
-  onJumpToZ: (z: number) => void;
   hideVerified: boolean;
   onHideVerifiedChange: (v: boolean) => void;
   /** The volume has an ROI, so "Hide outside region" is meaningful at all. */
@@ -91,6 +96,14 @@ export default function LabelsPanel({
    * landed), and nothing is filtered. */
   regionMemberIds?: ReadonlySet<number> | null;
   onLifecycleAction: (labelId: number, action: LabelLifecycleAction) => void;
+  /** The label the 3D view is focused on (its 3D button is highlighted). */
+  focus3DId?: number | null;
+  /** Verify/Unverify request in flight: both buttons disabled, label shows progress. */
+  lifecycleBusy?: LabelLifecycleAction | null;
+  /** A just-verified label kept in the list (and, under State sort, in its
+   * old place) until another label is selected, so rows do not jump under
+   * the next click. */
+  keepListedVerified?: KeptVerifiedRow | null;
   onRefresh: () => void;
   /** View mode: hide verify/unverify; keep browse / visibility / 3D pin. */
   readOnly?: boolean;
@@ -106,6 +119,7 @@ export default function LabelsPanel({
    */
   pinActiveToTopToken?: number;
 }) {
+  const keptId = keepListedVerified?.id ?? null;
   const [filterText, setFilterText] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [showFilter, setShowFilter] = useState<ShowFilter>("all");
@@ -140,19 +154,22 @@ export default function LabelsPanel({
     const q = filterText.trim();
     const list = sliceInstances.filter((id) => {
       if (q && !String(id).includes(q)) return false;
-      if (hideVerified && rowsById.get(id)?.state === "verified") return false;
+      if (hideVerified && id !== keptId && rowsById.get(id)?.state === "verified") return false;
       if (outsideRegion(id)) return false;
       return true;
     });
     return list;
-  }, [sliceInstances, filterText, hideVerified, outsideRegion, rowsById]);
+  }, [sliceInstances, filterText, hideVerified, keptId, outsideRegion, rowsById]);
 
   const visibleAllRows = useMemo(() => {
     const q = filterText.trim();
     let list = rows.filter((r) => {
       if (q && !String(r.id).includes(q)) return false;
-      if (hideVerified && r.state === "verified") return false;
+      if (hideVerified && r.id !== keptId && r.state === "verified") return false;
       if (outsideRegion(r.id)) return false;
+      // Kept in place until the next selection, also under the state filters
+      // that would drop a newly verified row (Not Verified / Edited / Proposed).
+      if (r.id === keptId) return true;
       if (showFilter === "all") return true;
       if (showFilter === "not_verified") return r.state !== "verified";
       return r.state === showFilter;
@@ -167,14 +184,17 @@ export default function LabelsPanel({
           return a.voxel_count - b.voxel_count;
         case "size_desc":
           return b.voxel_count - a.voxel_count;
-        case "state":
-          return STATE_ORDER[a.state] - STATE_ORDER[b.state] || a.id - b.id;
+        case "state": {
+          const stateA = a.id === keptId && keepListedVerified ? keepListedVerified.sortState : a.state;
+          const stateB = b.id === keptId && keepListedVerified ? keepListedVerified.sortState : b.state;
+          return STATE_ORDER[stateA] - STATE_ORDER[stateB] || a.id - b.id;
+        }
         default:
           return 0;
       }
     });
     return list;
-  }, [rows, filterText, hideVerified, outsideRegion, showFilter, sortMode]);
+  }, [rows, filterText, hideVerified, keptId, keepListedVerified, outsideRegion, showFilter, sortMode]);
 
   const activeRow = rowsById.get(activeId);
 
@@ -301,8 +321,7 @@ export default function LabelsPanel({
     if (!Number.isFinite(id)) return;
     const row = rowsById.get(id);
     if (row) {
-      onSetActiveId(id);
-      onJumpToZ(row.z_start);
+      onSelectLabel(id, row.voxel_count > 0 ? row.z_start : undefined);
     }
   };
 
@@ -411,17 +430,20 @@ export default function LabelsPanel({
               <button
                 className="secondary"
                 title="Verify the active label (a human has confirmed it's correct) — F"
+                disabled={lifecycleBusy != null}
+                aria-busy={lifecycleBusy === "verify"}
                 onClick={() => onLifecycleAction(activeId, "verify")}
               >
-                ✓ Verify
+                {lifecycleBusy === "verify" ? "Verifying…" : "✓ Verify"}
               </button>
               <button
                 className="secondary"
                 title="Unverify the active label (move it back to Edited so it can be changed again)"
-                disabled={activeRow?.state !== "verified"}
+                disabled={lifecycleBusy != null || activeRow?.state !== "verified"}
+                aria-busy={lifecycleBusy === "unverify"}
                 onClick={() => onLifecycleAction(activeId, "unverify")}
               >
-                ○ Unverify
+                {lifecycleBusy === "unverify" ? "Unverifying…" : "○ Unverify"}
               </button>
             </div>
           )}
@@ -517,7 +539,8 @@ export default function LabelsPanel({
                 <span
                   className="row"
                   style={{ gap: 6, alignItems: "center" }}
-                  onClick={() => onSetActiveId(id)}
+                  title="Center this label in 2D"
+                  onClick={() => onSelectLabel(id)}
                 >
                   <Swatch id={id} />
                   {id}
@@ -533,6 +556,7 @@ export default function LabelsPanel({
                     soloId={soloId}
                     hiddenIds={hiddenIds}
                     onTogglePinned={onTogglePinned}
+                    focus3DId={focus3DId}
                     onToggleSolo={onToggleSolo}
                     onToggleHidden={onToggleHidden}
                   />
@@ -565,8 +589,8 @@ export default function LabelsPanel({
                 <span
                   className="row"
                   style={{ gap: 6, alignItems: "center", cursor: "pointer" }}
-                  title={`${row.voxel_count} voxels · z ${displayLayerRange(row.z_start, row.z_end)} · ${row.state} (${row.origin})`}
-                  onClick={() => onSetActiveId(row.id)}
+                  title={`${row.voxel_count} voxels · z ${displayLayerRange(row.z_start, row.z_end)} · ${row.state} (${row.origin}) · Center in 2D`}
+                  onClick={() => onSelectLabel(row.id)}
                 >
                   <Swatch id={row.id} />
                   {row.id}
@@ -581,8 +605,7 @@ export default function LabelsPanel({
                     onClick={(event) => {
                       event.stopPropagation();
                       if (row.voxel_count === 0) return;
-                      onSetActiveId(row.id);
-                      onJumpToZ(row.z_start);
+                      onSelectLabel(row.id, row.z_start);
                     }}
                   >
                     {row.voxel_count > 0 ? `z${displayLayerRange(row.z_start, row.z_end)}` : "no voxels"}
@@ -595,6 +618,7 @@ export default function LabelsPanel({
                     soloId={soloId}
                     hiddenIds={hiddenIds}
                     onTogglePinned={onTogglePinned}
+                    focus3DId={focus3DId}
                     onToggleSolo={onToggleSolo}
                     onToggleHidden={onToggleHidden}
                   />
@@ -619,7 +643,7 @@ export default function LabelsPanel({
           <button
             type="button"
             className="secondary"
-            disabled={rowMenu.state === "verified"}
+            disabled={lifecycleBusy != null || rowMenu.state === "verified"}
             onClick={() => {
               onLifecycleAction(rowMenu.id, "verify");
               setRowMenu(null);
@@ -630,7 +654,7 @@ export default function LabelsPanel({
           <button
             type="button"
             className="secondary"
-            disabled={rowMenu.state !== "verified"}
+            disabled={lifecycleBusy != null || rowMenu.state !== "verified"}
             onClick={() => {
               onLifecycleAction(rowMenu.id, "unverify");
               setRowMenu(null);
@@ -666,11 +690,13 @@ function LabelViewButtons({
   pinnedIds,
   soloId,
   hiddenIds,
+  focus3DId = null,
   onTogglePinned,
   onToggleSolo,
   onToggleHidden,
 }: {
   id: number;
+  focus3DId?: number | null;
   pinnedIds: Set<number>;
   soloId: number | null;
   hiddenIds: Set<number>;
@@ -679,14 +705,22 @@ function LabelViewButtons({
   onToggleHidden: (id: number) => void;
 }) {
   const pinned = pinnedIds.has(id);
+  const focused = pinned && focus3DId === id;
   const solo = soloId === id;
   const hidden = hiddenIds.has(id);
   return (
     <>
       <button
         type="button"
-        className="secondary"
-        title={pinned ? "Remove from 3D view" : "Show in 3D view"}
+        className={`secondary${focused ? " labels-3d-focused" : ""}`}
+        title={
+          focused
+            ? "Focused in 3D — click again to remove from the 3D view"
+            : pinned
+              ? "Focus in 3D view (centre and show in detail)"
+              : "Show in 3D view and focus it"
+        }
+        aria-pressed={focused}
         onClick={() => onTogglePinned(id)}
         style={{ padding: "1px 6px", opacity: pinned ? 1 : 0.5 }}
       >

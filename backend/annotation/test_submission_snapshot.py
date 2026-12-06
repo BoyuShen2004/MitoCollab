@@ -160,6 +160,26 @@ class SubmissionSnapshotReadTests(TestCase):
         self.assertEqual(region.status_code, 200)
         self.assertEqual(region.json(), {"has_region": False, "ids": []})
 
+    def test_snapshot_mesh_focus_lists_neighbours_from_the_snapshot(self):
+        import struct
+
+        self._write_working({5, 6})  # 5 and 6 touch in the submitted version
+        submission = self._submit()
+        self._write_working({5})  # the working copy has since lost 6
+        url = f"/api/tasks/{self.task.id}/labels-3d-mesh/"
+        body = {"labels": [5], "detail": [5], "neighbors_of": 5}
+
+        def neighbours(response):
+            self.assertEqual(response.status_code, 200, response.content)
+            count = struct.unpack("<IIII", response.content[:16])[3]
+            tail = response.content[len(response.content) - 8 * count:] if count else b""
+            return [struct.unpack("<if", tail[i:i + 8])[0] for i in range(0, len(tail), 8)]
+
+        client = self._client(self.manager)
+        snapshot = client.post(f"{url}?submission={submission.id}", body, format="json")
+        self.assertEqual(neighbours(snapshot), [6])
+        self.assertEqual(neighbours(client.post(url, body, format="json")), [])
+
     def test_lifecycle_state_is_frozen_at_submit(self):
         verify = self._client(self.annotator).post(
             f"/api/tasks/{self.task.id}/labels/5/lifecycle/",

@@ -1634,7 +1634,7 @@ class TaskSplitComponentsView(APIView):
 class TaskMergeLabelsView(APIView):
     """Merge two labels into the smaller id (Merge tool) —
     ``POST /api/tasks/<id>/merge-labels/``. Body: ``{"a": int, "b": int}``.
-    The larger id is absorbed into the smaller. Editors only; read-only plan.
+    The smaller ID survives by default; keep_label can select either input. Editors only; read-only plan.
     """
 
     permission_classes = [IsAuthenticated]
@@ -1668,6 +1668,7 @@ class TaskMergeLabelsView(APIView):
                 task,
                 label_a,
                 label_b,
+                keep_label=request.data.get("keep_label"),
                 axis=request.data.get("axis", "z"),
                 pending_slices=request.data.get("pending_slices") or [],
             )
@@ -2046,14 +2047,38 @@ def _labels_3d_grid_response(volume, label_ids, *, public: bool, submission=None
     return resp
 
 
-def _labels_3d_mesh_response(volume, label_ids, *, public: bool, submission=None):
+# A detail mesh costs several times a normal one; the 3D focus is one label.
+MAX_DETAIL_LABELS = 4
+
+
+def _parse_detail_ids(data):
+    """Optional ``detail`` list: the focused label(s), meshed at inspection
+    resolution. Strict: a JSON list of real integers (no strings, floats or
+    booleans) of at most ``MAX_DETAIL_LABELS``; ``None`` (-> 400) otherwise."""
+    raw = data.get("detail", [])
+    if not isinstance(raw, list) or len(raw) > MAX_DETAIL_LABELS:
+        return None
+    if not all(isinstance(value, int) and not isinstance(value, bool) for value in raw):
+        return None
+    return [int(value) for value in raw]
+
+
+def _detail_ids_error():
+    return Response(
+        {"detail": f"detail must be a list of at most {MAX_DETAIL_LABELS} integer ids."},
+        status=400,
+    )
+
+
+def _labels_3d_mesh_response(volume, label_ids, *, public: bool, detail_ids=(), neighbors_of=None,
+                             submission=None):
     """Iso-surface mesh body (little-endian, every field 4-byte aligned so the
     client can view it as typed arrays with no copying)::
 
         uint32  version = 1
         uint32  num_meshes
         uint32  truncated          # labels dropped by the triangle budget
-        uint32  reserved = 0
+        uint32  num_neighbors   # trailing (int32 id, float32 distance) pairs
         float32 origin_z, origin_y, origin_x   # voxel coords
         float32 size_z, size_y, size_x
         float32 voxel_z, voxel_y, voxel_x      # physical voxel size (z-scale)
@@ -2069,11 +2094,14 @@ def _labels_3d_mesh_response(volume, label_ids, *, public: bool, submission=None
     if submission is not None:
         from .submission_snapshot import snapshot_labels_3d_mesh
 
-        result = snapshot_labels_3d_mesh(submission, label_ids)
+        result = snapshot_labels_3d_mesh(
+            submission, label_ids, detail_ids=detail_ids, neighbors_of=neighbors_of
+        )
     else:
-        result = get_labels_3d_mesh(volume, label_ids, readonly=public)
+        result = get_labels_3d_mesh(volume, label_ids, readonly=public, detail_ids=detail_ids, neighbors_of=neighbors_of)
+    neighbors = result.get("neighbors", [])
     meshes = result["meshes"]
-    body = bytearray(struct.pack("<IIII", 1, len(meshes), int(result["truncated"]), 0))
+    body = bytearray(struct.pack("<IIII", 1, len(meshes), int(result["truncated"]), len(neighbors)))
     body += struct.pack("<fff", *(float(v) for v in result["origin"]))
     body += struct.pack("<fff", *(float(v) for v in result["size"]))
     body += struct.pack("<fff", *(float(v) for v in result["voxel_size"]))
@@ -2083,6 +2111,8 @@ def _labels_3d_mesh_response(volume, label_ids, *, public: bool, submission=None
         body += struct.pack("<iII", int(mesh["id"]), len(verts), len(faces))
         body += verts.astype("<f4", copy=False).tobytes()
         body += faces.astype("<u4", copy=False).tobytes()
+    for label, distance in neighbors:
+        body += struct.pack("<if", label, distance)
     resp = HttpResponse(bytes(body), content_type="application/octet-stream")
     resp["Cache-Control"] = f"{'public' if public else 'private'}, max-age=10"
     return resp
@@ -2142,6 +2172,9 @@ class TaskLabels3DMeshView(APIView):
         label_ids = _parse_label_ids(request.data.get("labels", []))
         if label_ids is None:
             return Response({"detail": "labels must be a list of integer ids."}, status=400)
+        detail_ids = _parse_detail_ids(request.data)
+        if detail_ids is None:
+            return _detail_ids_error()
         task = get_object_or_404(AnnotationTask.objects.select_related("volume"), pk=pk)
         if not can_view_task(request.user, task):
             return Response(
@@ -2150,9 +2183,13 @@ class TaskLabels3DMeshView(APIView):
         submission, error = _review_snapshot(request, task)
         if error is not None:
             return error
+        focus = request.data.get("neighbors_of")
+        if focus is not None and (type(focus) is not int or focus <= 0 or focus not in detail_ids or focus not in label_ids):
+            return Response({"detail": "neighbors_of must name a requested focus label."}, status=400)
         try:
             return _labels_3d_mesh_response(
-                task.volume, label_ids, public=False, submission=submission
+                task.volume, label_ids, public=False, detail_ids=detail_ids, neighbors_of=focus,
+                submission=submission,
             )
         except (ValueError, SliceIOError, OSError) as exc:
             return Response({"detail": str(exc)}, status=400)
@@ -2695,8 +2732,13 @@ class PublicHardCaseLabels3DMeshView(_PublicHardCaseView):
         label_ids = _parse_label_ids(request.data.get("labels", []))
         if label_ids is None:
             return Response({"detail": "labels must be a list of integer ids."}, status=400)
+        detail_ids = _parse_detail_ids(request.data)
+        if detail_ids is None:
+            return _detail_ids_error()
         try:
-            return _labels_3d_mesh_response(case.task.volume, label_ids, public=True)
+            return _labels_3d_mesh_response(
+                case.task.volume, label_ids, public=True, detail_ids=detail_ids
+            )
         except (ValueError, SliceIOError, OSError) as exc:
             return Response({"detail": str(exc)}, status=400)
 

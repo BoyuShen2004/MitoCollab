@@ -92,7 +92,7 @@ function invertMask(mask: Uint8Array): Uint8Array {
   return out;
 }
 
-function labelBBox(
+export function labelBBox(
   plane: Int32Array,
   h: number,
   w: number,

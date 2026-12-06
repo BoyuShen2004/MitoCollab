@@ -223,12 +223,20 @@ def snapshot_region_label_ids(submission) -> dict:
     return {"has_region": True, "ids": sorted(ids)}
 
 
-def snapshot_labels_3d_mesh(submission, label_ids: list[int]) -> dict:
-    from .cellable_port.labels_3d import labels_3d_mesh
+def snapshot_labels_3d_mesh(submission, label_ids: list[int], *, detail_ids=(), neighbors_of=None) -> dict:
+    """``services.get_labels_3d_mesh`` for the submitted snapshot: the focus
+    label's neighbours are ranked from the snapshot, not the working copy."""
+    from .cellable_port.labels_3d import labels_3d_mesh, nearby_labels
     from .services import _render_voxel_size
 
-    result = labels_3d_mesh(snapshot_path(submission), label_ids)
-    result["voxel_size"] = _render_voxel_size(submission.task.volume)
+    path = snapshot_path(submission)
+    spacing = _render_voxel_size(submission.task.volume)
+    neighbors = nearby_labels(path, neighbors_of, spacing) if neighbors_of is not None else []
+    wanted = ([neighbors_of, *(k for k, _ in neighbors), *label_ids]
+              if neighbors_of is not None else label_ids)
+    result = labels_3d_mesh(path, wanted, detail_ids=detail_ids)
+    result["neighbors"] = neighbors
+    result["voxel_size"] = spacing
     return result
 
 

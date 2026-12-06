@@ -71,13 +71,14 @@ import {
   type BrushCursorStyle,
 } from "./brushCursor";
 import { floodFillBlock } from "./localFloodFill";
-import { planLocalInterpolationAsync } from "./localInterpolate";
+import { labelBBox, planLocalInterpolationAsync } from "./localInterpolate";
 import { displayFilter } from "./displayAdjust";
 import { panCanvasHorizontally, panCanvasVertically } from "./canvasPan";
+import { isViewerTypingTarget, sliceStepForKey } from "./sliceNavigation";
 import { labelColor, labelColorCss } from "./labelColor";
 import { BoundaryRepairReview, type RepairInput } from "./BoundaryRepairReview";
 import { cropLabels, type RepairBox, type RepairCandidate } from "./boundaryRepair";
-import LabelsPanel, { type LabelsScope } from "./LabelsPanel";
+import LabelsPanel, { type KeptVerifiedRow, type LabelsScope } from "./LabelsPanel";
 import Labels3DPanel from "./Labels3DPanel";
 import AnnotateToolChrome from "./annotate/AnnotateToolChrome";
 import TrackRail, { type TrackingPromptTool } from "./annotate/TrackRail";
@@ -128,6 +129,23 @@ import { RevisionedFetch } from "./revisionedFetch";
 import { labelIdsForCache } from "./workingLabelRevision";
 import { SliceHistory, type CompoundSliceEdit } from "./sliceHistory";
 import { WarmScheduler } from "./warmAhead";
+import {
+  autoRightPanelWidth,
+  canvasGridLayout,
+  clampDockSplit,
+  clampRightPanel,
+  DOCK_SPLIT_DEFAULT,
+  DOCK_SPLIT_MAX,
+  DOCK_SPLIT_MIN,
+  dockSplitForKey,
+  effectiveRightWidth,
+  SWAPPED_RIGHT_MAX,
+  readLayoutPrefs,
+  reservedRowWidth,
+  SIDE_PANEL_DEFAULT,
+  SIDE_PANEL_MIN,
+  writeLayoutPrefs,
+} from "./canvasLayout";
 import { packCompoundEdits, unpackCompoundEdits, type PackedCompoundSliceEdit } from "./packedCompound";
 import { stageIntersectsViewport as canvasStageIntersectsViewport } from "./canvasRecovery";
 import type { Axis } from "../../api/viewer";
@@ -200,8 +218,6 @@ const yieldToMainThread = () =>
  * afford more entries. */
 const SLICE_IMG_CACHE_MAX = 48;
 const SLICE_RUNS_CACHE_MAX = 128;
-const SIDE_PANEL_DEFAULT = 320;
-const SIDE_PANEL_MIN = 180;
 const SIDE_PANEL_MAX = 520;
 /** Label-PUT statuses the server returns before touching the layer on disk. */
 const PRE_WRITE_REFUSALS: ReadonlySet<number> = new Set([401, 403, 409]);
@@ -245,6 +261,8 @@ function compositeMaskColor(image: ImageData, mask: Uint8Array, color: [number, 
 }
 
 /** Unique nonzero instance ids present in a flat id array, sorted ascending. */
+const NO_HIDDEN_VERIFIED_IDS: ReadonlySet<number> = new Set();
+
 function uniqueInstances(ids: Int32Array): number[] {
   const set = new Set<number>();
   for (let i = 0; i < ids.length; i++) {
@@ -944,7 +962,27 @@ export default function AnnotationCanvas({
   const [swapped, setSwapped] = useState(false);
   // Excel-style side docks: drag to resize; collapse to a thin reopen strip.
   const [leftPanelW, setLeftPanelW] = useState(SIDE_PANEL_DEFAULT);
-  const [rightPanelW, setRightPanelW] = useState(SIDE_PANEL_DEFAULT);
+  const [rightPanelW, setRightPanelW] = useState(
+    () => readLayoutPrefs().rightW ?? SIDE_PANEL_DEFAULT,
+  );
+  /** 3D vs Labels height share in the stacked right column. */
+  const [dockSplit, setDockSplit] = useState(
+    () => readLayoutPrefs().dockSplit ?? DOCK_SPLIT_DEFAULT,
+  );
+  /** Set once the annotator drags the right rail; auto-sizing then stops
+   * (double-click the rail to hand it back). State so it is persisted. */
+  const [rightManual, setRightManual] = useState(() => readLayoutPrefs().rightManual === true);
+  const rightManualRef = useRef(rightManual);
+  rightManualRef.current = rightManual;
+  /** Right-area width while swapped (2D preview + Labels beside the 3D
+   * center); separate so a drag under Swap keeps the normal preference. */
+  const [swappedRightW, setSwappedRightW] = useState(SWAPPED_RIGHT_MAX);
+  const mainRowRef = useRef<HTMLDivElement | null>(null);
+  const [mainRowSize, setMainRowSize] = useState({ w: 0, h: 0 });
+  const mainRowW = mainRowSize.w;
+  /** Natural size of the displayed plane, for sizing the 2D column to it. */
+  const [imageNatural, setImageNatural] = useState<{ w: number; h: number } | null>(null);
+  const [autoFitToken, setAutoFitToken] = useState(0);
   const [leftPanelOpen, setLeftPanelOpen] = useState(true);
   const [rightPanelOpen, setRightPanelOpen] = useState(true);
 
@@ -970,6 +1008,9 @@ export default function AnnotationCanvas({
   const [pinned3D, setPinned3D] = useState<Set<number>>(
     () => new Set(initialSoloId != null && initialSoloId > 0 ? [initialSoloId] : []),
   );
+  const [inspect3DId, setInspect3DId] = useState<number | null>(null);
+  // A label selected for inspection yields its temporary pin to the next pick.
+  const picked3DPin = useRef<number | null>(null);
   const pinned3DRef = useRef(pinned3D);
   pinned3DRef.current = pinned3D;
   /** A Solo-only pin is temporary. Remember it so walking through labels does
@@ -982,6 +1023,7 @@ export default function AnnotationCanvas({
   const [regionMembershipToken, setRegionMembershipToken] = useState(0);
   // 3D mesh rebuild — pin actions and successful disk writes. Paint remains
   // client-only and cheap; Save must replace stale pinned geometry.
+  const [neighborRevision, setNeighborRevision] = useState(0);
   const [labels3DRefreshKey, setLabels3DRefreshKey] = useState(0);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -1092,6 +1134,10 @@ export default function AnnotationCanvas({
     stageTop: number;
   } | null>(null);
   stageLayoutRef.current = stageLayout;
+  const [labelFocus, setLabelFocus] = useState<{
+    id: number; axis: Axis; index: number; task: string; startZ?: number; forceStart: boolean;
+  } | null>(null);
+  const fitScrollGeneration = useRef(0);
   const idsRef = useRef<Int32Array | null>(null); // current slice, flat h*w
   const shapeRef = useRef<[number, number]>([0, 0]); // [h, w]
   const imageDataRef = useRef<ImageData | null>(null); // reused across renders to avoid per-stroke allocation
@@ -1313,6 +1359,8 @@ export default function AnnotationCanvas({
   );
   const verifiedIdsRef = useRef<ReadonlySet<number>>(verifiedIds);
   verifiedIdsRef.current = verifiedIds;
+  // Lifecycle-only changes do not alter the raster when Hide Verified is off.
+  const hiddenVerifiedIds = hideVerified ? verifiedIds : NO_HIDDEN_VERIFIED_IDS;
 
   // Heavy pass: recompute committed labels; preview/chrome are separate.
   const computeBaseImage = useCallback(() => {
@@ -1392,7 +1440,7 @@ export default function AnnotationCanvas({
       const suppressed =
         id <= 0 ||
         (soloId != null ? id !== soloId : hiddenIds.has(id)) ||
-        (hideVerified && verifiedIds.has(id)) ||
+        (hideVerified && hiddenVerifiedIds.has(id)) ||
         (regionIds !== null && !regionIds.has(id));
       if (suppressed) {
         image.data[o + 3] = 0;
@@ -1418,7 +1466,7 @@ export default function AnnotationCanvas({
     hiddenIds,
     soloId,
     hideVerified,
-    verifiedIds,
+    hiddenVerifiedIds,
     labelOpacity,
     interpPreviewCount,
     roiOnly,
@@ -2522,7 +2570,7 @@ export default function AnnotationCanvas({
   const saveLabels = useCallback(
     async (
       origin: "manual" | "ai" = "manual",
-      _purpose: "save" | "verify" = "save",
+      purpose: "save" | "verify" = "save",
     ): Promise<boolean> => {
       // A second click while the first request is still running joins it
       // instead of racing it into a duplicate write of the same plane.
@@ -2656,7 +2704,8 @@ export default function AnnotationCanvas({
           // Display a confirmed working-draft save independently of task review state.
           setStatus(remaining > 0 ? "dirty" : "saved");
           refreshInstances();
-          setLabelsSummaryToken((v) => v + 1);
+          // Verify refreshes once after its lifecycle write (also on failure).
+          if (purpose !== "verify") setLabelsSummaryToken((v) => v + 1);
           return remaining === 0;
         } catch (error) {
           // Only auth refusals and write conflicts are rejected before the
@@ -2747,6 +2796,7 @@ export default function AnnotationCanvas({
           // changed none of them leaves every mesh unchanged. Rebuilding
           // anyway re-fetched and re-meshed (0.3–1.4 MB, main thread) on every
           // Save, autosave and Verify flush, freezing clicks for a moment.
+          if (changeUnknown || changedOnServer.size) setNeighborRevision(v => v + 1);
           if (changeUnknown || [...changedOnServer].some((id) => pinned3DRef.current.has(id))) {
             setLabels3DRefreshKey((v) => v + 1);
           }
@@ -2908,14 +2958,39 @@ export default function AnnotationCanvas({
     setCopyState("idle");
   }, []);
 
+  /** Latest navigation asked for while a save was in flight (see requestIndex). */
+  const queuedNavigationRef = useRef<{ axis: Axis; index: number } | null>(null);
+  const requestIndexRef = useRef<(next: number) => void>(() => {});
+  useEffect(() => () => {
+    queuedNavigationRef.current = null;
+  }, []);
+
   /** Navigate to another slice — keep unsaved edits in memory until Save. */
   const requestIndex = useCallback((next: number) => {
     const clamped = Math.max(0, Math.min(axisLen - 1, next));
-    if (clamped === index) return;
+    setLabelFocus((focus) => focus?.index === clamped ? focus : null);
     // A post-click navigation can otherwise display a cached pre-save plane
     // while the PUT is still in flight. Wait for Save to finish so cache
-    // invalidation and the next read have a strict order.
-    if (saveInFlightRef.current) return;
+    // invalidation and the next read have a strict order — but queue the
+    // request instead of dropping it: Verify flushes a save first, and a
+    // "jump to the next label" click made meanwhile used to do nothing.
+    const inFlightSave = saveInFlightRef.current;
+    if (inFlightSave) {
+      const queued = { axis: axisRef.current, index: clamped };
+      queuedNavigationRef.current = queued;
+      void inFlightSave.finally(() => {
+        // Newest request wins; drop it if the axis changed or it was cleared.
+        if (queuedNavigationRef.current !== queued) return;
+        queuedNavigationRef.current = null;
+        if (axisRef.current !== queued.axis) return;
+        requestIndexRef.current(queued.index);
+      });
+      // Queued even when it targets the current layer: the newest request
+      // must replace an older queued jump (it replays as a no-op).
+      return;
+    }
+    queuedNavigationRef.current = null;
+    if (clamped === index) return;
     // No response computed for the old plane may install a preview after the
     // new plane loads. Live point predicts are intentionally not individually
     // abortable, so the sequence bump is the authoritative stale-response
@@ -2955,17 +3030,41 @@ export default function AnnotationCanvas({
     }
     setIndex(clamped);
   }, [axisLen, index, stashCurrentSlice, stashHistoryForZ, syncHistoryCounts, markDirty, paintTool, rememberCommittedLabel]);
+  requestIndexRef.current = requestIndex;
 
-  /** Make one label Active without changing the open layer.
-   *
-   * Selecting (canvas Select / View eyedropper / Labels row) must not yank the
-   * viewer to that mitochondria's first layer — managers and annotators are
-   * often mid-stack reviewing. Jump to ``z_start`` only when the user asks
-   * (click the Labels z-range, search Enter, or hard-case focus on open). */
-  const selectLabel = useCallback((id: number) => {
+  /** Only an explicit pick moves the camera. Painting, Verify and programmatic
+   * changes to Active keep the annotator's current framing. */
+  const selectLabel = useCallback((id: number, explicitStartZ?: number) => {
     if (id <= 0) return;
     setActiveId(id);
-  }, []);
+    setRightPanelOpen(true);
+    setInspect3DId(id);
+    const pins = pinned3DRef.current;
+    const next = new Set(pins);
+    if (picked3DPin.current !== null) next.delete(picked3DPin.current);
+    if (soloId != null && soloId !== id) {
+      setSoloId(null);
+      if (autoPinnedSoloRef.current !== null) next.delete(autoPinnedSoloRef.current);
+      autoPinnedSoloRef.current = null;
+    }
+    picked3DPin.current = next.has(id) ? null : id;
+    next.add(id);
+    if (next.size !== pins.size || [...next].some(pin => !pins.has(pin))) setPinned3D(next);
+    setHiddenIds(previous => {
+      if (!previous.has(id)) return previous;
+      const visible = new Set(previous);
+      visible.delete(id);
+      return visible;
+    });
+    // A newer pick supersedes a previous label jump queued behind Save.
+    queuedNavigationRef.current = null;
+    const row = labelsSummaryRows.find((candidate) => candidate.id === id);
+    setLabelFocus({
+      id, axis: axisRef.current, index: indexRef.current, task: openImageKey,
+      startZ: explicitStartZ ?? (row && row.voxel_count > 0 ? row.z_start : undefined),
+      forceStart: explicitStartZ != null,
+    });
+  }, [labelsSummaryRows, openImageKey, soloId]);
 
   /** Canvas / View pick: select + scroll that row to the top of Labels. */
   const [pinActiveToTopToken, setPinActiveToTopToken] = useState(0);
@@ -3074,6 +3173,7 @@ export default function AnnotationCanvas({
       aiPreviewRef.current = null;
       setHasAiPreview(false);
       setAiPointCount(0);
+      setLabelFocus(null);
       setAxis(next);
       // Always land on slice 0 of the new axis. Even if index was already 0,
       // the load effect now also keys on `axis`, so the new view fetches.
@@ -3158,6 +3258,27 @@ export default function AnnotationCanvas({
     if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return null;
     return [Math.floor(ny * h), Math.floor(nx * w)];
   }, []);
+
+  type SlicePoint = ReturnType<typeof voxelFromSlice>;
+  const [pickedPoint, setPickedPoint] = useState<{ volume: string; voxel: SlicePoint } | null>(null);
+  const pointPress = useRef<{ id: number; x: number; y: number; voxel: SlicePoint; volume: string } | null>(null);
+  const beginPointPick = (event: React.PointerEvent) => {
+    pointPress.current = null;
+    if (!event.isPrimary || event.button !== 0 || sliceLoading || idsIndexRef.current !== index) return;
+    const pixel = pixelFromEvent(event);
+    const [height, width] = shapeRef.current;
+    if (!pixel || pixel[0] >= height || pixel[1] >= width) return;
+    pointPress.current = { id: event.pointerId, x: event.clientX, y: event.clientY,
+      voxel: voxelFromSlice(axis, index, pixel[0], pixel[1]), volume: openImageKey };
+  };
+  const finishPointPick = (event: React.PointerEvent) => {
+    const press = pointPress.current;
+    pointPress.current = null;
+    if (press?.id !== event.pointerId || press.volume !== openImageKey) return;
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) <= 4) {
+      setPickedPoint({ volume: press.volume, voxel: press.voxel });
+    }
+  };
 
   // Index into `aiPointsRef` of the committed point nearest an image-space
   // click, if any is within `toleranceScreenPx` on-screen pixels. Plain-click
@@ -4150,9 +4271,7 @@ export default function AnnotationCanvas({
     ],
   );
 
-  const runMergeLabelsNow = useCallback(async () => {
-    const a = mergeIdA;
-    const b = mergeIdB;
+  const runMergeLabelsNow = useCallback(async (a = mergeIdA, b = mergeIdB, keepLabel?: number) => {
     if (
       mergeRunning ||
       a == null ||
@@ -4161,27 +4280,33 @@ export default function AnnotationCanvas({
       b < 1 ||
       a === b
     ) {
-      return;
+      return false;
     }
     // Merge plans against every pending plane, including paint still live in
     // the current canvas buffer. Freeze it first, then refuse poisoned drafts
     // before they can become a larger compound plan.
     stashCurrentSlice();
-    if (blockToolForVerifiedPendingEdits()) return;
+    if (blockToolForVerifiedPendingEdits()) return false;
     setMergeRunning(true);
     try {
       const result = await runMergeLabels(
-        taskId, a, b, axisRef.current, pendingToolSlices(),
+        taskId, a, b, axisRef.current, pendingToolSlices(), keepLabel,
       );
-      if (!(await applyPendingToolPlan(result.axis, result.slices, { requireBefore: true }))) return;
+      if (keepLabel != null && result.kept_label !== keepLabel) throw new Error("Server did not preserve the focused ID. Refresh before retrying.");
+      if (!(await applyPendingToolPlan(result.axis, result.slices, { requireBefore: true, preserveOutsideRoi: keepLabel != null }))) {
+        if (keepLabel != null) showError("The merge could not be applied to this draft. Check the current labels before retrying.");
+        return false;
+      }
       setActiveId(result.kept_label);
       setMergeIdA(result.kept_label);
       // The removed label must never remain selected. Keep the surviving
       // label as the first input so the next click can merge another into it.
       setMergeIdB(null);
       mergeClickSlotRef.current = 1;
+      return true;
     } catch (e) {
       showError(e instanceof Error ? e.message : "Merge failed");
+      return false;
     } finally {
       setMergeRunning(false);
     }
@@ -5786,11 +5911,6 @@ export default function AnnotationCanvas({
     [requestIndex, index],
   );
 
-  const jumpToZ = useCallback(
-    (z: number) => requestIndex(z),
-    [requestIndex],
-  );
-
 
   /** Arrow keys pan image position; they never change the current layer. */
   const panViewport = useCallback((direction: "left" | "right" | "up" | "down") => {
@@ -5810,8 +5930,27 @@ export default function AnnotationCanvas({
     }
   }, []);
 
+  /** Verify/Unverify in flight: repeated clicks are ignored and the buttons
+   * show progress (a slow Verify used to be clicked three times). */
+  const [lifecycleBusy, setLifecycleBusy] = useState<LabelLifecycleAction | null>(null);
+  const lifecycleBusyRef = useRef<LabelLifecycleAction | null>(null);
+  /** Just-verified label that stays listed under Hide Verified until another
+   * label is selected, so rows do not shift under the next click. */
+  const [keepListedVerified, setKeepListedVerified] = useState<KeptVerifiedRow | null>(null);
+  useEffect(() => {
+    setKeepListedVerified((kept) => (kept != null && kept.id !== activeId ? null : kept));
+  }, [activeId]);
+
   const handleLifecycleAction = useCallback(
     async (labelId: number, action: LabelLifecycleAction) => {
+      const guarded = action === "verify" || action === "unverify";
+      if (guarded) {
+        if (lifecycleBusyRef.current) return false;
+        lifecycleBusyRef.current = action;
+        setLifecycleBusy(action);
+      }
+      // Its state before Verify, so the row keeps its place under State sort.
+      const stateBefore = labelsSummaryRowsRef.current.find((row) => row.id === labelId)?.state;
       try {
         if (action === "reject") {
           const result = await planDeleteLabel(
@@ -5832,16 +5971,30 @@ export default function AnnotationCanvas({
           if (!saved) return false;
         }
         const result = await setLabelLifecycle(taskId, labelId, action);
+        if (action === "verify" && labelId === activeIdRef.current) {
+          // A repeated Verify of the same label keeps its original place.
+          setKeepListedVerified((kept) =>
+            kept?.id === labelId ? kept : { id: labelId, sortState: stateBefore ?? "edited" },
+          );
+        }
         if (result.state) {
           setLabelsSummaryRows((rows) => rows.map((row) =>
             row.id === labelId ? { ...row, state: result.state! } : row
           ));
         }
-        setLabelsSummaryToken((v) => v + 1);
+        if (action !== "verify") setLabelsSummaryToken((v) => v + 1);
         return true;
       } catch (e) {
         showError(e instanceof Error ? e.message : `Failed to ${action} label ${labelId}`);
         return false;
+      } finally {
+        // Saved geometry needs reconciliation even when lifecycle verification
+        // fails; successful Verify gets just one summary refresh after saving.
+        if (action === "verify") setLabelsSummaryToken((v) => v + 1);
+        if (guarded) {
+          lifecycleBusyRef.current = null;
+          setLifecycleBusy(null);
+        }
       }
     },
     [taskId, applyPendingToolPlan, pendingToolSlices, saveLabels],
@@ -5913,8 +6066,7 @@ export default function AnnotationCanvas({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if (isViewerTypingTarget(e.target)) return;
       // Undo/Redo mutate the raster the same way painting does, so they
       // must respect the swap guard too (#31 item 5) — otherwise Ctrl+Z
       // could revert a stroke from before the user swapped into 3D view
@@ -5956,14 +6108,13 @@ export default function AnnotationCanvas({
         }
       }
       // Let Cmd/Ctrl+C/V/A/D/… reach the browser (copy/paste/select-all).
-      if (e.ctrlKey || e.metaKey) return;
-      // A/D change layer. Arrow keys pan image position without changing it.
-      if (e.key === "a") {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      // Physical A/D and Page Up/Down change layer, even when an IME sends
+      // key="Process". Arrow keys retain their image-panning behavior.
+      const layerStep = sliceStepForKey(e);
+      if (layerStep) {
         e.preventDefault();
-        jump(-1);
-      } else if (e.key === "d") {
-        e.preventDefault();
-        jump(1);
+        jump(layerStep);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         panViewport("left");
@@ -6212,6 +6363,7 @@ export default function AnnotationCanvas({
     const vh = shell.clientHeight;
     if (vw <= 0 || vh <= 0) return;
 
+    const cameraGeneration = fitScrollGeneration.current;
     const prevLayout = stageLayoutRef.current;
     // The plane itself changed shape (view-axis switch): its aspect no longer
     // matches the frozen base, and any remembered pan belongs to the old
@@ -6308,6 +6460,7 @@ export default function AnnotationCanvas({
       flushSync(() => {
         setStageLayout(next);
       });
+      if (cameraGeneration !== fitScrollGeneration.current) return;
       const wasPendingFit = pendingFitRef.current != null;
       pendingFitRef.current = null;
       justForcedCenterRef.current = true;
@@ -6316,15 +6469,18 @@ export default function AnnotationCanvas({
         // Annotate chrome can still be settling (rails/panels). Re-center for
         // a couple of frames; only then drop needsOpenCenter — never again
         // unless the user clicks Fit.
+        const generation = ++fitScrollGeneration.current;
         const shellW = vw;
         const shellH = vh;
         requestAnimationFrame(() => {
+          if (generation !== fitScrollGeneration.current) return;
           const vp2 = viewportRef.current;
           const layout2 = stageLayoutRef.current;
           const shell2 = shellRef.current;
           if (!vp2 || !layout2) return;
           applyFitScroll(vp2, layout2, fitModeForScroll);
           requestAnimationFrame(() => {
+            if (generation !== fitScrollGeneration.current) return;
             const shell3 = shellRef.current;
             const vp3 = viewportRef.current;
             const layout3 = stageLayoutRef.current;
@@ -6365,6 +6521,7 @@ export default function AnnotationCanvas({
       });
       // Shell resize rebuilt pad/stage without a Fit request — keep the same
       // image point under the viewport center (A/D and ◀/▶ must not drift).
+      if (cameraGeneration !== fitScrollGeneration.current) return;
       if (vp && preserveCenter && allowShellRefit) {
         const factorX =
           preserveCenter.oldStageW > 0
@@ -6468,6 +6625,92 @@ export default function AnnotationCanvas({
     }
   }, [stageLayout]);
 
+  // Resolve a pick against the editable plane, including unsaved brush strokes.
+  // A click during loading waits for its own plane. Navigation and the next
+  // pick supersede it; ordinary slice changes never re-focus a previous pick.
+  useEffect(() => {
+    if (!labelFocus || labelFocus.task !== openImageKey || labelFocus.axis !== axis ||
+        labelFocus.index !== index || sliceLoading || idsIndexRef.current !== index) return;
+    const plane = idsRef.current;
+    if (!plane) return;
+    const [h, w] = shapeRef.current;
+    const { id, startZ, forceStart } = labelFocus;
+    const bounds = !forceStart || (axis === "z" && index === startZ)
+      ? labelBBox(plane, h, w, id) : null;
+
+    if (!bounds) {
+      if (startZ == null || (axis === "z" && startZ === index)) {
+        setLabelFocus(null);
+        return;
+      }
+      let cancelled = false;
+      const focusPlane = (target: number) => {
+        if (cancelled) return;
+        requestIndex(target);
+        setLabelFocus({ ...labelFocus, index: target, startZ: undefined, forceStart: false });
+      };
+      if (axis === "z") {
+        focusPlane(startZ);
+      } else {
+        // The volume summary supplies Z extents only. One real labelled pixel
+        // on the first axial plane also identifies a valid X or Y section.
+        void labelRunsFor(startZ, undefined, "z").then(({ shape, runs }) => {
+          if (cancelled) return;
+          let offset = 0;
+          for (const [value, length] of runs) {
+            if (value === id && length > 0) {
+              const pixel = offset + Math.floor(length / 2);
+              focusPlane(axis === "x" ? pixel % shape[1] : Math.floor(pixel / shape[1]));
+              return;
+            }
+            offset += length;
+          }
+          setLabelFocus(null);
+        }).catch((error) => {
+          if (cancelled) return;
+          setLabelFocus(null);
+          showError(error instanceof Error ? error.message : "Could not locate this label.");
+        });
+      }
+      return () => { cancelled = true; };
+    }
+
+    const vp = viewportRef.current;
+    const base = fitBaseRef.current;
+    if (!vp?.clientWidth || !vp.clientHeight || !stageLayout || !base.w || !base.h) return;
+    const widthAtFit = (bounds.x1 - bounds.x0 + 1) * base.w / w;
+    const heightAtFit = (bounds.y1 - bounds.y0 + 1) * base.h / h;
+    // Keep surrounding mitochondria visible and cap magnification for small labels.
+    const viewportFraction = 0.28;
+    const next = Math.max(1, Math.min(2.5, viewportFraction * vp.clientWidth / widthAtFit,
+      viewportFraction * vp.clientHeight / heightAtFit));
+    const localX = (bounds.x0 + bounds.x1 + 1) / (2 * w) * stageLayout.stageW;
+    const localY = (bounds.y0 + bounds.y1 + 1) / (2 * h) * stageLayout.stageH;
+    const offsetX = vp.clientWidth / 2, offsetY = vp.clientHeight / 2;
+    fitScrollGeneration.current++;
+    needsOpenCenterRef.current = false;
+    pendingFitRef.current = null;
+    cmdScrollLockRef.current = null;
+    // Same-scale picks (including repeated clicks) still need to move the view.
+    vp.scrollLeft = stageLayout.stageLeft + localX - offsetX;
+    vp.scrollTop = stageLayout.stageTop + localY - offsetY;
+    zoomAnchorRef.current = next === zoom ? null : {
+      localX, localY, offsetX, offsetY, oldW: stageLayout.stageW,
+    };
+    setZoom(next);
+    setLabelFocus(null);
+  }, [labelFocus, openImageKey, axis, index, sliceLoading, instances, stageLayout, zoom, requestIndex, labelRunsFor]);
+
+  const gridLeftW = leftPanelOpen ? leftPanelW : 0;
+  const rowReservedW = reservedRowWidth({ annotateMode, leftW: gridLeftW, railW: SIDE_RAIL_W, gapPx: 7 });
+  const renderedRightW = effectiveRightWidth({
+    swapped,
+    rightW: rightPanelW,
+    swappedRightW,
+    rowW: mainRowW,
+    reservedW: rowReservedW,
+  });
+
   /** Full-height side rail: drag to resize, click (no drag) to collapse/expand. */
   const beginSideRail = useCallback(
     (side: "left" | "right", e: React.PointerEvent<HTMLDivElement>) => {
@@ -6476,7 +6719,9 @@ export default function AnnotationCanvas({
       const handle = e.currentTarget;
       handle.setPointerCapture(e.pointerId);
       const startX = e.clientX;
-      const startW = side === "left" ? leftPanelW : rightPanelW;
+      // The right rail starts from the width actually shown (Swap and the
+      // row clamp it), so the first pixels of a drag always move it.
+      const startW = side === "left" ? leftPanelW : renderedRightW;
       const open = side === "left" ? leftPanelOpen : rightPanelOpen;
       let dragged = false;
       const onMove = (ev: PointerEvent) => {
@@ -6488,7 +6733,14 @@ export default function AnnotationCanvas({
           setLeftPanelW(clampSidePanel(open ? startW + dx : SIDE_PANEL_DEFAULT + dx));
         } else {
           if (!open) setRightPanelOpen(true);
-          setRightPanelW(clampSidePanel(open ? startW - dx : SIDE_PANEL_DEFAULT - dx));
+          const next = clampRightPanel(open ? startW - dx : SIDE_PANEL_DEFAULT - dx, mainRowW, rowReservedW);
+          if (swapped) {
+            setSwappedRightW(next);
+          } else {
+            rightManualRef.current = true;
+            setRightManual(true);
+            setRightPanelW(next);
+          }
         }
       };
       const onUp = (ev: PointerEvent) => {
@@ -6503,11 +6755,98 @@ export default function AnnotationCanvas({
       handle.addEventListener("pointermove", onMove);
       handle.addEventListener("pointerup", onUp);
     },
-    [leftPanelW, rightPanelW, leftPanelOpen, rightPanelOpen],
+    [leftPanelW, renderedRightW, leftPanelOpen, rightPanelOpen, mainRowW, rowReservedW, swapped],
   );
 
-  const gridLeftW = leftPanelOpen ? leftPanelW : 0;
-  const gridRightW = rightPanelOpen ? rightPanelW : 0;
+  /** Double-click the right rail: give its width back to auto-sizing. */
+  const resetRightPanelAuto = useCallback(() => {
+    rightManualRef.current = false;
+    setRightManual(false);
+    if (!rightPanelOpen) setRightPanelOpen(true);
+    setAutoFitToken((n) => n + 1);
+  }, [rightPanelOpen]);
+
+  /** Drag the 3D | Labels splitter; double-click restores the even split. */
+  const beginDockSplit = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const handle = e.currentTarget;
+    const row = mainRowRef.current;
+    if (!row) return;
+    handle.setPointerCapture(e.pointerId);
+    const onMove = (ev: PointerEvent) => {
+      const rect = row.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      setDockSplit(clampDockSplit((ev.clientY - rect.top) / rect.height));
+    };
+    const onUp = (ev: PointerEvent) => {
+      handle.releasePointerCapture(ev.pointerId);
+      handle.removeEventListener("pointermove", onMove);
+      handle.removeEventListener("pointerup", onUp);
+    };
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("pointerup", onUp);
+  }, []);
+
+  // Track the main row's width (window / Track-panel resizes) for the right
+  // area's max share and for re-running auto-sizing. A callback ref, because
+  // the row only mounts once the volume metadata has loaded.
+  const mainRowObserverRef = useRef<ResizeObserver | null>(null);
+  const attachMainRow = useCallback((row: HTMLDivElement | null) => {
+    mainRowObserverRef.current?.disconnect();
+    mainRowObserverRef.current = null;
+    mainRowRef.current = row;
+    if (!row) return;
+    // Height too: a height-only resize changes the fitted image width.
+    const measure = () => {
+      const w = Math.round(row.clientWidth);
+      const h = Math.round(row.clientHeight);
+      setMainRowSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(row);
+    mainRowObserverRef.current = ro;
+  }, []);
+
+  // Size the right area so the 2D column is about as wide as the fitted
+  // image: a tall slice otherwise leaves wide black bars beside it while the
+  // 3D view stays a thin strip. Converges in one step (see canvasLayout).
+  useEffect(() => {
+    if (rightManualRef.current || swapped || !rightPanelOpen || !imageNatural || mainRowW <= 0) return;
+    const shell = shellRef.current;
+    if (!shell) return;
+    const next = autoRightPanelWidth({
+      rightW: clampRightPanel(rightPanelW, mainRowW, rowReservedW),
+      shellW: shell.clientWidth,
+      shellH: shell.clientHeight,
+      imageW: imageNatural.w,
+      imageH: imageNatural.h,
+      rowW: mainRowW,
+      reservedW: rowReservedW,
+    });
+    if (next != null) setRightPanelW(next);
+    // rightPanelW is read, not a trigger: our own width update must not
+    // re-run this. Every *external* change that moves the 2D shell is a dep:
+    // row width/height, Track width/open, mode, Swap, right open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [imageNatural, mainRowW, mainRowSize.h, rowReservedW, swapped, rightPanelOpen, rightManual, autoFitToken]);
+
+  useEffect(() => {
+    writeLayoutPrefs({ rightW: rightPanelW, rightManual, dockSplit });
+  }, [rightPanelW, rightManual, dockSplit]);
+
+  const gridRightW = rightPanelOpen ? renderedRightW : 0;
+  const canvasGrid = canvasGridLayout({
+    annotateMode,
+    swapped,
+    leftW: gridLeftW,
+    rightW: gridRightW,
+    railW: SIDE_RAIL_W,
+    dockSplit,
+    gapPx: 7,
+  });
 
   /** +/- zoom toward viewport center; does not change z. */
   const applyZoom = useCallback(
@@ -6539,7 +6878,16 @@ export default function AnnotationCanvas({
     setActiveId(allocateFreshLabelId());
   }, [allocateFreshLabelId]);
 
+  /** The 3D focus: the label the 3D view centres on, meshes in detail and
+   * draws solid while the other pinned labels become ghosts — for checking a
+   * single label for false merges / splits. */
+  useEffect(() => {
+    // A focus that is no longer pinned (unpin, Clear 3D, Solo cleanup) ends.
+    if (inspect3DId != null && !pinned3D.has(inspect3DId)) setInspect3DId(null);
+  }, [inspect3DId, pinned3D]);
+
   const togglePinned3D = useCallback((id: number) => {
+    if (picked3DPin.current === id) picked3DPin.current = null;
     if (autoPinnedSoloRef.current === id) autoPinnedSoloRef.current = null;
     setPinned3D((prev) => {
       const next = new Set(prev);
@@ -6551,11 +6899,30 @@ export default function AnnotationCanvas({
     setLabels3DRefreshKey((v) => v + 1);
   }, []);
 
+  /** The Labels row "3D" button: pin + focus a new label; focus an already
+   * pinned one; a second click on the focused label unpins it. */
+  const click3D = useCallback((id: number) => {
+    if (!pinned3D.has(id)) {
+      togglePinned3D(id);
+      setInspect3DId(id);
+    } else if (inspect3DId !== id) {
+      if (picked3DPin.current === id) picked3DPin.current = null;
+      // A label Solo pinned only temporarily becomes a real pin once it is
+      // explicitly focused, so leaving Solo does not drop it (and the focus).
+      if (autoPinnedSoloRef.current === id) autoPinnedSoloRef.current = null;
+      setInspect3DId(id);
+    } else {
+      setInspect3DId(null);
+      togglePinned3D(id);
+    }
+  }, [pinned3D, inspect3DId, togglePinned3D]);
+
   /** Bulk-pin labels into the 3D view (This slice / All one-click). Adds to
    * the existing pin set — does not clear other pins. Always refreshes 3D
    * even when every id was already pinned (re-click after Save). */
   const pinManyTo3D = useCallback((ids: number[]) => {
     if (ids.length === 0) return;
+    if (picked3DPin.current != null && ids.includes(picked3DPin.current)) picked3DPin.current = null;
     if (autoPinnedSoloRef.current != null && ids.includes(autoPinnedSoloRef.current)) {
       autoPinnedSoloRef.current = null;
     }
@@ -6570,6 +6937,7 @@ export default function AnnotationCanvas({
   }, []);
 
   const clearPinned3D = useCallback(() => {
+    picked3DPin.current = null;
     autoPinnedSoloRef.current = null;
     setPinned3D(new Set());
     setLabels3DRefreshKey((v) => v + 1);
@@ -6597,34 +6965,13 @@ export default function AnnotationCanvas({
 
   // Client-side visibility for already-loaded meshes (see above).
   const hidden3DIds = useMemo(() => {
-    const hidden = new Set<number>();
-    for (const id of pinned3D) {
-      if (soloId != null && soloId > 0 && id !== soloId) hidden.add(id);
-      else if (hiddenIds.has(id)) hidden.add(id);
-      else if (hideVerified && verifiedIds.has(id)) hidden.add(id);
-      // Same membership rule as Region only (an instance that reaches the ROI
-      // anywhere is in), and the same caution: an id the summary has never
-      // heard of is unsaved work, not a label proven to be outside the ROI.
-      else if (
-        hideOutsideRegion &&
-        roiVolumeIds &&
-        !roiVolumeIds.has(id) &&
-        labelsSummaryRows.some((row) => row.id === id)
-      ) {
-        hidden.add(id);
-      }
+    const hidden = new Set(hiddenIds);
+    if (hideOutsideRegion && roiVolumeIds) {
+      for (const row of labelsSummaryRows) if (!roiVolumeIds.has(row.id)) hidden.add(row.id);
     }
+    if (soloId != null) for (const id of pinned3D) if (id !== soloId) hidden.add(id);
     return hidden;
-  }, [
-    pinned3D,
-    soloId,
-    hiddenIds,
-    hideVerified,
-    verifiedIds,
-    hideOutsideRegion,
-    roiVolumeIds,
-    labelsSummaryRows,
-  ]);
+  }, [pinned3D, soloId, hiddenIds, hideOutsideRegion, roiVolumeIds, labelsSummaryRows]);
 
   const filter = displayFilter(brightness, contrast);
   // Whole-instance filtering has taken over for this plane, so the pixel clip
@@ -6871,13 +7218,15 @@ export default function AnnotationCanvas({
       )}
 
       <div
+        ref={attachMainRow}
         className="canvas-main-row"
         data-swapped={swapped ? "true" : "false"}
         data-mode={surfaceMode}
+        data-dock-layout={canvasGrid.dockLayout}
         style={{
-          gridTemplateColumns: annotateMode
-            ? `${gridLeftW}px ${SIDE_RAIL_W}px minmax(0, 1fr) ${SIDE_RAIL_W}px ${gridRightW}px`
-            : `minmax(0, 1fr) ${SIDE_RAIL_W}px ${gridRightW}px`,
+          gridTemplateColumns: canvasGrid.columns,
+          gridTemplateRows: canvasGrid.rows,
+          gridTemplateAreas: canvasGrid.areas,
         }}
       >
         {annotateMode && (
@@ -6978,6 +7327,9 @@ export default function AnnotationCanvas({
               >
                 <div
                   className="canvas-stage"
+                  onPointerDownCapture={beginPointPick}
+                  onPointerUpCapture={finishPointPick}
+                  onPointerCancelCapture={() => { pointPress.current = null; }}
                   style={
                     stageLayout
                       ? {
@@ -6994,11 +7346,18 @@ export default function AnnotationCanvas({
                     ref={imgRef}
                     onLoad={() => {
                       setPaintedImageKey(openImageKey);
+                      const loaded = imgRef.current;
+                      if (loaded?.naturalWidth && loaded.naturalHeight) {
+                        const w = loaded.naturalWidth;
+                        const h = loaded.naturalHeight;
+                        setImageNatural((prev) => (prev?.w === w && prev.h === h ? prev : { w, h }));
+                      }
                       updateIntensityCanvas();
                       // Preserve pan across slice swaps: capture scroll before
                       // layout may rebuild stage metrics, then restore unless
                       // layout intentionally fit-centered (open / black recovery).
                       const vp = viewportRef.current;
+                      const cameraGeneration = fitScrollGeneration.current;
                       const keepPan =
                         vp &&
                         !needsOpenCenterRef.current &&
@@ -7007,7 +7366,7 @@ export default function AnnotationCanvas({
                           ? { left: vp.scrollLeft, top: vp.scrollTop }
                           : null;
                       layoutStage();
-                      if (vp && keepPan && !justForcedCenterRef.current) {
+                      if (vp && keepPan && !justForcedCenterRef.current && cameraGeneration === fitScrollGeneration.current) {
                         vp.scrollLeft = keepPan.left;
                         vp.scrollTop = keepPan.top;
                       }
@@ -7152,19 +7511,53 @@ export default function AnnotationCanvas({
           className={`side-rail side-rail-right${rightPanelOpen ? "" : " side-rail-collapsed"}`}
           title={
             rightPanelOpen
-              ? "Drag to resize · click to hide 3D / Labels"
+              ? "Drag to resize · click to hide 3D / Labels · double-click to auto-fit to the image"
               : "Click to show 3D / Labels · drag to open"
           }
           onPointerDown={(e) => beginSideRail("right", e)}
+          onDoubleClick={resetRightPanelAuto}
         />
+
+        {canvasGrid.dockLayout === "stacked" && rightPanelOpen && (
+          <div
+            className="dock-split"
+            role="separator"
+            tabIndex={0}
+            aria-orientation="horizontal"
+            aria-label="Resize 3D Labels and Labels list"
+            aria-valuemin={Math.round(DOCK_SPLIT_MIN * 100)}
+            aria-valuemax={Math.round(DOCK_SPLIT_MAX * 100)}
+            aria-valuenow={Math.round(clampDockSplit(dockSplit) * 100)}
+            title="Drag (or ↑/↓, Home/End, Enter) to resize 3D / Labels · double-click to reset"
+            onPointerDown={beginDockSplit}
+            onDoubleClick={() => setDockSplit(DOCK_SPLIT_DEFAULT)}
+            onKeyDown={(e) => {
+              const next = dockSplitForKey(e.key, dockSplit);
+              if (next == null) return;
+              e.preventDefault();
+              e.stopPropagation();
+              setDockSplit(next);
+            }}
+          />
+        )}
 
         <Labels3DPanel
           enabled={firstImagePainted}
           taskId={taskId}
           labelIds={label3DIds}
           refreshKey={labels3DRefreshKey}
+          neighborRevision={api === authedViewerApi ? neighborRevision : undefined}
+          pickedVoxel={pickedPoint?.volume === openImageKey ? pickedPoint.voxel : null}
+          volumeShape={meta.data.shape}
+          onClearPoint={() => setPickedPoint(null)}
           hiddenIds={hidden3DIds}
+          verifiedIds={verifiedIds}
+          hideVerified={hideVerified}
           focusLabelId={soloId}
+          inspectId={inspect3DId}
+          onMergeNeighbor={editable && annotateMode ? (focus, neighbor) => runMergeLabelsNow(focus, neighbor, focus) : undefined}
+          mergeDisabled={status === "saving" || sliceLoading || mergeRunning || splitRunning || wsRunning || deleteRunning || floodRunning || interpRunning || tracking}
+          onClearInspect={() => setInspect3DId(null)}
           swapped={swapped}
           onToggleSwap={toggleSwap}
           fetchMesh={api.fetchLabels3DMesh}
@@ -7175,7 +7568,7 @@ export default function AnnotationCanvas({
             scope={labelsScope}
             onScopeChange={setLabelsScope}
             activeId={activeId}
-            onSetActiveId={setActiveId}
+            onSelectLabel={selectLabel}
             sliceInstances={instances}
             rows={labelsSummaryRows}
             rowsLoading={labelsSummaryLoading}
@@ -7185,10 +7578,10 @@ export default function AnnotationCanvas({
             onToggleSolo={toggleSolo}
             onResetVisibility={resetVisibility}
             pinnedIds={pinned3D}
-            onTogglePinned={togglePinned3D}
+            onTogglePinned={click3D}
+            focus3DId={inspect3DId}
             onPinMany={pinManyTo3D}
             onClearPins={clearPinned3D}
-            onJumpToZ={jumpToZ}
             hideVerified={hideVerified}
             onHideVerifiedChange={setHideVerified}
             hasRegionMask={Boolean(meta.data?.has_region_mask)}
@@ -7196,6 +7589,8 @@ export default function AnnotationCanvas({
             onHideOutsideRegionChange={setHideOutsideRegion}
             regionMemberIds={roiVolumeIds}
             onLifecycleAction={handleLifecycleAction}
+            lifecycleBusy={lifecycleBusy}
+            keepListedVerified={keepListedVerified}
             onRefresh={() => {
               setLabelsSummaryToken((v) => v + 1);
               setRegionMembershipToken((v) => v + 1);

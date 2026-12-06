@@ -37,8 +37,7 @@ describe("layer button and keyboard pan wiring", () => {
   });
 
   it("maps AnnotationCanvas A/D to layers and all arrow keys to pan", () => {
-    expect(annotationSource).toMatch(/e\.key === "a"[\s\S]{0,80}jump\(-1\)/);
-    expect(annotationSource).toMatch(/e\.key === "d"[\s\S]{0,80}jump\(1\)/);
+    expect(annotationSource).toMatch(/const layerStep = sliceStepForKey\(e\);[\s\S]{0,100}jump\(layerStep\)/);
     expect(annotationSource).toMatch(/e\.key === "ArrowLeft"[\s\S]{0,100}panViewport\("left"\)/);
     expect(annotationSource).toMatch(/e\.key === "ArrowRight"[\s\S]{0,100}panViewport\("right"\)/);
     expect(annotationSource).toMatch(/e\.key === "ArrowUp"[\s\S]{0,100}panViewport\("up"\)/);
@@ -46,8 +45,7 @@ describe("layer button and keyboard pan wiring", () => {
   });
 
   it("maps SliceViewer A/D to layers and all arrow keys to pan", () => {
-    expect(sliceViewerSource).toMatch(/e\.key === "a"[\s\S]{0,80}step\(-1\)/);
-    expect(sliceViewerSource).toMatch(/e\.key === "d"[\s\S]{0,80}step\(1\)/);
+    expect(sliceViewerSource).toMatch(/const layerStep = sliceStepForKey\(e\);[\s\S]{0,100}step\(layerStep\)/);
     expect(sliceViewerSource).toMatch(/e\.key === "ArrowLeft"[\s\S]{0,130}panCanvasHorizontally\(viewportRef\.current, -1\)/);
     expect(sliceViewerSource).toMatch(/e\.key === "ArrowRight"[\s\S]{0,130}panCanvasHorizontally\(viewportRef\.current, 1\)/);
     expect(sliceViewerSource).toMatch(/e\.key === "ArrowUp"[\s\S]{0,130}panCanvasVertically\(viewportRef\.current, -1\)/);
