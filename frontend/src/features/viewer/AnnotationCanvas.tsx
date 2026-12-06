@@ -75,6 +75,8 @@ import { planLocalInterpolationAsync } from "./localInterpolate";
 import { displayFilter } from "./displayAdjust";
 import { panCanvasHorizontally, panCanvasVertically } from "./canvasPan";
 import { labelColor, labelColorCss } from "./labelColor";
+import { BoundaryRepairReview, type RepairInput } from "./BoundaryRepairReview";
+import { cropLabels, type RepairBox, type RepairCandidate } from "./boundaryRepair";
 import LabelsPanel, { type LabelsScope } from "./LabelsPanel";
 import Labels3DPanel from "./Labels3DPanel";
 import AnnotateToolChrome from "./annotate/AnnotateToolChrome";
@@ -811,6 +813,9 @@ export default function AnnotationCanvas({
   const [wsSeeds, setWsSeeds] = useState<WsSeed[]>([]);
   const [wsTargetLabel, setWsTargetLabel] = useState<number | null>(null);
   const [wsRunning, setWsRunning] = useState(false);
+  const [repair, setRepair] = useState<(RepairInput & { task: number; axis: Axis; index: number }) | null>(null);
+  const repairDragPlane = useRef<Int32Array | null>(null);
+  useEffect(() => { setRepair(null); repairDragPlane.current = null; }, [taskId, axis, index, activeId, paintTool, editable]);
 
   // Interpolate (signed-distance blend, ADR-006) — the two endpoint slices the
   // active label is already painted on, plus the previewed intermediates. The
@@ -1519,7 +1524,7 @@ export default function AnnotationCanvas({
       }
     }
 
-    if (paintTool === "box_mask" || paintTool === "box_eraser") {
+    if (paintTool === "box_mask" || paintTool === "box_eraser" || paintTool === "repair_boundary") {
       const box = boxDragRef.current;
       if (box) {
         const bx = Math.min(box.x0, box.x1) * sx;
@@ -1585,7 +1590,7 @@ export default function AnnotationCanvas({
       );
       return;
     }
-    if (paintTool === "box_mask" || paintTool === "box_eraser") {
+    if (paintTool === "box_mask" || paintTool === "box_eraser" || paintTool === "repair_boundary") {
       const color = paintTool === "box_mask" ? "#f59e0b" : "#38bdf8";
       drawCrosshairCursor(ctx, cx, cy, cssW, cssH, color, 2.5, 3.5);
       return;
@@ -4285,7 +4290,8 @@ export default function AnnotationCanvas({
         return;
       }
 
-      if (paintTool === "box_mask" || paintTool === "box_eraser") {
+      if (paintTool === "box_mask" || paintTool === "box_eraser" || paintTool === "repair_boundary") {
+        if (paintTool === "repair_boundary") repairDragPlane.current = ids;
         boxDragRef.current = { x0: px, y0: py, x1: px, y1: py };
         drawingRef.current = true;
         (e.target as Element).setPointerCapture(e.pointerId);
@@ -4557,7 +4563,7 @@ export default function AnnotationCanvas({
         scheduleLivePredict();
         return;
       }
-      if (paintTool === "box_mask" || paintTool === "box_eraser") {
+      if (paintTool === "box_mask" || paintTool === "box_eraser" || paintTool === "repair_boundary") {
         if (drawingRef.current && boxDragRef.current && pt) {
           boxDragRef.current = { ...boxDragRef.current, x1: pt[1], y1: pt[0] };
         }
@@ -4607,6 +4613,56 @@ export default function AnnotationCanvas({
     [],
   );
 
+  const previewRepair = (box: RepairBox) => {
+    const ids = idsRef.current;
+    if (!editable || sliceLoading || !ids || repairDragPlane.current !== ids || idsIndexRef.current !== index) return;
+    const w = shapeRef.current[1];
+    const width = box.x1 - box.x0 + 1, height = box.y1 - box.y0 + 1;
+    if (width < 3 || height < 3 || width > 128 || height > 128) {
+      showError("Draw a contact box between 3 and 128 pixels on each side."); return;
+    }
+    const before = cropLabels(ids, w, box);
+    const blocked = new Set([...hiddenIds, ...verifiedIdsRef.current]);
+    if (activeId <= 0 || !before.includes(activeId)) {
+      showError("Draw a box that includes the active label."); return;
+    }
+    if (blocked.has(activeId) || soloId != null) {
+      showError("Select a visible, unverified label and leave solo mode."); return;
+    }
+    const region = roiOnly ? regionMaskBitsRef.current : null;
+    if (roiOnly && (!region || region.url !== regionMaskUrl || region.mask.length !== ids.length)) {
+      showError("Wait for the region mask before repairing."); return;
+    }
+    const allowed = new Uint8Array(before.length);
+    for (let i = 0; i < allowed.length; i++) {
+      allowed[i] = region ? region.mask[(box.y0 + Math.floor(i / width)) * w + box.x0 + i % width] : 1;
+    }
+    setRepair({ task: taskId, axis, index, box, active: activeId, blocked, before, allowed });
+  };
+
+  const applyRepair = (candidate: RepairCandidate) => {
+    if (!repair) return;
+    const { box, active, before } = repair;
+    const ids = idsRef.current;
+    const w = shapeRef.current[1];
+    const width = box.x1 - box.x0 + 1;
+    const at = (i: number) => (box.y0 + Math.floor(i / width)) * w + box.x0 + i % width;
+    const roi = regionMaskBitsRef.current;
+    if (!editable || !ids || sliceLoading || saveInFlightRef.current || idsIndexRef.current !== index ||
+        repair.task !== taskId || repair.axis !== axis || repair.index !== index || active !== activeId ||
+        [active, candidate.from, candidate.to].some(id => verifiedIdsRef.current.has(id) || hiddenIds.has(id)) || soloId != null ||
+        before.some((v, i) => ids[at(i)] !== v) || candidate.pixels.some(i => roiOnly &&
+          (!roi || roi.url !== regionMaskUrl || !roi.mask[at(i)]))) {
+      setRepair(null); showError("The plane or edit permissions changed. Preview the repair again."); return;
+    }
+    if (historyRef.current.withChange(ids, () => {
+      for (const i of candidate.pixels) ids[at(i)] = candidate.to;
+    })) {
+      renderOverlay(); refreshInstances(); syncHistoryCounts(); markDirty();
+    }
+    setRepair(null);
+  };
+
   const onPointerUp = useCallback(() => {
     if (draggingPointIdxRef.current != null) {
       // Drag ends — re-predict once more, non-live, so the settled position
@@ -4615,7 +4671,7 @@ export default function AnnotationCanvas({
       runPredictPoints();
       return;
     }
-    if (paintTool === "box_mask" || paintTool === "box_eraser") {
+    if (paintTool === "box_mask" || paintTool === "box_eraser" || paintTool === "repair_boundary") {
       const box = boxDragRef.current;
       drawingRef.current = false;
       if (!box) return;
@@ -4624,7 +4680,11 @@ export default function AnnotationCanvas({
       const y0 = Math.min(box.y0, box.y1);
       const y1 = Math.max(box.y0, box.y1);
       const hasArea = x1 > x0 && y1 > y0;
-      if (paintTool === "box_eraser") {
+      if (paintTool === "repair_boundary") {
+        boxDragRef.current = null;
+        renderOverlay();
+        if (hasArea) previewRepair({ x0, x1, y0, y1 });
+      } else if (paintTool === "box_eraser") {
         boxDragRef.current = null;
         if (hasArea) applyBoxErase(y0, y1, x0, x1);
         else renderOverlay();
@@ -4637,7 +4697,7 @@ export default function AnnotationCanvas({
     }
     if (!drawingRef.current) return;
     finishOpenStroke();
-  }, [paintTool, applyBoxErase, runPredictBox, renderOverlay, markDirty, runPredictPoints, finishOpenStroke]);
+  }, [paintTool, previewRepair, applyBoxErase, runPredictBox, renderOverlay, markDirty, runPredictPoints, finishOpenStroke]);
 
   const onPointerCancel = useCallback(() => {
     finishOpenStroke();
@@ -6587,6 +6647,8 @@ export default function AnnotationCanvas({
 
   return (
     <div className="canvas-root">
+      {repair && repair.task === taskId && repair.axis === axis && repair.index === index && editable &&
+        paintTool === "repair_boundary" && <BoundaryRepairReview input={repair} onClose={() => setRepair(null)} onApply={applyRepair} />}
       {shareStage && (
         <div className="share-modal-backdrop" onClick={closeShareModal}>
           <div

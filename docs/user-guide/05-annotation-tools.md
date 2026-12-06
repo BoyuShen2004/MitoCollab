@@ -134,3 +134,16 @@ Tool previews and pending pixels are not a backup. Save before navigation,
 submission, long model runs, or closing the browser.
 
 [User guide](../user-guide.md) · Previous: [Viewer](04-viewer.md) · Next: [Region and assisted tools](06-assisted-and-track.md)
+
+### Correct a small contact between two labels
+
+Select the mitochondrion that should receive the misplaced pixels, choose **Repair boundary**, and drag a small box
+around the misplaced pixels. Include some of both labels. The box can be up
+to 128 × 128 pixels. Both labels must be visible and unverified. If a third
+label is included, draw a tighter box.
+
+Compare **EM**, **Before**, and **Proposed**. The tool combines local EM
+contrast with the labels on adjacent slices. Only the displayed slice can
+change. Background, the box rim and pixels outside an enabled region mask
+are preserved. Click **Apply to draft** to accept, or **Cancel** to discard.
+The change is one Undo step and follows the usual Save workflow.

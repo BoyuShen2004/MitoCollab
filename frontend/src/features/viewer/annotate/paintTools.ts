@@ -3,6 +3,7 @@ export type PaintTool =
   | "select"
   | "brush"
   | "eraser"
+  | "repair_boundary"
   | "box_eraser"
   | "point_mask"
   | "box_mask"
@@ -26,6 +27,7 @@ export const CONTEXT_MENU_TOOLS: readonly [PaintTool, string][] = [
   ["point_mask", "Point Mask"],
   ["boundary", "Boundary"],
   ["seeds", "Seeds"],
+  ["repair_boundary", "Repair boundary"],
   ["interpolate", "Interpolate"],
   ["flood_fill", "Flood fill"],
   ["split_3d", "Split"],
@@ -41,7 +43,7 @@ export const CONTEXT_MENU_TOOLS: readonly [PaintTool, string][] = [
  *   Brush       | Erase          <- paint pair
  *   Box Mask    | Box Erase      <- box pair
  *   Point Mask  | Boundary       <- AI point pair
- *   Seeds       |
+ *   Seeds       | Repair boundary
  *   Interpolate | Flood fill     <- bulk fill pair
  *   Split       | Merge          <- topology pair
  *   Delete      |
@@ -60,7 +62,7 @@ export const CONTEXT_MENU_LAYOUT: readonly (PaintTool | null)[] = [
   "point_mask",
   "boundary",
   "seeds",
-  null,
+  "repair_boundary",
   "interpolate",
   "flood_fill",
   "split_3d",
@@ -81,6 +83,7 @@ export const CUSTOM_OVERLAY_CURSOR_TOOLS: readonly PaintTool[] = [
 
 /** Native CSS crosshair on the canvas (Split-style). */
 export const CROSSHAIR_CURSOR_TOOLS: readonly PaintTool[] = [
+  "repair_boundary",
   "seeds",
   "interpolate",
   "flood_fill",

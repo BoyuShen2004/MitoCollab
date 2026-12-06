@@ -277,6 +277,11 @@ export default function AnnotateToolChrome({
               Flood fill
             </button>
           )}
+          <button className={paintTool === "repair_boundary" ? "" : "secondary"}
+            aria-pressed={paintTool === "repair_boundary"} onClick={() => onPaintTool("repair_boundary")}
+            title="Box a small boundary error involving the active label on this slice">
+            Repair boundary
+          </button>
           <button
             className={paintTool === "split_3d" ? "" : "secondary"}
             aria-pressed={paintTool === "split_3d"}
@@ -424,6 +429,7 @@ export default function AnnotateToolChrome({
             </button>
           </>
         )}
+        {paintTool === "repair_boundary" && <span>Box the error near the active label. Compare the suggested label shapes.</span>}
         {paintTool === "box_mask" && (
           <>
             <button onClick={onCommitAiPreview} disabled={!hasAiPreview}>
