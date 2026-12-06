@@ -2449,6 +2449,21 @@ export default function AnnotationCanvas({
     renderOverlay();
   }, [renderOverlay]);
 
+  // The stage gets its on-screen size from `layoutStage`, which can land
+  // after the first layer's labels: a draw before that has no area and is
+  // skipped. Repaint whenever the layout changes. Re-blitting the cached
+  // labels is enough (and cheap during a panel drag); without a cache, fall
+  // back to a full draw.
+  useEffect(() => {
+    if (!stageLayout) return;
+    if (!blitCachedLabels()) {
+      renderOverlay();
+      return;
+    }
+    paintToolCursor();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stageLayout]);
+
   const markDirty = useCallback(() => {
     dirtyRef.current = true;
     currentSliceDirtyRef.current = true;
