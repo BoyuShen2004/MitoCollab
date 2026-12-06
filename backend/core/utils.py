@@ -16,15 +16,18 @@ logger = logging.getLogger(__name__)
 # Header reads are cheap (7-80ms) but not free, and the same file's shape /
 # voxel size is asked for repeatedly — per volume row on a detail page, and on
 # every 3D mesh request for a volume whose size isn't recorded in the database.
-# Keyed by (path, mtime) so replacing a file is picked up without any explicit
-# invalidation.
+# Keyed by path, inode, size and nanosecond mtime, so a replaced file is picked
+# up without explicit invalidation even when the copy kept the old mtime
+# (``cp -p``, ``rsync -t``). A rewrite in place within one clock tick that
+# keeps the size is still invisible to stat: call ``clear_header_cache``.
 _MAX_HEADER_CACHE = 256
 _header_cache: "OrderedDict[tuple, object]" = OrderedDict()
 
 
 def _header_cached(kind: str, path: Path, compute):
     try:
-        key = (kind, str(path), path.stat().st_mtime)
+        st = path.stat()
+        key = (kind, str(path), st.st_ino, st.st_size, st.st_mtime_ns)
     except OSError:
         return compute()
     if key in _header_cache:
