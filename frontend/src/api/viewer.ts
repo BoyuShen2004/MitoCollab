@@ -284,6 +284,9 @@ export const putLabelIds = (
   origin: "manual" | "ai" = "manual",
   roiOnly = false,
   expectedRevision = "",
+  /** Brand-new ids on this plane that a tool made: they register as Proposed
+   * with this origin instead of as hand-drawn Edited labels. */
+  newLabelOrigins?: Record<number, "ai" | "tracking" | "split" | "watershed">,
 ) =>
   api.put<LabelState>(`/tasks/${taskId}/label-ids/`, {
     axis,
@@ -293,6 +296,7 @@ export const putLabelIds = (
     origin,
     roi_only: roiOnly,
     expected_revision: expectedRevision,
+    ...(newLabelOrigins ? { new_label_origins: newLabelOrigins } : {}),
   });
 
 /** Decode row-major RLE runs into a flat Int32Array of instance ids. */

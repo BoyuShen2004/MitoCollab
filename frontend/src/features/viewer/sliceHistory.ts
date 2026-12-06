@@ -48,8 +48,8 @@ export type CompoundSliceEdit = {
 };
 
 export type UndoResult =
-  | { kind: "slice"; raster: Int32Array }
-  | { kind: "compound"; slices: CompoundSliceEdit[] };
+  | { kind: "slice"; raster: Int32Array; clock: number }
+  | { kind: "compound"; slices: CompoundSliceEdit[]; clock: number };
 
 export class SliceHistory {
   private undoStack: Int32Array[] = [];
@@ -69,6 +69,12 @@ export class SliceHistory {
 
   get redoCount() {
     return this.redoStack.length + this.compoundRedo.length;
+  }
+
+  /** Clock of the most recently recorded step (0 before any). Each recorded
+   * edit gets a new value; Undo/Redo hand it back in their result. */
+  get lastClock() {
+    return this.clock;
   }
 
   clearAll() {
@@ -183,7 +189,7 @@ export class SliceHistory {
     if (compoundClock > sliceClock) {
       const entry = this.compoundUndo.pop()!;
       this.compoundRedo.push(entry);
-      return { kind: "compound", slices: entry.slices };
+      return { kind: "compound", slices: entry.slices, clock: entry.clock };
     }
 
     const prev = this.undoStack.pop();
@@ -192,7 +198,7 @@ export class SliceHistory {
     this.redoStack.push(current.slice());
     this.redoClocks.push(clock);
     this.trimStack(this.redoStack, this.redoClocks, current.byteLength);
-    return { kind: "slice", raster: prev };
+    return { kind: "slice", raster: prev, clock };
   }
 
   redo(current: Int32Array): UndoResult | null {
@@ -206,7 +212,7 @@ export class SliceHistory {
     if (compoundClock > sliceClock) {
       const entry = this.compoundRedo.pop()!;
       this.compoundUndo.push(entry);
-      return { kind: "compound", slices: entry.slices };
+      return { kind: "compound", slices: entry.slices, clock: entry.clock };
     }
 
     const next = this.redoStack.pop();
@@ -215,7 +221,7 @@ export class SliceHistory {
     this.undoStack.push(current.slice());
     this.undoClocks.push(clock);
     this.trimStack(this.undoStack, this.undoClocks, current.byteLength);
-    return { kind: "slice", raster: next };
+    return { kind: "slice", raster: next, clock };
   }
 
   private pushUndo(snapshot: Int32Array) {

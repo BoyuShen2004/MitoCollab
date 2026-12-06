@@ -61,6 +61,7 @@ import {
 } from "./regionOverlap";
 import { OutsideRegionEditStore } from "./outsideRegionEdits";
 import { applyProtectedLabelPlanDelta, protectLabelIds } from "./labelProtection";
+import { LabelOriginLedger, originsPresentIn, type ToolLabelOrigin } from "./labelOriginLedger";
 import {
   brushRadius,
   loadBrushCursorStyle,
@@ -995,7 +996,12 @@ export default function AnnotationCanvas({
   const commitTrackingProposalRef = useRef<() => Promise<boolean>>(() => Promise.resolve(false));
   /** The parents a *local* (plan-based) propagation is waiting on review for,
    * plus the compound Reject restores. Cleared by Confirm and Reject alike. */
-  const trackPreviewUndoRef = useRef<{ parentIds: number[]; edits: CompoundSliceEdit[] } | null>(null);
+  const trackPreviewUndoRef = useRef<{
+    parentIds: number[];
+    edits: CompoundSliceEdit[];
+    /** Ids the propagation created, so Reject can drop their tool origin. */
+    trackedIds?: number[];
+  } | null>(null);
   const trackPromptFinalizeWhenReadyRef = useRef(false);
   const trackPromptDrawingRef = useRef(false);
   const trackPromptLastRef = useRef<[number, number] | null>(null);
@@ -1082,6 +1088,24 @@ export default function AnnotationCanvas({
   // Stack containers are copied on stash/restore so a pop on one slice cannot
   // empty another slice's parked history.
   const historyRef = useRef(new SliceHistory());
+  // Which tool made each new id still only in the pending buffer, so Save can
+  // register it as Proposed (see labelOriginLedger.ts).
+  const labelOriginsRef = useRef(new LabelOriginLedger());
+  // Ids this tab has saved with a tool origin; they are no longer new.
+  const serverSavedIdsRef = useRef(new Set<number>());
+  /** Is `id` unknown to the server? Only such ids may carry a tool origin:
+   * a tool extending a label that is already saved is an ordinary edit. */
+  const isNewToServer = useCallback((id: number) => {
+    if (id <= 0 || serverSavedIdsRef.current.has(id)) return false;
+    const rows = labelsSummaryRowsRef.current;
+    if (rows.some((row) => row.id === id)) return false;
+    // Before the summary arrives, only ids past the server's max are new.
+    if (rows.length === 0) {
+      const next = labelState.data?.next_label_id;
+      return next != null && id >= next;
+    }
+    return true;
+  }, [labelState.data]);
   /** The compound most recently written by `applyPendingToolPlan` — Track's
    * Reject restores its `before` planes. */
   const lastAppliedPlanRef = useRef<CompoundSliceEdit[] | null>(null);
@@ -1634,6 +1658,8 @@ export default function AnnotationCanvas({
 
   const clearAllHistory = useCallback(() => {
     historyRef.current.clearAll();
+    // History clocks restart; keep the origins of what is still pending.
+    labelOriginsRef.current.collapse();
   }, []);
 
   const stashCurrentSlice = useCallback(() => {
@@ -2142,6 +2168,7 @@ export default function AnnotationCanvas({
           // first; clearing all entries here is the final guard against a
           // pre-operation plane being saved over the server result later.
           pendingSlicesRef.current.clear();
+          labelOriginsRef.current.clear();
           // The outside-region records describe pending pixels; those are gone.
           outsideEditsRef.current.clear();
           dirtyRef.current = false;
@@ -2518,6 +2545,11 @@ export default function AnnotationCanvas({
         let rejectedSliceIndex: number | null = null;
         try {
           let nextId = nextIdRef.current;
+          // Tool-made ids the server has not seen; each plane sends the ones on it.
+          const toolOrigins = new Map(
+            [...labelOriginsRef.current.active()].filter(([id]) => isNewToServer(id)),
+          );
+          const sentOriginIds = new Set<number>();
           for (const snapshot of snapshots) {
             rejectedSliceIndex = snapshot.index;
             // Write what the annotator was shown: with Region only off and
@@ -2531,6 +2563,7 @@ export default function AnnotationCanvas({
               }) ?? snapshot.ids;
             const preservePlannedOutside = roiPlanSaveSlicesRef.current.has(snapshot.index);
             const runs = encodeRuns(committed as unknown as Uint32Array);
+            const planeOrigins = originsPresentIn(toolOrigins, committed);
             const res = await putLabelIds(
               taskId,
               saveAxis,
@@ -2540,7 +2573,9 @@ export default function AnnotationCanvas({
               origin,
               roiOnlyRef.current && !preservePlannedOutside,
               workingLabelRevisionRef.current,
+              planeOrigins,
             );
+            for (const id of Object.keys(planeOrigins ?? {})) sentOriginIds.add(Number(id));
             if (res.revision) workingLabelRevisionRef.current = res.revision;
             if (
               pendingSlicesRef.current.acknowledge(
@@ -2563,6 +2598,13 @@ export default function AnnotationCanvas({
 
           nextIdRef.current = Math.max(nextIdRef.current, nextId);
           const remaining = syncDirtyFromPending();
+          if (remaining === 0) {
+            // Everything is on disk: these ids are the server's now. While
+            // planes remain pending, keep sending the origin so the rest of a
+            // multi-plane tool result stays Proposed.
+            for (const id of sentOriginIds) serverSavedIdsRef.current.add(id);
+            labelOriginsRef.current.forget(sentOriginIds);
+          }
           // Display a confirmed working-draft save independently of task review state.
           setStatus(remaining > 0 ? "dirty" : "saved");
           refreshInstances();
@@ -2659,6 +2701,7 @@ export default function AnnotationCanvas({
       recoverPendingAfterConflict,
       recoverPendingAfterVerifiedLock,
       syncDirtyFromPending,
+      isNewToServer,
     ],
   );
 
@@ -2952,6 +2995,7 @@ export default function AnnotationCanvas({
       // Pending edits and undo history *are* index-keyed, and an index means
       // a different plane now, so those are what has to go.
       pendingSlicesRef.current.clear();
+      labelOriginsRef.current.clear();
       // Same reasoning: a plane index means a different plane on the new axis,
       // so its sparse overwrite baselines cannot follow the axis switch.
       outsideEditsRef.current.clear();
@@ -3438,6 +3482,9 @@ export default function AnnotationCanvas({
       setAiPointCount(0);
       renderOverlay();
       if (!changed) return;
+      if (isNewToServer(activeId)) {
+        labelOriginsRef.current.record(historyRef.current.lastClock, [[activeId, "ai"]]);
+      }
       if (before && idsIndexRef.current != null) {
         recordOutsideChanges(idsIndexRef.current, before, ids);
       }
@@ -3448,7 +3495,7 @@ export default function AnnotationCanvas({
     } finally {
       committingAiRef.current = false;
     }
-  }, [activeId, recordOutsideChanges, renderOverlay, refreshInstances, syncHistoryCounts, markDirty, rememberCommittedLabel]);
+  }, [activeId, isNewToServer, recordOutsideChanges, renderOverlay, refreshInstances, syncHistoryCounts, markDirty, rememberCommittedLabel]);
 
   useEffect(() => {
     if (
@@ -3929,7 +3976,12 @@ export default function AnnotationCanvas({
   const applyPendingToolPlan = useCallback(async (
     plannedAxis: Axis,
     slices: PlannedLabelSlice[],
-    options: { preserveOutsideRoi?: boolean; requireBefore?: boolean } = {},
+    options: {
+      preserveOutsideRoi?: boolean;
+      requireBefore?: boolean;
+      /** New ids this plan creates and the tool that made them. */
+      origins?: [number, ToolLabelOrigin][];
+    } = {},
   ): Promise<boolean> => {
     if (plannedAxis !== axisRef.current || idsIndexRef.current !== indexRef.current) return false;
     const liveIndex = idsIndexRef.current;
@@ -3990,13 +4042,19 @@ export default function AnnotationCanvas({
       if (sliceOffset % 2 === 1) await yieldToMainThread();
     }
     if (!historyRef.current.recordCompound(compound)) return false;
+    if (options.origins?.length) {
+      labelOriginsRef.current.record(
+        historyRef.current.lastClock,
+        options.origins.filter(([id]) => isNewToServer(id)),
+      );
+    }
     // What was applied, kept so Track's Reject can restore it exactly. The
     // plan is only in the pending buffer (never on disk), so undoing it is a
     // client-side operation, not a server snapshot restore.
     lastAppliedPlanRef.current = compound;
     writeCompoundEdits(compound, liveIndex, maxLabel);
     return true;
-  }, [labelRunsFor, sliceRegionUrl, writeCompoundEdits]);
+  }, [isNewToServer, labelRunsFor, sliceRegionUrl, writeCompoundEdits]);
 
   const runSplitComponentsNow = useCallback(
     async (labelOverride?: number) => {
@@ -4010,6 +4068,7 @@ export default function AnnotationCanvas({
         await applyPendingToolPlan(result.axis, result.slices, {
           preserveOutsideRoi: true,
           requireBefore: true,
+          origins: (result.new_label_ids ?? []).map((id) => [id, "split"]),
         });
       } catch (e) {
         showError(e instanceof Error ? e.message : "Split failed");
@@ -4608,6 +4667,7 @@ export default function AnnotationCanvas({
       syncHistoryCounts();
       return;
     }
+    labelOriginsRef.current.undo(prev.clock);
     applyHistoryResult(prev, "undo");
   }, [status, applyHistoryResult, syncHistoryCounts]);
 
@@ -4624,6 +4684,7 @@ export default function AnnotationCanvas({
       syncHistoryCounts();
       return;
     }
+    labelOriginsRef.current.redo(next.clock);
     applyHistoryResult(next, "redo");
   }, [status, applyHistoryResult, syncHistoryCounts]);
 
@@ -4680,6 +4741,7 @@ export default function AnnotationCanvas({
       // Order matters: drop local state *before* reloading, so nothing can
       // re-stash a pending plane over the freshly restored mask.
       pendingSlicesRef.current.clear();
+      labelOriginsRef.current.clear();
       outsideEditsRef.current.clear();
       clearAllHistory();
       historyRef.current.clearAll();
@@ -4752,6 +4814,7 @@ export default function AnnotationCanvas({
       if (!(await applyPendingToolPlan(result.axis, result.slices, {
         preserveOutsideRoi: true,
         requireBefore: true,
+        origins: (result.new_label_ids ?? []).map((id) => [id, "watershed"]),
       }))) return;
       setWsSeeds([]);
       setWsTargetLabel(null);
@@ -4933,7 +4996,12 @@ export default function AnnotationCanvas({
         trackOverwriteMode,
       );
       lastAppliedPlanRef.current = null;
-      if (!(await applyPendingToolPlan(result.axis, result.slices))) {
+      const trackedIds = [...new Set(
+        (result.results ?? []).flatMap((item) => [item.final_id, ...(item.branch_ids ?? [])]),
+      )];
+      if (!(await applyPendingToolPlan(result.axis, result.slices, {
+        origins: trackedIds.map((id) => [id, "tracking"]),
+      }))) {
         throw new Error("Track result became stale before it could be applied.");
       }
       // The batch endpoint *plans* — it returns planes for the pending buffer
@@ -4945,6 +5013,7 @@ export default function AnnotationCanvas({
       trackPreviewUndoRef.current = {
         parentIds,
         edits: lastAppliedPlanRef.current ?? [],
+        trackedIds,
       };
       setTrackingPrompts((items) => items.map((item) =>
         parentIds.includes(item.parent_id) ? { ...item, status: "pending" } : item
@@ -5247,6 +5316,10 @@ export default function AnnotationCanvas({
       let maxLabel = 0;
       for (const edit of inverse) for (const value of edit.after) if (value > maxLabel) maxLabel = value;
       if (historyRef.current.recordCompound(inverse)) {
+        // Rejected ids are gone; undoing the Reject brings their origin back.
+        labelOriginsRef.current.record(
+          historyRef.current.lastClock, [], preview.trackedIds ?? [],
+        );
         writeCompoundEdits(inverse, idsIndexRef.current, maxLabel);
       }
     }

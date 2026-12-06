@@ -59,6 +59,7 @@ from .services import (
     get_labels_summary,
     hard_case_object_check,
     label_fingerprint,
+    parse_new_label_origins,
     get_region_label_ids,
     reset_working_labels_to_registered,
     get_visualization_state,
@@ -1400,6 +1401,14 @@ class TaskLabelIdsView(APIView):
             runs = request.data["runs"]
         except (TypeError, ValueError, KeyError):
             return Response({"detail": "axis, index, shape and runs are required."}, status=400)
+        # Optional {id: "ai"|"tracking"|"split"|"watershed"}: which tool made
+        # the brand-new ids in this plane, so they register as Proposed.
+        try:
+            new_label_origins = parse_new_label_origins(
+                request.data.get("new_label_origins")
+            )
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=400)
         try:
             max_id = set_label_slice_ids(
                 task.volume,
@@ -1410,6 +1419,7 @@ class TaskLabelIdsView(APIView):
                 origin=origin,
                 roi_only=request_roi_only(request.data.get("roi_only")),
                 expected_revision=str(request.data.get("expected_revision") or ""),
+                new_label_origins=new_label_origins,
             )
         except (LabelWriteConflict, VerifiedLabelConflict) as exc:
             reason = (

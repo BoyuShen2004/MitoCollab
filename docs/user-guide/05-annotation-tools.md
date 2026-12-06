@@ -97,12 +97,16 @@ Each label is in one of three states:
 
 | State | Meaning | How a label gets there |
 | --- | --- | --- |
-| Proposed | Created by an automatic step and **not yet checked** by a person. It is already saved in the working label; it is not a preview waiting to be accepted. | New ids from **Split** and **watershed**, a new id from **Track**, and labels in an imported initial label that the app has no record for |
-| Edited | A person has drawn or changed it | Painting or erasing, and the label that Split or watershed acted on |
+| Proposed | Created by an automatic step and **not yet checked** by a person. It is already saved in the working label; it is not a preview waiting to be accepted. | A new id from an accepted **SAM2** mask (origin `ai`), new ids from **Split** and **watershed**, a new id from a confirmed **Track**, and labels in an imported initial label that the app has no record for |
+| Edited | A person has drawn or changed it | Painting or erasing a new id, any later change to a saved label, and the label that Split or watershed acted on |
 | Verified | A person has checked it and locked it | **Verify** |
 
-An accepted SAM2 mask is saved with the ordinary **Save**, like a brush stroke,
-so a new id made from it starts as **Edited**, not Proposed.
+Tool results reach the server on **Save**, together with which tool made each
+new id. A tool result that you touch up with the brush before saving stays
+Proposed: it still needs a Verify. A tool that only extends a label that is
+already saved does not make it Proposed; that label becomes Edited, like any
+other change. Undoing a tool step, or rejecting a Track preview, also drops its
+origin, so an id you later reuse by hand is saved as Edited.
 
 **Submit does not require labels to be verified.** Verification is the
 annotator's own bookkeeping; the manager decides on the submission.

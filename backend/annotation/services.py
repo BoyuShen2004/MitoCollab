@@ -2795,10 +2795,48 @@ def get_label_slice_ids_readonly(volume, axis: str, index: int) -> dict:
     return {"shape": list(slice_array.shape), "runs": encode_label_rle(slice_array)}
 
 
+# Which tools may register a brand-new id as Proposed through an ordinary
+# label-ids PUT (``new_label_origins``). Manual is deliberately absent: a new id
+# with no tool origin is a hand-drawn one and starts EDITED.
+TOOL_LABEL_ORIGINS = ("ai", "tracking", "split", "watershed")
+
+
+def parse_new_label_origins(raw) -> dict:
+    """Validate a ``new_label_origins`` request field into ``{id: LabelOrigin}``.
+
+    ``None``/missing means none. Anything malformed raises ``ValueError`` (the
+    API renders 400) rather than being dropped: an origin the client believes
+    it sent but the server ignored would silently file a tool's output as a
+    hand-drawn object.
+    """
+    from .cellable_port.label_state import LabelOrigin
+
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("new_label_origins must be an object of {label_id: origin}.")
+    parsed = {}
+    for key, value in raw.items():
+        try:
+            label_id = int(key)
+        except (TypeError, ValueError):
+            raise ValueError(f"new_label_origins: {key!r} is not a label id.") from None
+        if label_id <= 0 or str(label_id) != str(key).strip():
+            raise ValueError(f"new_label_origins: {key!r} is not a positive label id.")
+        if value not in TOOL_LABEL_ORIGINS:
+            raise ValueError(
+                f"new_label_origins: unknown origin {value!r} for label {label_id} "
+                f"(expected one of {', '.join(TOOL_LABEL_ORIGINS)})."
+            )
+        parsed[label_id] = LabelOrigin(value)
+    return parsed
+
+
 @_serialized_volume_write
 def set_label_slice_ids(
     volume, axis: str, index: int, shape, runs, *, origin: str = "manual",
     roi_only: bool = False, expected_revision: str = "",
+    new_label_origins: dict | None = None,
 ) -> int:
     """Write one label slice's raw instance ids (from the editor) and persist.
 
@@ -2825,6 +2863,16 @@ def set_label_slice_ids(
     that already has tracked state is marked EDITED on further changes,
     regardless of ``origin``. VERIFIED is the exception: its geometry is
     locked and this write is rejected until the user explicitly Unverifies.
+
+    ``new_label_origins`` (``{id: LabelOrigin}``, see
+    :func:`parse_new_label_origins`) names the tool behind brand-new ids that
+    arrive as ordinary pending planes — SAM (``ai``), Track, Split, seeded
+    watershed. Such an id starts PROPOSED with that origin. Because a tool
+    result spans many planes and Save writes them one request at a time, an id
+    that is already PROPOSED with the *same* origin stays PROPOSED when this
+    request names it again; without the origin (a later hand edit) it becomes
+    EDITED as usual. An id that was already on this plane before the write is
+    never treated as new.
     """
     import numpy as np
 
@@ -2908,11 +2956,31 @@ def set_label_slice_ids(
     if changed.any():
         touched_ids = (set(np.unique(old_sl[changed]).tolist()) | set(np.unique(sl[changed]).tolist())) - {0}
         if touched_ids:
+            from .cellable_port.label_state import LabelState
+
             store, meta_path = _load_label_metadata_store(volume)
             ai_origin = LabelOrigin.AI if origin == "ai" else LabelOrigin.MANUAL
+            tool_origins = new_label_origins or {}
             for label_id in touched_ids:
+                tool = tool_origins.get(int(label_id))
                 if str(label_id) in store:
+                    meta = store.get(label_id)
+                    if (
+                        tool is not None
+                        and meta.state == LabelState.PROPOSED
+                        and meta.origin == tool
+                    ):
+                        continue  # another plane of the same tool result
                     store.mark_edited(label_id, default_origin=ai_origin)
+                elif tool is not None and not np.any(old_sl == label_id):
+                    snapshot = {}
+                    if tool == LabelOrigin.AI:
+                        snapshot = {
+                            "snapshot_z": int(index) if axis == "z" else None,
+                            "snapshot_shape": tuple(shape),
+                            "snapshot_rle": encode_label_rle((sl == label_id).astype(np.int32)),
+                        }
+                    store.create_proposed(label_id, tool, **snapshot)
                 elif origin == "ai":
                     footprint = (sl == label_id).astype(np.int32)
                     store.create_proposed(
