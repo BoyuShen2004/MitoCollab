@@ -7,17 +7,17 @@ profiles, tests, security guidance, third-party notices, and the documentation
 portal. It is **not yet legally or scientifically ready for public release**
 solely by virtue of this reorganization.
 
-The root `LICENSE` currently says “No License Granted.” The owner must choose
-and approve a distribution license before describing the first-party software
-as open source or granting reuse rights. Do not change that decision implicitly.
+The first-party software is licensed under GPL-3.0-or-later (root `LICENSE`;
+copyright Boyu Shen and the mitoCollab contributors). Cellable-derived modules
+are the research group's own GPLv3 work.
 
 ## Required before a software release
 
-- [ ] Select and review the first-party license.
+- [x] Select and review the first-party license (GPL-3.0-or-later, 2026-12-06).
 - [ ] Confirm third-party notices and vendored model hashes/licenses.
-- [ ] Audit the provenance and redistribution terms of the Cellable-derived
+- [x] Audit the provenance and redistribution terms of the Cellable-derived
       modules under `backend/annotation/cellable_port/`, each marked by a
-      one-line provenance note.
+      one-line provenance note (the research group's own work, GPLv3).
 - [ ] Create a clean release branch/commit with no runtime data or secrets.
 - [ ] Set one consistent semantic version across changelog, frontend package,
       image tags, service assets, and release notes.

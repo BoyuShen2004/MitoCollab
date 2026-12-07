@@ -64,5 +64,8 @@ headers and test forged roles, revocation and both scopes. See
 - Record new copied or vendored code in `THIRD_PARTY_NOTICES.md` and
   `docs/attribution.md` before committing it.
 
-The repository currently grants no license for first-party code. Review
-`LICENSE` before copying, distributing, or submitting material.
+mitoCollab is licensed under the GNU General Public License, version 3 or (at
+your option) any later version (GPL-3.0-or-later); see `LICENSE`. By submitting
+a contribution you agree that it is licensed under the same terms. Only submit
+material you have the right to license this way, and record third-party code as
+described above.

@@ -132,7 +132,16 @@ configuration files are separate.
 For contribution checks and test commands, start with
 [Development](docs/development.md) and [Product invariants](docs/product-invariants.md).
 
-> **License status:** the repository is publicly structured and contributor
-> friendly, but its current `LICENSE` grants no permission for first-party code.
-> Choose an OSI-approved license before describing or distributing it as open
-> source.
+## License
+
+Copyright (C) 2026 Boyu Shen and the mitoCollab contributors.
+
+mitoCollab is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full terms.
+
+Third-party components keep their own licenses; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

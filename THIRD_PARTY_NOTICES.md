@@ -9,9 +9,9 @@ results below describe those checks, not a fresh audit of every dependency.
 The concise companion register is
 [`docs/attribution.md`](docs/attribution.md).
 
-The project remains under license review; see [LICENSE](LICENSE) for its
-current distribution policy. Third-party components retain their own licenses
-and rights. This file does not grant an exception to those terms.
+mitoCollab itself is licensed under GPL-3.0-or-later; see [LICENSE](LICENSE).
+Third-party components retain their own licenses and rights. This file does
+not grant an exception to those terms.
 
 ---
 
@@ -63,7 +63,7 @@ runtime wheels (NVIDIA proprietary terms), and the notices embedded in the
 SciPy binary wheel (including GCC Runtime Library Exception and libquadmath).
 Those original notices must remain available with any redistributed runtime.
 
-### Measurement dependencies — pending license review
+### Measurement dependencies (GPL/LGPL)
 
 Recorded 2026-10-01: `kimimaro`
 (GPL-3.0-or-later) for TEASAR skeletonization in
@@ -71,9 +71,10 @@ Recorded 2026-10-01: `kimimaro`
 (GPL-3.0-or-later) and `connected-components-3d`, `edt`, `fill-voids`,
 `xs3d` (LGPL-3.0-or-later) and `fastremap` (LGPL-3.0). Its other new
 transitive dependencies are BSD or MIT. kimimaro is imported lazily, only
-when a measurement runs; lazy importing does not resolve the licensing
-requirements of distributing the integrated software. Licenses were read from
-installed package metadata; this record is not a legal compliance finding.
+when a measurement runs. These licenses are compatible with mitoCollab's own
+GPL-3.0-or-later license; their notices must remain available with any
+redistributed runtime. Licenses were read from installed package metadata;
+this record is not a legal compliance finding.
 
 Recorded 2026-11-08: `tensorstore` (Apache-2.0) to read Neuroglancer
 precomputed volumes in `backend/annotation/volume_measure.py`
@@ -82,14 +83,13 @@ precomputed volumes in `backend/annotation/volume_measure.py`
 Licenses were read from installed package metadata; this record is not a legal
 compliance finding.
 
-## 3. Ported code with unresolved provenance review
+## 3. Ported code from Cellable
 
 Several modules in `backend/annotation/cellable_port/` were ported from the
-Cellable desktop annotator. Their source notes identify the originating
-functions, but the upstream license and redistribution terms remain to be
-verified. See [the attribution register](docs/attribution.md#cellable-provenance).
+Cellable desktop annotator, earlier work of the same research group, which is
+licensed under GPLv3. Their source notes identify the originating functions.
+See [the attribution register](docs/attribution.md#cellable-provenance).
 
-Before an external release, resolve these terms and the measurement dependency
-review, preserve applicable copyright/license notices, and regenerate the
-release dependency inventory. Recording a component here is not permission to
-redistribute it.
+Before an external release, preserve applicable copyright/license notices and
+regenerate the release dependency inventory. Recording a component here is not
+permission to redistribute it.

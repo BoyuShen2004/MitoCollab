@@ -125,8 +125,8 @@ SAM 2 is carried with its Apache-2.0 license text (`vendor/sam2/LICENSE`).
 Several modules under `backend/annotation/cellable_port/` — prompt handling,
 image normalization, watershed, component split, merge, label state, and 3-D
 label summaries — were ported from the Cellable desktop annotator. Each keeps a
-one-line provenance note, and their redistribution terms are still to be
-audited (see the release checklist). WEBKNOSSOS informed architecture and
+one-line provenance note; Cellable is the research group's own earlier work,
+licensed under GPLv3. WEBKNOSSOS informed architecture and
 behavior, but no WEBKNOSSOS source is recorded as copied into this repository.
 See `THIRD_PARTY_NOTICES.md` and `docs/attribution.md` before publication or
 distribution.
