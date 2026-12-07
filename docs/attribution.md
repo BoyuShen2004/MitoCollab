@@ -19,9 +19,9 @@ its weights; its historical notices remain available in Git history.
 Several modules under `backend/annotation/cellable_port/` (prompt handling,
 image normalization, watershed, component split, merge, label state, and 3-D
 label summaries) were ported from the Cellable desktop annotator. Each keeps a
-one-line note naming the function it came from. The upstream license and
-redistribution terms are not yet recorded here; that audit is an open item in
-`docs/release/checklist.md`.
+one-line note naming the function it came from. Cellable is earlier work of
+the same research group and is licensed under GPLv3, which is compatible with
+mitoCollab's GPL-3.0-or-later license.
 
 ## WEBKNOSSOS provenance
 

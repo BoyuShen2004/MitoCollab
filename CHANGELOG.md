@@ -5,6 +5,11 @@ follows semantic versioning for tagged releases.
 
 ## Unreleased
 
+- License mitoCollab under the GNU General Public License v3 or later
+  (GPL-3.0-or-later), copyright Boyu Shen and the mitoCollab contributors.
+  `LICENSE` now holds the GPLv3 text; the README, contributing guide,
+  third-party notices and release docs say so, and record Cellable-derived
+  modules as the research group's own GPLv3 work.
 - Add `stitch_export`: writes the stitched segmentation as a Neuroglancer
   precomputed layer (uint64 object IDs = the delivery's `mito_id`, dataset
   voxel coordinates, unsharded `compressed_segmentation`) for viewing and

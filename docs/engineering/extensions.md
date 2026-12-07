@@ -137,7 +137,7 @@ and [browser workflows](../../frontend/e2e/scientific-workbench.spec.ts).
 Measurements is an implemented example of adding a research tool through the
 shared contract. Arbitrary third-party plugin compatibility, installation
 without rebuilding, biological validity or measured scalability require further
-evidence. The current [LICENSE](../../LICENSE) grants no first-party reuse
-license; extensibility does not change this status or justify calling the
-software open source. See the [claims matrix](../research/claims-matrix.md) and
+evidence. mitoCollab is licensed under GPL-3.0-or-later (see
+[LICENSE](../../LICENSE)); third-party components keep their own licenses. See
+the [claims matrix](../research/claims-matrix.md) and
 [third-party notices](../../THIRD_PARTY_NOTICES.md).
