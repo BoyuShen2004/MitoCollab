@@ -2032,7 +2032,11 @@ class DeliverTests(StitchedGridMixin, SimpleTestCase):
             m = measured[int(r["mito_id"])]
             with self.subTest(mito_id=r["mito_id"]):
                 self.assertEqual((r["volume_um3"], r["length_um"], r["frac_in_region"], r["tiles"], r["length_status"]),
-                                 (m["volume_um3"], m["skeleton_length_um"], m["frac_in_region"], m["tiles"], "measured"))
+                                 (m["volume_um3"], m["length_smoothed_um"], m["frac_in_region"], m["tiles"], "measured"))
+                # Delivery format 2: the corrected lengths are the primary ones, the raw ones are last.
+                self.assertEqual((r["longest_path_um"], r["length_raw_um"], r["longest_path_raw_um"]),
+                                 (m["longest_path_smoothed_um"], m["skeleton_length_um"], m["longest_path_um"]))
+                self.assertEqual(list(r)[-2:], ["length_raw_um", "longest_path_raw_um"])
                 self.assertEqual(r["volume_in_region_um3"], repr(int(m["region_voxels"]) * 30.0 * 8.0 * 8.0 / 1e9))
                 self.assertEqual(int(r["n_tiles"]), len(m["tiles"].split(";")))
                 for f in (*stitching_measure.BBOX_FIELDS, *stitching_measure.CENTER_FIELDS):
@@ -2065,6 +2069,9 @@ class DeliverTests(StitchedGridMixin, SimpleTestCase):
         self.assertEqual(summary["volume_um3_p90"][0], repr(float(np.percentile(volumes, 90))))
         self.assertEqual(summary["volume_um3_max"][0], repr(max(volumes)))
         self.assertEqual(summary["length_um_max"], (repr(max(lengths)), repr(float(core["length_um"]))))
+        raw = [float(r["length_raw_um"]) for r in rows if r["length_raw_um"]]
+        self.assertEqual(summary["length_raw_um_max"], (repr(max(raw)), repr(float(core["length_raw_um"]))))
+        self.assertEqual(summary["length_raw_um_median"][0], repr(float(np.median(raw))))
 
     def test_exclusions(self):
         listing = self.work / "not_mito.txt"
@@ -2111,9 +2118,25 @@ class DeliverTests(StitchedGridMixin, SimpleTestCase):
                      "1 tile(s) still hold automatic predictions: `8-16_0-32_0-32_im`",
                      f"Tiles without a region file (counted as entirely outside the region): `{T4}`",
                      "command `stitch_measure --work ", "--voxel-size-zyx 30 8 8", "--region-only`",
-                     "code revision `"):
+                     "code revision `", "- Delivery format version: 2.",
+                     "## Changes from the previous delivery", "**Use `length_um`.** On test shapes of known "
+                     "length it is within about 3 %, up to 5-6 % short on tight bends or rough shapes. "
+                     "`length_raw_um` is kept only for comparison with earlier deliveries; on this dataset it reads "
+                     "a median ", "**Volumes and counts are unchanged**"):
             with self.subTest(text=text):
                 self.assertIn(text, readme)
+        self.assertNotIn("compare the two", readme)
+        self.assertNotIn("25-35", readme)
+        # The dataset figure is computed from the delivered rows, not written in.
+        excess = [100 * (float(r["length_raw_um"]) / float(r["length_um"]) - 1) for r in self.rows()
+                  if r["length_status"] == "measured" and float(r["length_um"]) > 0]
+        self.assertTrue(excess)
+        median, low, high = np.median(excess), np.percentile(excess, 10), np.percentile(excess, 90)
+        self.assertIn(f"on this dataset it reads a median {median:.0f} % longer than `length_um` (most objects "
+                      f"{low:.0f}", readme)
+        self.assertIn(f"{high:.0f} %: the 10th to 90th percentile", readme)
+        self.assertIn(f"which on this dataset reads a median {median:.0f} % longer than the corrected length",
+                      readme)
         for t in GRID_TILES:
             self.assertIn(f"| `{t}` |", readme)
 

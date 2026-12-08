@@ -786,21 +786,49 @@ class SeamSplitTests(StitchRunMixin, SimpleTestCase):
 
 
 class DeliveryColumnTests(SimpleTestCase):
-    def test_new_columns_are_appended_to_the_original_ones(self):
-        self.assertEqual(stitching_deliver.MITO_FIELDS, (*ORIGINAL_MITO_FIELDS, *MORPHOLOGY_FIELDS))
+    def test_delivery_format_2_column_order(self):
+        self.assertEqual(stitching_deliver.DELIVERY_FORMAT_VERSION, 2)
+        self.assertEqual(stitching_deliver.MITO_FIELDS, (
+            *ORIGINAL_MITO_FIELDS,
+            "width_mean_nm", "width_median_nm", "width_min_nm", "width_max_nm", "branch_points", "endpoints",
+            "longest_path_um", "end_to_end_um", "tortuosity", "surface_area_um2", "sphericity", "short_object",
+            "length_method", "length_raw_um", "longest_path_raw_um"))
 
-    def test_old_measurements_rows_deliver_with_empty_morphology(self):
-        old = {"object_id": "5", "volume_um3": "0.1", "skeleton_length_um": "1.5", "skipped_reason": "",
-               "touches_edge": "false", "crosses_region_boundary": "false", "unproofread_tiles": "0",
-               "unresolved_contacts": "0", "tiles": "t", "region_voxels": "10", "frac_in_region": "1.0",
-               **dict.fromkeys(stitching_measure.BBOX_FIELDS, "0"), **dict.fromkeys(stitching_measure.CENTER_FIELDS, "0.0")}
-        row, _ = stitching_deliver.mito_row(old, 1920.0)
+    MEASURED = {"object_id": "5", "volume_um3": "0.1", "skeleton_length_um": "1.5", "skipped_reason": "",
+                "touches_edge": "false", "crosses_region_boundary": "false", "unproofread_tiles": "0",
+                "unresolved_contacts": "0", "tiles": "t", "region_voxels": "10", "frac_in_region": "1.0",
+                **dict.fromkeys(stitching_measure.BBOX_FIELDS, "0"),
+                **dict.fromkeys(stitching_measure.CENTER_FIELDS, "0.0")}
+
+    def test_measurements_without_the_corrected_length_are_refused(self):
+        # length_um is the corrected length now, so a measurements.csv written before it existed
+        # cannot be delivered (it used to deliver with the morphology columns empty).
+        with self.assertRaisesMessage(stitching_deliver.StitchingError, "Rerun stitch_measure"):
+            stitching_deliver.mito_row(self.MEASURED, 1920.0)
+        # A skipped object has no length of either kind and still delivers.
+        row, _ = stitching_deliver.mito_row({**self.MEASURED, "skeleton_length_um": "",
+                                             "skipped_reason": "crop_limit"}, 1920.0)
+        self.assertEqual((row["length_status"], row["length_um"], row["length_raw_um"]),
+                         ("skipped_too_large", "", ""))
+
+    def test_corrected_lengths_are_primary_and_raw_ones_last(self):
+        measured = {**self.MEASURED, **dict.fromkeys(MORPHOLOGY_FIELDS, ""), "length_smoothed_um": "1.1",
+                    "longest_path_smoothed_um": "0.9", "longest_path_um": "1.2", "length_method": "skeleton"}
+        row, _ = stitching_deliver.mito_row(measured, 1920.0)
         self.assertEqual(tuple(row), stitching_deliver.MITO_FIELDS)
-        self.assertEqual({row[f] for f in MORPHOLOGY_FIELDS}, {""})
+        self.assertEqual((row["length_um"], row["longest_path_um"], row["length_raw_um"], row["longest_path_raw_um"]),
+                         ("1.1", "0.9", "1.5", "1.2"))
         self.assertEqual(row["core"], "true")
-        # ... and summarises with the smoothed-length statistics empty.
         summary = stitching_deliver.summarise([row], [{n: False for n in stitching_deliver.NOT_CORE_REASONS}])
-        self.assertEqual((summary["length_um_median"], summary["length_smoothed_um_median"]), ("1.5", ""))
+        self.assertEqual((summary["length_um_median"], summary["length_raw_um_median"]), ("1.1", "1.5"))
+        # No skeleton (every piece under the dust size): both lengths 0, length_method empty.
+        dust, _ = stitching_deliver.mito_row({**measured, "skeleton_length_um": "0.0", "length_smoothed_um": "0.0",
+                                              "longest_path_smoothed_um": "", "longest_path_um": "",
+                                              "length_method": ""}, 1920.0)
+        self.assertEqual((dust["length_status"], dust["length_um"], dust["length_raw_um"], dust["length_method"]),
+                         ("measured", "0.0", "0.0", ""))
+        row = {**row, "length_method": "", "short_object": ""}
+        summary = stitching_deliver.summarise([row], [{n: False for n in stitching_deliver.NOT_CORE_REASONS}])
         self.assertEqual((row["short_object"], summary["short_object"]), ("", 0))
         self.assertEqual(stitching_deliver.summarise([{**row, "short_object": "true"}, row],
                                                      [{n: False for n in stitching_deliver.NOT_CORE_REASONS}] * 2)
@@ -812,13 +840,28 @@ class DeliveryColumnTests(SimpleTestCase):
             [{n: False for n in stitching_deliver.NOT_CORE_REASONS}] * 3)
         self.assertEqual((counted["length_method_skeleton"], counted["length_method_centre_curve"]), (1, 1))
 
+    def test_raw_length_excess_comes_from_the_rows(self):
+        def row(raw, corrected, status="measured"):
+            return {"length_raw_um": raw, "length_um": corrected, "length_status": status}
+
+        rows = [row("1.3", "1.0"), row("2.4", "2.0"), row("1.5", "1.0"), row("0.0", "0.0"),
+                row("", "", "skipped_too_large")]
+        median, low, high = stitching_deliver.raw_length_excess(rows)
+        self.assertAlmostEqual(median, 30.0)
+        self.assertAlmostEqual(low, np.percentile([30.0, 20.0, 50.0], 10))
+        self.assertAlmostEqual(high, np.percentile([30.0, 20.0, 50.0], 90))
+        self.assertIsNone(stitching_deliver.raw_length_excess([row("0.0", "0.0"), row("", "", "skipped_too_large")]))
+        self.assertIn("(most objects -2 to 40 %", stitching_deliver.raw_length_sentence((30.0, -2.0, 40.0)))
+        self.assertIn("reads a median 30 % longer than the corrected length",
+                      "\n".join(stitching_deliver.readme_changes_lines((30.0, 20.0, 50.0))))
+
     def test_summary_metrics_only_grow_at_the_end(self):
         self.assertEqual(stitching_deliver.SUMMARY_METRICS[:14], (
             "objects", "multi_tile", "length_measured", "length_skipped_too_large", "cut_off_at_data_edge",
             "crosses_region_boundary", "touches_unproofread_tile", "unresolved_contacts", "volume_um3_median",
             "volume_um3_p90", "volume_um3_max", "length_um_median", "length_um_p90", "length_um_max"))
         self.assertEqual(stitching_deliver.SUMMARY_METRICS[14:], (
-            "length_smoothed_um_median", "length_smoothed_um_p90", "length_smoothed_um_max", "short_object",
+            "length_raw_um_median", "length_raw_um_p90", "length_raw_um_max", "short_object",
             "length_method_skeleton", "length_method_centre_curve"))
         self.assertEqual(MORPHOLOGY_FIELDS[-4:],
                          ("length_smoothed_um", "longest_path_smoothed_um", "short_object", "length_method"))
@@ -828,7 +871,20 @@ class DeliveryColumnTests(SimpleTestCase):
         self.assertEqual(tuple(docs), stitching_deliver.MITO_FIELDS)
         text = "\n".join(stitching_deliver.readme_length_lines("Crop sentence.", 1000))
         self.assertIn("## How width and shape are measured", text)
-        self.assertIn("**Two lengths.**", text)
+        self.assertIn("**Use `length_um`.** On test shapes of known length it is within about 3 %, up to 5-6 % "
+                      "short on tight bends or rough shapes. `length_raw_um` is kept only for comparison with "
+                      "earlier deliveries; no object in this delivery has a measured length", text)
+        figure = "\n".join(stitching_deliver.readme_length_lines("Crop sentence.", 1000, excess=(33.4, 19.6, 50.2)))
+        self.assertIn("`length_raw_um` is kept only for comparison with earlier deliveries; on this dataset it reads "
+                      "a median 33 % longer than `length_um` (most objects 20-50 %: the 10th to 90th percentile",
+                      figure)
+        self.assertIn("**Objects without a skeleton.**", text)
+        self.assertNotIn("compare the two", text + "".join(docs.values()))
+        self.assertNotIn("length_smoothed_um", text + "".join(docs.values()))
+        changes = "\n".join(stitching_deliver.readme_changes_lines())
+        self.assertIn("## Changes from the previous delivery", changes)
+        self.assertIn("This is delivery format 2.", changes)
+        self.assertIn("**Volumes and counts are unchanged**", changes)
         self.assertIn("**Ends.**", text)
         self.assertIn("**Skeleton or centre curve (`length_method`).**", text)
         self.assertIn("less path is left between them than 100 nm or the largest radius", text)
@@ -856,12 +912,19 @@ class MeasureVolumeMorphologyTests(SimpleTestCase):
         rows = {int(r["mito_id"]): r for r in read_rows(result.out / "mitochondria.csv")}
         self.assertEqual(list(next(iter(rows.values()))), list(stitching_deliver.MITO_FIELDS))
         expected = expected_morphology(cylinder)
-        self.assertEqual({f: rows[9][f] for f in MORPHOLOGY_FIELDS}, expected.row())
-        self.assertEqual(rows[9]["length_um"], repr(expected.length_nm / 1000.0))
+        measured = expected.row()
+        self.assertEqual({f: rows[9][f] for f in stitching_deliver.DELIVERED_MORPHOLOGY},
+                         {f: measured[stitching_deliver.CORRECTED_LENGTHS.get(f, f)]
+                          for f in stitching_deliver.DELIVERED_MORPHOLOGY})
+        self.assertEqual(rows[9]["length_um"], repr(expected.length_smoothed_nm / 1000.0))
+        self.assertEqual(rows[9]["length_raw_um"], repr(expected.length_nm / 1000.0))
+        self.assertEqual(rows[9]["longest_path_raw_um"], measured["longest_path_um"])
         self.assertEqual(rows[4]["width_median_nm"], "")
         self.assertNotEqual(rows[4]["surface_area_um2"], "")
         self.assertIn("How width and shape are measured", (result.out / "README.md").read_text())
         self.assertIn(f"- Method version: `{METHOD_VERSION}`.", (result.out / "README.md").read_text())
+        self.assertIn("- Delivery format version: 2.", (result.out / "README.md").read_text())
+        self.assertIn("## Changes from the previous delivery", (result.out / "README.md").read_text())
         self.assertEqual(result.run["method_version"], METHOD_VERSION)
         self.assertIn(f"method: {METHOD_VERSION}", logs)
         self.assertEqual(result.run["teasar_const_nm"], 500.0)
