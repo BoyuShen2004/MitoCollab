@@ -55,18 +55,31 @@ from annotation.stitching_validate import check_consistency
 
 NOT_CORE_REASONS = ("cut_off_at_data_edge", "crosses_region_boundary", "touches_unproofread_tile",
                     "unresolved_contacts")
+# The layout of the delivery files. Raise it whenever a column or metric is added, removed,
+# renamed, moved or changes meaning, and say what changed in ``readme_changes_lines``.
+#   1: the first deliveries, with the morphology columns appended (raw cable length in length_um).
+#   2: length_um and longest_path_um are the corrected (smoothed, end-capped) lengths; the raw
+#      ones moved to the end as length_raw_um and longest_path_raw_um; summary length_um_* use
+#      the corrected length and the raw statistics are length_raw_um_*.
+DELIVERY_FORMAT_VERSION = 2
+# measurements.csv columns that are delivered under another name (the delivery's primary length).
+CORRECTED_LENGTHS = {"length_um": "length_smoothed_um", "longest_path_um": "longest_path_smoothed_um"}
+RAW_LENGTHS = {"length_raw_um": "skeleton_length_um", "longest_path_raw_um": "longest_path_um"}
+DELIVERED_MORPHOLOGY = tuple(f for f in MORPHOLOGY_FIELDS if f not in CORRECTED_LENGTHS.values())
 MITO_FIELDS = ("mito_id", "volume_um3", "length_um", "volume_in_region_um3", "frac_in_region", "n_tiles", "tiles",
                "cut_off_at_data_edge", "crosses_region_boundary", "touches_unproofread_tile", "length_status",
                *BBOX_FIELDS, *CENTER_FIELDS, "core", "not_core_reasons",
-               # Added after the first deliveries: new columns go at the end, never in between.
-               *MORPHOLOGY_FIELDS)
+               # Added after the first deliveries. New columns go at the end, before the raw lengths.
+               *DELIVERED_MORPHOLOGY,
+               # Kept only for comparison with format 1 deliveries; always last.
+               *RAW_LENGTHS)
 SUMMARY_FIELDS = ("metric", "all", "core")
 SUMMARY_METRICS = ("objects", "multi_tile", "length_measured", "length_skipped_too_large",
                    "cut_off_at_data_edge", "crosses_region_boundary", "touches_unproofread_tile",
                    "unresolved_contacts", "volume_um3_median", "volume_um3_p90", "volume_um3_max",
                    "length_um_median", "length_um_p90", "length_um_max",
                    # Added later: new metrics go at the end.
-                   "length_smoothed_um_median", "length_smoothed_um_p90", "length_smoothed_um_max",
+                   "length_raw_um_median", "length_raw_um_p90", "length_raw_um_max",
                    "short_object", "length_method_skeleton", "length_method_centre_curve")
 EXCLUDED_FIELDS = ("mito_id", "excluded_global_ids", "n_tiles", "tiles", "volume_um3", "reaches_region")
 DELIVERY_FILES = ("mitochondria.csv", "summary.csv", "excluded.csv", "README.md")
@@ -204,6 +217,12 @@ def mito_row(r: dict, voxel_nm3: float) -> tuple[dict, dict[str, bool]]:
     flags = core_flags(r)
     if r["skeleton_length_um"]:
         status = MEASURED
+        # Every measured object has a corrected length (0.0 when it has no skeleton); only a
+        # measurements.csv written before the corrected length existed lacks it.
+        if not r.get("length_smoothed_um"):
+            raise StitchingError(f"measurements.csv: object {r['object_id']} has a raw length but no "
+                                 "length_smoothed_um, which the delivery's length_um needs; it was written by "
+                                 "an older stitch_measure. Rerun stitch_measure (phase 6)")
     elif r["skipped_reason"] == SKIPPED_CROP_LIMIT:
         status = SKIPPED_TOO_LARGE
     else:
@@ -211,7 +230,7 @@ def mito_row(r: dict, voxel_nm3: float) -> tuple[dict, dict[str, bool]]:
                              f"{r['skipped_reason']!r}")
     reasons = [name for name in NOT_CORE_REASONS if flags[name]]
     row = {
-        "mito_id": r["object_id"], "volume_um3": r["volume_um3"], "length_um": r["skeleton_length_um"],
+        "mito_id": r["object_id"], "volume_um3": r["volume_um3"], "length_um": r.get("length_smoothed_um", ""),
         "volume_in_region_um3": repr(int(r[REGION_VOXELS]) * voxel_nm3 / 1e9),
         "frac_in_region": r["frac_in_region"], "n_tiles": len(r["tiles"].split(";")), "tiles": r["tiles"],
         "cut_off_at_data_edge": _bool(flags["cut_off_at_data_edge"]),
@@ -220,8 +239,8 @@ def mito_row(r: dict, voxel_nm3: float) -> tuple[dict, dict[str, bool]]:
         "length_status": status,
         **{f: r[f] for f in (*BBOX_FIELDS, *CENTER_FIELDS)},
         "core": _bool(not reasons), "not_core_reasons": ";".join(reasons),
-        # Empty for a measurements.csv written before these columns existed.
-        **{f: r.get(f, "") for f in MORPHOLOGY_FIELDS},
+        **{f: r.get(CORRECTED_LENGTHS.get(f, f), "") for f in DELIVERED_MORPHOLOGY},
+        **{f: r.get(source, "") for f, source in RAW_LENGTHS.items()},
     }
     return row, flags
 
@@ -243,10 +262,8 @@ def summarise(rows: list[dict], flags: list[dict]) -> dict[str, object]:
     }
     out.update(zip(("volume_um3_median", "volume_um3_p90", "volume_um3_max"), _stats(volumes)))
     out.update(zip(("length_um_median", "length_um_p90", "length_um_max"), _stats(lengths)))
-    smoothed = [float(r["length_smoothed_um"]) for r in rows
-                if r["length_status"] == MEASURED and r.get("length_smoothed_um")]
-    out.update(zip(("length_smoothed_um_median", "length_smoothed_um_p90", "length_smoothed_um_max"),
-                   _stats(smoothed)))
+    raw = [float(r["length_raw_um"]) for r in rows if r["length_status"] == MEASURED]
+    out.update(zip(("length_raw_um_median", "length_raw_um_p90", "length_raw_um_max"), _stats(raw)))
     out["short_object"] = sum(r.get("short_object") == "true" for r in rows)
     for method in (METHOD_SKELETON, METHOD_CENTRE_CURVE):
         out[f"length_method_{method}"] = sum(r.get("length_method") == method for r in rows)
@@ -262,8 +279,9 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
                    "traces back to the stitching work files (`objects.csv`, `id_map.csv`). IDs are not consecutive.",
         "volume_um3": "Volume of the whole mitochondrion in µm³ (voxel count × voxel volume), including any part "
                       "outside the region.",
-        "length_um": "Length in µm: cable length of the centreline skeleton (see *How length is measured*). "
-                     "Empty when `length_status` is `skipped_too_large`.",
+        "length_um": "Length in µm along the centreline, tip to tip, branches included: the corrected length "
+                     "(see *How length is measured*). Use this length. 0 when the object has no skeleton "
+                     "(`length_method` empty); empty when `length_status` is `skipped_too_large`.",
         "volume_in_region_um3": "Volume of the part inside the region, in µm³.",
         "frac_in_region": "Fraction of the mitochondrion's voxels inside the region (0 to 1; 1 means entirely "
                           "inside).",
@@ -296,7 +314,7 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
                             "mitochondrion may continue into it). Empty for core objects.",
         "width_mean_nm": "Mean width (diameter) in nm along the centreline skeleton (see *How width and shape are "
                          "measured*). The four width columns, the skeleton counts and `tortuosity` are empty when "
-                         "there is no skeleton (`length_um` is 0 or empty).",
+                         "there is no skeleton (`length_method` empty).",
         "width_median_nm": "Median width in nm along the skeleton. The most robust single width.",
         "width_min_nm": "Smallest width in nm along the skeleton (the narrowest point, tips left out).",
         "width_max_nm": "Largest width in nm along the skeleton: the diameter of the largest sphere that fits "
@@ -304,34 +322,36 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
         "branch_points": "Number of skeleton points where three or more branches meet. 0 for an unbranched "
                          "mitochondrion.",
         "endpoints": "Number of skeleton ends. 2 for an unbranched mitochondrion.",
-        "longest_path_um": "Raw length in µm of the main path: the longest path through the skeleton, from one "
-                           "end to another. Equal to `length_um` when there are no branches. Runs long in the "
-                           "same way as `length_um`; prefer `longest_path_smoothed_um`.",
+        "longest_path_um": "Length in µm of the main path: the longest path through the skeleton, from one tip "
+                           "to another, corrected in the same way as `length_um`. Equal to `length_um` when "
+                           "there are no branches. The numerator of `tortuosity`.",
         "end_to_end_um": "Straight-line distance in µm between the two ends of the main path, tip to tip (an "
                          "end at the data edge stays where the skeleton stops).",
-        "tortuosity": "`longest_path_smoothed_um` ÷ `end_to_end_um`: 1 for a straight mitochondrion, larger the "
+        "tortuosity": "`longest_path_um` ÷ `end_to_end_um`: 1 for a straight mitochondrion, larger the "
                       "more its main path curves. Side branches do not count. For `centre_curve` objects it is "
                       "the length of the curve ÷ the distance between its two tips (straight test objects "
                       "that short read 1.00 to 1.01).",
         "surface_area_um2": "Surface area in µm². Empty when `length_status` is `skipped_too_large`.",
         "sphericity": "How close the shape is to a sphere: the surface of a sphere of the same volume divided by "
                       "`surface_area_um2`. 1 for a sphere, about 0.6 for a rod five times longer than wide.",
-        "length_smoothed_um": "Length in µm of the same skeleton after smoothing it along its path and carrying "
-                              "its ends to the tips of the mitochondrion (see *How length is measured*). Closer "
-                              "to the true tip-to-tip centreline length than `length_um`, which runs long; "
-                              "compare the two before choosing one. Empty when `length_status` is "
-                              "`skipped_too_large`.",
-        "longest_path_smoothed_um": "Length in µm of the main path after the same smoothing and end "
-                                    "treatment. The numerator of `tortuosity`.",
-        "short_object": f"`true` when `length_smoothed_um` is below {SHORT_OBJECT_ASPECT:g} times `width_max_nm`: "
-                        "the object is about as wide as it is long, so its length is closer to a diameter, "
-                        "its `tortuosity` says little and `length_um` is at its least reliable (see "
-                        "*How length is measured*). Prefer volume and `width_max_nm` for these. Does not "
-                        "affect `core`. Empty when there is no skeleton.",
-        "length_method": "How `length_smoothed_um` was measured: `skeleton` (along the smoothed skeleton, ends "
+        "short_object": f"`true` when `length_um` is below {SHORT_OBJECT_ASPECT:g} times `width_max_nm`: "
+                        "the object is about as wide as it is long, so its length is closer to a diameter "
+                        "and its `tortuosity` says little (see *How length is measured*). Prefer volume and "
+                        "`width_max_nm` for these. Does not affect `core`. Empty when there is no skeleton.",
+        "length_method": "How `length_um` was measured: `skeleton` (along the smoothed skeleton, ends "
                          "carried to the tips) or `centre_curve` (a very short unbranched mitochondrion, measured "
                          "along the curve through the centres of its cross-sections). The exact rule is under "
-                         "*How length is measured*. Empty when there is no skeleton. Does not affect `core`.",
+                         "*How length is measured*. Empty when there is no skeleton: the object was too large "
+                         f"(`skipped_too_large`), or every connected piece of it is under {DUST_SIZE} voxels, "
+                         "so the skeletoniser ignores it and `length_um` and `length_raw_um` are 0 (see *Objects "
+                         "without a skeleton*). Does not affect `core`.",
+        "length_raw_um": "Raw cable length in µm: the sum of the skeleton's edge lengths, with no smoothing and "
+                         "no end correction. This is what `length_um` held in earlier deliveries. Kept only for "
+                         "comparison with them; it reads long (how much on this dataset is under *How length is "
+                         "measured*). Empty when `length_status` is "
+                         "`skipped_too_large`.",
+        "longest_path_raw_um": "Raw length in µm of the main path, as `longest_path_um` held in earlier "
+                               "deliveries. Runs long like `length_raw_um`; kept only for comparison.",
     }
     return docs
 
@@ -348,12 +368,13 @@ SUMMARY_DOCS = {
     "volume_um3_median": "median volume (µm³)",
     "volume_um3_p90": "90th percentile of volume (µm³; linear interpolation)",
     "volume_um3_max": "largest volume (µm³)",
-    "length_um_median": "median length (µm), over measured lengths",
-    "length_um_p90": "90th percentile of length (µm), over measured lengths",
-    "length_um_max": "largest length (µm)",
-    "length_smoothed_um_median": "median smoothed length (µm), over measured lengths",
-    "length_smoothed_um_p90": "90th percentile of smoothed length (µm)",
-    "length_smoothed_um_max": "largest smoothed length (µm)",
+    "length_um_median": "median `length_um` (µm), over measured lengths",
+    "length_um_p90": "90th percentile of `length_um` (µm), over measured lengths",
+    "length_um_max": "largest `length_um` (µm)",
+    "length_raw_um_median": "median `length_raw_um` (µm), over measured lengths; for comparison with earlier "
+                            "deliveries only",
+    "length_raw_um_p90": "90th percentile of `length_raw_um` (µm)",
+    "length_raw_um_max": "largest `length_raw_um` (µm)",
     "short_object": "how many are flagged `short_object` (about as wide as long)",
     "length_method_skeleton": "how many have `length_method` = `skeleton`",
     "length_method_centre_curve": "how many have `length_method` = `centre_curve`",
@@ -385,6 +406,56 @@ def readme_files_lines(mito_text: str) -> list[str]:
         "| `summary.csv` | Counts and volume/length statistics, for all mitochondria and for core ones. |",
         "| `excluded.csv` | Objects left out because reviewers judged them not to be mitochondria. |",
         "| `README.md` | This file. |",
+        "",
+    ]
+
+
+def raw_length_excess(rows: list[dict]) -> tuple[float, float, float] | None:
+    """How much longer ``length_raw_um`` is than ``length_um`` in this delivery, in percent:
+    ``(median, 10th percentile, 90th percentile)`` over measured objects with a positive
+    ``length_um`` (objects without a skeleton have 0 for both). ``None`` when there are none."""
+    excess = [100.0 * (float(r["length_raw_um"]) / float(r["length_um"]) - 1.0) for r in rows
+              if r["length_status"] == MEASURED and r["length_um"] and float(r["length_um"]) > 0]
+    if not excess:
+        return None
+    return float(np.median(excess)), float(np.percentile(excess, 10)), float(np.percentile(excess, 90))
+
+
+def _percent_range(low: float, high: float) -> str:
+    return f"{low:.0f}-{high:.0f} %" if low >= 0 else f"{low:.0f} to {high:.0f} %"
+
+
+def raw_length_sentence(excess: tuple[float, float, float] | None) -> str:
+    """The README's statement of how long the raw length reads, from ``raw_length_excess``."""
+    if excess is None:
+        return ("`length_raw_um` is kept only for comparison with earlier deliveries; no object in this delivery "
+                "has a measured length to compare it on.")
+    median, low, high = excess
+    return (f"`length_raw_um` is kept only for comparison with earlier deliveries; on this dataset it reads a "
+            f"median {median:.0f} % longer than `length_um` (most objects {_percent_range(low, high)}: the 10th "
+            "to 90th percentile over objects with a measured length above 0).")
+
+
+def readme_changes_lines(excess: tuple[float, float, float] | None = None) -> list[str]:
+    how_long = ("which reads long" if excess is None else
+                f"which on this dataset reads a median {excess[0]:.0f} % longer than the corrected length")
+    return [
+        "## Changes from the previous delivery",
+        "",
+        f"This is delivery format {DELIVERY_FORMAT_VERSION}.",
+        "",
+        "- **Lengths are now corrected, and shorter.** `length_um` and `longest_path_um` now hold the corrected "
+        "lengths (skeleton smoothed, ends carried to the tips; see *How length is measured*). Earlier "
+        f"deliveries put the raw cable length in these columns, {how_long}, so the same mitochondrion now has "
+        "a shorter `length_um`.",
+        "- The raw lengths are still given, at the end of each row, as `length_raw_um` and "
+        "`longest_path_raw_um`, for comparison with earlier deliveries. The columns `length_smoothed_um` and "
+        "`longest_path_smoothed_um` are gone: their values are now `length_um` and `longest_path_um`.",
+        "- In `summary.csv`, `length_um_median`, `length_um_p90` and `length_um_max` now describe the corrected "
+        "length; the raw statistics are `length_raw_um_median`, `length_raw_um_p90` and `length_raw_um_max` "
+        "(in place of `length_smoothed_um_*`).",
+        "- **Volumes and counts are unchanged**, and so are every flag, `core`, the boxes, centroids, widths, "
+        "`tortuosity` and the other shape columns.",
         "",
     ]
 
@@ -431,28 +502,34 @@ def readme_tables_lines(column_docs: dict[str, str], excluded_intro: str,
 
 
 def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
-                        teasar_const_nm: float = TEASAR_CONST_NM) -> list[str]:
+                        teasar_const_nm: float = TEASAR_CONST_NM,
+                        excess: tuple[float, float, float] | None = None) -> list[str]:
+    """``excess`` is ``raw_length_excess`` of the delivered rows."""
     changed = [] if teasar_const_nm == TEASAR_CONST_NM else [
         f"**This run used TEASAR const {teasar_const_nm:g} nm instead of the lab's {TEASAR_CONST_NM:g} nm.** A "
         "lower value skeletonises shorter side arms (an arm is found once it is longer, from the main axis to "
-        "its tip, than about const plus one tube radius), so `length_um`, `length_smoothed_um`, `branch_points` "
+        "its tip, than about const plus one tube radius), so `length_um`, `length_raw_um`, `branch_points` "
         f"and `endpoints` are not comparable with a run at {TEASAR_CONST_NM:g} nm.",
         "",
     ]
     return [
         "## How length is measured",
         "",
+        "**Use `length_um`.** On test shapes of known length it is within about 3 %, up to 5-6 % short on "
+        "tight bends or rough shapes. " + raw_length_sentence(excess),
+        "",
         "Each mitochondrion is turned into a one-voxel-wide centreline skeleton with the TEASAR algorithm, "
         "using the kimimaro library with the lab's parameters (the same code and parameters mitoCollab "
         "uses for single volumes; TEASAR scale 1.5, const 500 nm unless stated below). The voxel size above is "
-        "passed in, so the skeleton is in nm. Length is the **cable length**: the sum of the lengths of all skeleton edges, so "
-        f"branches count. Pieces smaller than {DUST_SIZE} voxels are ignored by the skeletoniser, so a very "
-        "small mitochondrion can have length 0.",
+        "passed in, so the skeleton is in nm. `length_um` is the **cable length** of that skeleton after "
+        "correcting it (below): the sum of the lengths of all its edges, so branches count. Pieces smaller than "
+        f"{DUST_SIZE} voxels are ignored by the skeletoniser, so a very small mitochondrion can have length 0 "
+        "(*Objects without a skeleton*, below).",
         "",
         "A mitochondrion that is cut off at the edge of the imaged data is skeletonised like any other. The "
         "skeletoniser would otherwise treat the cut as a joint to a neighbouring block and start the skeleton "
         "there, which left part of such an object without a path: before this was changed (method version "
-        "`morphology/6`), `length_um` of cut-off mitochondria was a median 22 % shorter on one test tile, and "
+        "`morphology/6`), the length of cut-off mitochondria was a median 22 % shorter on one test tile, and "
         "in the worst cases under half. Their length is still only that of the visible part, and they are not "
         "`core`.",
         "",
@@ -461,21 +538,20 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
         f"{max_crop_voxels:,} voxels are not skeletonised (`length_status` = `skipped_too_large`); their "
         "volume, box and centroid are still exact.",
         "",
-        "**Two lengths.** `length_um` is the raw cable length, as in earlier deliveries (except for cut-off "
-        "mitochondria, above). A skeleton is a chain "
+        "**Why the raw length runs long.** `length_raw_um` is the cable length of the skeleton as the "
+        "skeletoniser makes it, which is what `length_um` held in earlier deliveries. A skeleton is a chain "
         "of voxel centres, so the raw length runs long wherever the true centreline is not a straight row of "
         "voxels: it hops between neighbouring rows and climbs slanted or curved stretches in voxel steps. On "
         "test tubes of known length it reads 6 to 40 % long, least for objects running along Z and most for "
-        "slanted, curved or rough ones. `length_smoothed_um` is the length of the same skeleton after each "
+        "slanted, curved or rough ones. `length_um` is the length of the same skeleton after each "
         f"branch is smoothed along its path (moving average over {SMOOTH_WINDOW_NM:g} nm, applied "
         f"{SMOOTH_PASSES} times; branch points do not move). On the same test tubes it is within "
         "about 3 % for straight, slanted and gently curved shapes, up to 5 % off on very rough ones, and 2 to "
-        "6 % short on bends tighter than about 2.5 tube radii. Both are given so they can be compared on this "
-        "dataset; they describe the same skeleton.",
+        "6 % short on bends tighter than about 2.5 tube radii, and its ends are corrected (next paragraph).",
         "",
         "**Ends.** A skeleton does not stop at the tip of a mitochondrion: it bends away from the axis inside "
-        "the rounded end and stops at the surface beside the tip, a little early. For `length_smoothed_um`, "
-        f"`longest_path_smoothed_um` and `end_to_end_um`, the last stretch of each end (from about "
+        "the rounded end and stops at the surface beside the tip, a little early. For `length_um`, "
+        f"`longest_path_um` and `end_to_end_um`, the last stretch of each end (from about "
         f"{END_TRIM_FACTOR:g} radii before the end, plus {END_DIRECTION_NM:g} nm or one radius) is replaced by "
         "the mitochondrion's own centreline: starting from the centre of a cross-section, it is followed in "
         "small steps from cross-section centre to cross-section centre, round any bend, to the surface. These "
@@ -484,7 +560,7 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
         "tortuosity of 1.02 to 1.10. An end at the edge of the imaged data is not extended: the mitochondrion "
         "is cut off there (`cut_off_at_data_edge`). Along Z no end can be placed more finely than one section, "
         "so the length of a mitochondrion lying along Z is known to about one Z voxel, whatever its length. "
-        "`length_um` is not changed by any of this.",
+        "`length_raw_um` and `longest_path_raw_um` are not changed by any of this.",
         "",
         "**Skeleton or centre curve (`length_method`).** A very short mitochondrion has no room for two such "
         "end stretches, and its skeleton is mostly a diagonal from one side to the other. It is measured "
@@ -501,20 +577,29 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
         "",
         "The curve starts at the centre of the cross-section through the centre of mass, across the direction "
         "in which the mitochondrion is longest, and follows the cross-section centres both ways to the "
-        "surface, round any bend. `length_smoothed_um` and `longest_path_smoothed_um` are the length of that "
+        "surface, round any bend. `length_um` and `longest_path_um` are the length of that "
         "curve, `end_to_end_um` the distance between its two tips and `tortuosity` their ratio. Every other "
         "mitochondrion has `length_method` = `skeleton`. "
         "`summary.csv` counts both methods. On short bent test shapes (1.5 to 4 widths long, bent by 30 to 120 "
         "degrees) both methods together read 2 % short on average, and 6 % short at a sharp 90 degree corner.",
         "",
         "**Short objects.** A skeleton length means little for an object that is about as wide as it is long. "
-        f"`short_object` is `true` when `length_smoothed_um` is below {SHORT_OBJECT_ASPECT:g} times "
+        f"`short_object` is `true` when `length_um` is below {SHORT_OBJECT_ASPECT:g} times "
         "`width_max_nm`. Such an object is measured along its centre curve (above): a diameter more than a "
         "length, and for a nearly round object the longest direction is arbitrary. On "
         "test capsules and near-spheres of known size, "
-        "`length_smoothed_um` of flagged objects was within 10 % of the true size in all 159 cases (1.4 % on "
-        "average), and of unflagged ones within 5 % in all 369; `length_um` read 15 to 40 % long on the same "
-        "objects.",
+        "`length_um` of flagged objects was within 10 % of the true size in all 159 cases (1.4 % on "
+        "average), and of unflagged ones within 5 % in all 369; `length_raw_um` read 15 to 40 % long on the "
+        "same objects.",
+        "",
+        f"**Objects without a skeleton.** The skeletoniser ignores every connected piece under {DUST_SIZE} "
+        "voxels. A mitochondrion all of whose pieces are that small (a tiny object, or a few small fragments "
+        "that make up one object) gets no skeleton. It is still `measured`: `length_um` and `length_raw_um` "
+        "are 0, and `length_method`, `short_object`, the widths, the skeleton counts, `longest_path_um`, "
+        "`end_to_end_um` and `tortuosity` are empty; its volume, surface area, sphericity, box and centroid are "
+        "measured as usual. Such objects count with length 0 in the length statistics of `summary.csv`, and "
+        "are the measured objects that neither `length_method_skeleton` nor `length_method_centre_curve` "
+        "counts. Filter on `length_method` to leave them out.",
         "",
         "## How width and shape are measured",
         "",
@@ -532,9 +617,9 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
         "Z voxel size.",
         "- **Branch points and endpoints** are counted on the skeleton. Short side spurs made by the "
         "skeletoniser on bumpy surfaces count too, so treat small counts on thick objects with care.",
-        "- **Tortuosity** is the smoothed length of the main path (the longest path through the skeleton) "
-        "divided by the straight-line distance between its two ends. Side branches are left out, and the "
-        "smoothed length is used because the raw one runs long even on a straight object. For mitochondria "
+        "- **Tortuosity** is the corrected length of the main path (`longest_path_um`, the longest path "
+        "through the skeleton) divided by the straight-line distance between its two ends. Side branches are "
+        "left out, and the corrected length is used because the raw one runs long even on a straight object. For mitochondria "
         "measured along their centre curve (`length_method`) it is that curve over the distance between its "
         "tips.",
         f"- **Surface area** is the area of a triangle mesh (marching cubes) around the voxels, after smoothing "
@@ -585,6 +670,7 @@ def build_readme(ctx: dict) -> str:
         f"(complete and fully proofread; see `core`). {s_all['multi_tile']:,} span more than one tile. "
         f"{ctx['excluded_count']:,} object(s) were excluded.",
         "",
+        *readme_changes_lines(ctx["raw_excess"]),
         "## Scope: region only",
         "",
         "Annotators proofread mitochondria only inside the region (a mask of roughly one cell in each tile). "
@@ -599,7 +685,8 @@ def build_readme(ctx: dict) -> str:
                              "the whole stitched object it belongs to. Columns:"),
         *readme_length_lines(f"A stitched mitochondrion is skeletonised once, as one piece, from a box around all "
                              f"of it (padded by {CROP_PAD} voxels), so the path across tile seams counts.",
-                             ctx["max_crop_voxels"], float(ctx["run"].get("teasar_const_nm", TEASAR_CONST_NM))),
+                             ctx["max_crop_voxels"], float(ctx["run"].get("teasar_const_nm", TEASAR_CONST_NM)),
+                             ctx["raw_excess"]),
         "## How stitching works",
         "",
         "The data arrive as tiles that were segmented one at a time, so a mitochondrion crossing a tile "
@@ -675,6 +762,7 @@ def build_readme(ctx: dict) -> str:
         "## Provenance",
         "",
         f"- Delivery generated: {ctx['generated_at']}, code revision `{ctx['revision']}`.",
+        f"- Delivery format version: {DELIVERY_FORMAT_VERSION}.",
         f"- Measurements (`stitch_measure`) finished {ctx['run'].get('finished_at', 'unknown')}, code revision "
         f"`{ctx['run'].get('code_revision', 'unknown')}`"
         + (f", command `{ctx['run']['command']}`" if ctx["run"].get("command") else "") + ".",
@@ -757,7 +845,7 @@ def run_deliver(work, *, out=None, exclude_global_ids=None, overwrite: bool = Fa
         "work": str(work), "voxel": voxel, "decisions": stats, "summary_all": s_all, "summary_core": s_core,
         "excluded_count": len(excluded_rows), "max_crop_voxels": int(run["max_crop_voxels"]),
         "unproofread": list(run.get("unproofread_tiles", [])), "run": run, "tiles": tiles, "no_region": no_region,
-        "revision": code_revision(),
+        "revision": code_revision(), "raw_excess": raw_length_excess(rows),
         "generated_at": generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }
     out.mkdir(parents=True, exist_ok=True)

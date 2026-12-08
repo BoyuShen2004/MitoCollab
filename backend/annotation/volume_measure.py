@@ -48,6 +48,7 @@ from annotation.morphology import EMPTY_ROW, METHOD_VERSION, Morphology, measure
 from annotation.stitching import REGION_VOXELS, StitchingError, _listing, code_revision, write_csv
 from annotation.stitching_deliver import (
     DELIVERY_FILES,
+    DELIVERY_FORMAT_VERSION,
     EXCLUDED_DOCS,
     EXCLUDED_FIELDS,
     MITO_FIELDS,
@@ -55,7 +56,9 @@ from annotation.stitching_deliver import (
     SUMMARY_METRICS,
     _column_docs,
     mito_row,
+    raw_length_excess,
     read_exclusions,
+    readme_changes_lines,
     readme_files_lines,
     readme_length_lines,
     readme_tables_lines,
@@ -471,6 +474,7 @@ def build_volume_readme(ctx: dict) -> str:
         f"In short: **{s_all['objects']:,} mitochondria**, of which **{s_core['objects']:,} are core** "
         f"(complete; see `core`). {ctx['excluded_count']:,} object(s) were excluded.",
         "",
+        *readme_changes_lines(ctx["raw_excess"]),
         "## The input volume",
         "",
         f"`{name}` is one volume of {sx:,} × {sy:,} × {sz:,} voxels (x, y, z), read from `{labels.path}` "
@@ -493,7 +497,7 @@ def build_volume_readme(ctx: dict) -> str:
                               "n_tiles": "always 1", "tiles": "the volume name"}),
         *readme_length_lines(f"Each mitochondrion is skeletonised once, as one piece, from a box around all of it "
                              f"(padded by {CROP_PAD} voxels and clipped to the volume).", ctx["max_crop_voxels"],
-                             ctx["teasar_const_nm"]),
+                             ctx["teasar_const_nm"], ctx["raw_excess"]),
         "## Constant columns",
         "",
         "These columns exist so that this delivery lines up column for column with the deliveries stitched "
@@ -525,6 +529,7 @@ def build_volume_readme(ctx: dict) -> str:
         f"- Delivery generated: {ctx['generated_at']}, code revision `{ctx['revision']}`, "
         f"command `{ctx['command']}`." if ctx["command"] else
         f"- Delivery generated: {ctx['generated_at']}, code revision `{ctx['revision']}`.",
+        f"- Delivery format version: {DELIVERY_FORMAT_VERSION}.",
         f"- Labels: `{labels.path}` (scale `{labels.key}`, metadata resolution {mx} × {my} × {mz} nm x, y, z).",
         f"- Region mask: `{region.path}` (scale `{region.key}`)." if region is not None else "- Region mask: none.",
         f"- Voxel size used: {vz} × {vy} × {vx} nm (Z, Y, X), given on the command line.",
@@ -687,7 +692,7 @@ def run_measure_volume(labels, work, voxel_size_zyx, *, region=None, region_only
         "voxel": voxel, "name": name, "labels": label_vol, "region": region_vol, "region_only": region_only,
         "summary_all": s_all, "summary_core": s_core, "excluded_count": len(excluded_rows),
         "voxel_matches_metadata": matches, "chunk_files": len(chunks), "max_crop_voxels": max_crop_voxels,
-        "teasar_const_nm": teasar_const_nm,
+        "teasar_const_nm": teasar_const_nm, "raw_excess": raw_length_excess(rows),
         "revision": revision, "command": command, "work": str(work), "tensorstore_version": ts_version,
         "generated_at": generated_at or started_at.strftime("%Y-%m-%d %H:%M UTC"),
     }

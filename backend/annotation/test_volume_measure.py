@@ -155,14 +155,16 @@ class MeasureVolumeTests(SimpleTestCase):
             r = rows[lid]
             with self.subTest(label=lid):
                 self.assertEqual(r["volume_um3"], repr(ref.volume_um3))
-                self.assertAlmostEqual(float(r["length_um"]), ref.skeleton_length_um, delta=1e-9)
+                self.assertAlmostEqual(float(r["length_raw_um"]), ref.skeleton_length_um, delta=1e-9)
                 self.assertEqual(r["cut_off_at_data_edge"], "true" if ref.touches_edge else "false")
                 box, center = self.expected_box_and_center(lid)
                 self.assertEqual(tuple(int(r[f]) for f in BBOX_FIELDS), box)
                 self.assertEqual(tuple(r[f] for f in CENTER_FIELDS), center)
                 self.assertEqual((r["n_tiles"], r["tiles"], r["touches_unproofread_tile"]), ("1", "labels", "false"))
         self.assertGreater(float(rows[A]["length_um"]), 0.2)
-        self.assertEqual(float(rows[F]["length_um"]), 0.0)               # dust
+        self.assertEqual(float(rows[F]["length_um"]), 0.0)               # dust: no skeleton
+        self.assertEqual((rows[F]["length_raw_um"], rows[F]["length_method"], rows[F]["length_status"]),
+                         ("0.0", "", "measured"))
 
     def test_flags(self):
         self.run_command()
