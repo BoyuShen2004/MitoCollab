@@ -1,7 +1,7 @@
 # Manuscript-ready methods description
 
-This file is a factual starting point for a future Scientific Reports Methods
-section. Adapt tense and study-specific details only after the corresponding
+This file is a factual starting point for the Methods section of a future
+research article. Adapt tense and study-specific details only after the corresponding
 experiment, dataset, ethics, and validation records exist.
 
 ## Software system

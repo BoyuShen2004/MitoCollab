@@ -2,10 +2,9 @@
 
 ## Current status
 
-The repository has a release-oriented structure, locked dependencies, Docker
-profiles, tests, security guidance, third-party notices, and the documentation
-portal. It is **not yet legally or scientifically ready for public release**
-solely by virtue of this reorganization.
+Version 1.2.0 is the public release described in the PLOS Computational
+Biology Software article. The items below are the maintainers' checklist for
+future releases.
 
 The first-party software is licensed under GPL-3.0-or-later (root `LICENSE`;
 copyright Boyu Shen and the mitoCollab contributors). Cellable-derived modules
@@ -49,7 +48,8 @@ are the research group's own GPLv3 work.
 - Review unresolved Track-preview autosave persistence and working-team
   withdrawal promotion before making data-state guarantees.
 - Confirm the dispatcher is supervised and accepts the intended job types.
-- Validate measurement dependencies: current Docker manifests omit kimimaro.
+- Measurement dependencies (kimimaro, tensorstore) are in the Docker core
+  image since 1.2.0; re-check them when the image requirements change.
 - Do not treat ai-cpu as a supported SAM2 runtime; application SAM2 requires CUDA.
 - Match all nine backend features and frontend build declarations; portable
   no-demo builds use the [aligned settings](../operations/docker.md#upgrade-profiles).
@@ -59,21 +59,6 @@ are the research group's own GPLv3 work.
 - Decide the legacy signed task-share policy: no per-link revocation or age expiry.
 
 Evidence and remaining test limits: [documentation audit](../research/documentation-audit.md).
-
-## Required before a Scientific Reports submission
-
-- [ ] Freeze the exact software tag used for all reported results.
-- [ ] Create `CITATION.cff` only after author order, title, version, repository
-      URL, license, and preferred citation are approved.
-- [ ] Complete study-specific Methods fields in [research Methods](../research/methods.md).
-- [ ] Archive datasets/checksums and an executable analysis environment.
-- [ ] Validate segmentation accuracy against a defined reference standard.
-- [ ] Report sample sizes, exclusions, uncertainty, and statistical methods.
-- [ ] Benchmark all claimed deployment profiles under a prespecified protocol.
-- [ ] Distinguish the reference development server from minimum requirements.
-- [ ] Complete data/code availability, ethics, consent, author-contribution,
-      funding, and competing-interest statements.
-- [ ] Verify every model/software citation from its primary source.
 
 ## Release acceptance evidence
 

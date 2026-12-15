@@ -3,8 +3,13 @@
 Notable user-facing and operational changes are recorded here. This project
 follows semantic versioning for tagged releases.
 
-## Unreleased
+## 1.2.0 - 2026-12-15
 
+Release described in the PLOS Computational Biology Software article.
+
+- Docker images now install kimimaro and tensorstore, so Measurements
+  (skeleton length and large-volume measurement) also runs in the Docker
+  deployment.
 - License mitoCollab under the GNU General Public License v3 or later
   (GPL-3.0-or-later), copyright Boyu Shen and the mitoCollab contributors.
   `LICENSE` now holds the GPLv3 text; the README, contributing guide,
