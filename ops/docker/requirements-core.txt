@@ -42,3 +42,8 @@ Pillow==12.2.0
 # watershed split), so it belongs here too.
 scipy==1.17.1
 scikit-image==0.26.0
+
+# TEASAR skeletonization for per-mito skeleton length (annotation/measurements.py).
+kimimaro==5.8.5
+# Neuroglancer precomputed volumes for measure_volume (annotation/volume_measure.py).
+tensorstore==0.1.86
