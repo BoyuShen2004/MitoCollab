@@ -576,6 +576,12 @@ is no skeleton (below the dust size, length 0).
 - **`sphericity`:** `pi^(1/3) * (6 V)^(2/3) / A` with `A` and `V` the area and
   enclosed volume of that one surface (`morphology/6` and earlier used the
   voxel volume for `V`, which let it exceed 1).
+- **`surface_volume_um3`:** that enclosed volume `V`, delivered (format 3, last
+  before the raw lengths) so `sphericity` can be reproduced from the delivered
+  columns. It is not the object's volume: `volume_um3` stays the voxel count.
+  Empty exactly when `surface_area_um2` is. `stitch_deliver` refuses a
+  `measurements.csv` that has a surface area but no `surface_volume_um3`
+  (written before this column), as it refuses one without the corrected length.
 - Everything outside the crop counts as background, so an object cut off at
   the volume edge is measured as a closed solid.
 
@@ -1411,7 +1417,7 @@ It has no `decision` column, so importing it into a page decides nothing.
 `measurements.csv` — one row per object, sorted by `object_id`:
 
 ```text
-object_id,member_count,tiles,voxel_count,volume_um3,skeleton_length_um,touches_edge,edge_faces,skipped_reason,unresolved_contacts,unproofread_tiles,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,length_smoothed_um,longest_path_smoothed_um,short_object,length_method
+object_id,member_count,tiles,voxel_count,volume_um3,skeleton_length_um,touches_edge,edge_faces,skipped_reason,unresolved_contacts,unproofread_tiles,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,length_smoothed_um,longest_path_smoothed_um,short_object,length_method,surface_volume_um3
 ```
 
 - The last fifteen columns are the morphology columns (phase 6,
@@ -1507,7 +1513,7 @@ ranked_by,rank,object_id,member_count,tiles,length_um,volume_um3,bbox_z0,bbox_z1
 `delivery/mitochondria.csv` — from `stitch_deliver`, by `mito_id`:
 
 ```text
-mito_id,volume_um3,length_um,volume_in_region_um3,frac_in_region,n_tiles,tiles,cut_off_at_data_edge,crosses_region_boundary,touches_unproofread_tile,length_status,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,core,not_core_reasons,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,short_object,length_method,length_raw_um,longest_path_raw_um
+mito_id,volume_um3,length_um,volume_in_region_um3,frac_in_region,n_tiles,tiles,cut_off_at_data_edge,crosses_region_boundary,touches_unproofread_tile,length_status,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,core,not_core_reasons,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,short_object,length_method,surface_volume_um3,length_raw_um,longest_path_raw_um
 ```
 
 This is delivery format 2. The first 22 columns keep the names and order of

@@ -2118,11 +2118,13 @@ class DeliverTests(StitchedGridMixin, SimpleTestCase):
                      "1 tile(s) still hold automatic predictions: `8-16_0-32_0-32_im`",
                      f"Tiles without a region file (counted as entirely outside the region): `{T4}`",
                      "command `stitch_measure --work ", "--voxel-size-zyx 30 8 8", "--region-only`",
-                     "code revision `", "- Delivery format version: 2.",
+                     "code revision `", "- Delivery format version: 3.",
                      "## Changes from the previous delivery", "**Use `length_um`.** On test shapes of known "
                      "length it is within about 3 %, up to 5-6 % short on tight bends or rough shapes. "
                      "`length_raw_um` is kept only for comparison with earlier deliveries; on this dataset it reads "
-                     "a median ", "**Volumes and counts are unchanged**"):
+                     "a median ", "**Surface area and sphericity changed.**",
+                     "- Lengths, widths, paths, `tortuosity`, flags, `core`, boxes, centroids and volumes are unchanged.",
+                     "**Sphericity** is π^(1/3) × (6 × `surface_volume_um3`)^(2/3) ÷ `surface_area_um2`"):
             with self.subTest(text=text):
                 self.assertIn(text, readme)
         self.assertNotIn("compare the two", readme)
