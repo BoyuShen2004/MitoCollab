@@ -23,6 +23,15 @@ follows semantic versioning for tagged releases.
   `surface_area_um2` and `sphericity` changed since format 2. `stitch_deliver`
   refuses a `measurements.csv` written before this column; rerun
   `stitch_measure`.
+- Delivery format 4: objects without a skeleton (every piece under the
+  100-voxel dust size) get `length_status` = `no_skeleton` with empty
+  `length_um` and `length_raw_um`, instead of `measured` with length 0. They
+  drop out of `length_measured` and the `length_um_*` / `length_raw_um_*`
+  statistics, and the new `summary.csv` metric `length_no_skeleton` (last)
+  counts them. Applies to `stitch_deliver` and `measure_volume`. Anyone who
+  filtered on `length_status == "measured"` to mean every valid object now
+  needs `length_status != "skipped_too_large"`; the README says so.
+  `measurements.csv` and the measurements themselves are unchanged.
 
 ## 1.2.0 - 2026-12-15
 
