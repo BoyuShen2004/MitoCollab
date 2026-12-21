@@ -65,18 +65,16 @@ from annotation.measurements import BORDER_PAD, DUST_SIZE, TEASAR_CONST_NM, skel
 from annotation.third_party.em_erl_skel import cable_length
 
 # Gaussian smoothing (nm, the same on every axis) of the mask before marching cubes; see
-# ``surface_mesh``. The raw voxel staircase overestimates area by 9-23 % at (30, 8, 8) nm.
+# ``surface_mesh``. The raw voxel staircase overestimates area by 10-15 % on average at (30, 8, 8) nm.
 # 16 nm was chosen on the analytic shapes in the module docstring: 12 nm leaves +2 to +4 % of
 # staircase on large objects, 20 nm and more shrink small ones (see docs/engineering/stitching.md).
 SURFACE_SIGMA_NM = 16.0
-# morphology/6 smoothed with a Gaussian of 1 voxel on each axis (30 nm in Z but 8 nm in X and Y
-# at the lab's voxel size) and cut at 0.5. Not used here any more; kept only because the
-# delivery README text in stitching_deliver still quotes it, and that text now needs updating.
-SURFACE_SIGMA = 1.0
 MORPHOLOGY_FIELDS = ("width_mean_nm", "width_median_nm", "width_min_nm", "width_max_nm", "branch_points",
                      "endpoints", "longest_path_um", "end_to_end_um", "tortuosity", "surface_area_um2",
                      "sphericity", "length_smoothed_um", "longest_path_smoothed_um", "short_object",
-                     "length_method")
+                     "length_method",
+                     # Added later; new columns go at the end.
+                     "surface_volume_um3")
 # Smoothed length: moving average over this much path (nm), applied this many times.
 SMOOTH_WINDOW_NM = 200.0
 SMOOTH_PASSES = 2
@@ -137,6 +135,9 @@ class Morphology:
     tortuosity: float | None = None
     surface_area_nm2: float | None = None
     sphericity: float | None = None
+    # The volume enclosed by the surface whose area is ``surface_area_nm2`` (``surface_mesh``), the
+    # one ``sphericity`` is computed from. Not the voxel-count volume, which is the object's volume.
+    surface_volume_nm3: float | None = None
     length_method: str | None = None        # METHOD_SKELETON or METHOD_CENTRE_CURVE; None without a skeleton
 
     @property
@@ -162,6 +163,7 @@ class Morphology:
             "longest_path_smoothed_um": text(self.longest_path_smoothed_nm, 1e3),
             "short_object": "" if self.short_object is None else "true" if self.short_object else "false",
             "length_method": self.length_method or "",
+            "surface_volume_um3": text(self.surface_volume_nm3, 1e9),
         }
 
 
@@ -707,7 +709,8 @@ def measure_morphology(mask: np.ndarray, voxel_size_zyx, *, dust_size: int = DUS
     if not count:
         return Morphology()
     area, enclosed = surface_mesh(mask, voxel)
-    shape = {"surface_area_nm2": area, "sphericity": sphericity(enclosed, area) if area else None}
+    shape = {"surface_area_nm2": area, "surface_volume_nm3": enclosed,
+             "sphericity": sphericity(enclosed, area) if area else None}
     skeleton = skeletonize_mask(mask, voxel, dust_size=dust_size, teasar_const_nm=teasar_const_nm)
     if skeleton is None or not len(skeleton.vertices):
         return Morphology(**shape)

@@ -61,6 +61,7 @@ from annotation.stitching_deliver import (
     readme_changes_lines,
     readme_files_lines,
     readme_length_lines,
+    readme_length_status_lines,
     readme_tables_lines,
     readme_units_lines,
     summarise,
@@ -521,8 +522,7 @@ def build_volume_readme(ctx: dict) -> str:
     if region is not None:
         lines += ["- **Outside the region** labels may not have been proofread; see *Scope*."]
     lines += [
-        f"- **Too large to skeletonise:** {s_all['length_skipped_too_large']:,} listed (see `length_status`); "
-        "their lengths are missing, not zero.",
+        *readme_length_status_lines(s_all),
         "",
         "## Provenance",
         "",

@@ -45,7 +45,7 @@ OBJECTS = (
     (D, (18, 22, 30, 38, 30, 40)),  # entirely outside the region
     (E, (1, 4, 20, 26, 20, 24)),    # E is an L: this arm and the next box
     (E, (1, 4, 20, 23, 20, 44)),
-    (F, (0, 2, 2, 5, 2, 5)),        # dust (18 voxels) on the -z face: length 0
+    (F, (0, 2, 2, 5, 2, 5)),        # dust (18 voxels) on the -z face: no skeleton
     (H, (4, 12, 32, 38, 2, 12)),    # outside the region; half of it is in the deleted chunk below
 )
 DELETED_CHUNK = (0, 8, 32, 40, 0, 16)   # local (Z, Y, X) box of a chunk file removed after writing
@@ -155,16 +155,19 @@ class MeasureVolumeTests(SimpleTestCase):
             r = rows[lid]
             with self.subTest(label=lid):
                 self.assertEqual(r["volume_um3"], repr(ref.volume_um3))
-                self.assertAlmostEqual(float(r["length_raw_um"]), ref.skeleton_length_um, delta=1e-9)
+                if r["length_status"] == "no_skeleton":     # delivery format 4: no length, not 0
+                    self.assertEqual((r["length_raw_um"], ref.skeleton_length_um), ("", 0.0))
+                else:
+                    self.assertAlmostEqual(float(r["length_raw_um"]), ref.skeleton_length_um, delta=1e-9)
                 self.assertEqual(r["cut_off_at_data_edge"], "true" if ref.touches_edge else "false")
                 box, center = self.expected_box_and_center(lid)
                 self.assertEqual(tuple(int(r[f]) for f in BBOX_FIELDS), box)
                 self.assertEqual(tuple(r[f] for f in CENTER_FIELDS), center)
                 self.assertEqual((r["n_tiles"], r["tiles"], r["touches_unproofread_tile"]), ("1", "labels", "false"))
         self.assertGreater(float(rows[A]["length_um"]), 0.2)
-        self.assertEqual(float(rows[F]["length_um"]), 0.0)               # dust: no skeleton
-        self.assertEqual((rows[F]["length_raw_um"], rows[F]["length_method"], rows[F]["length_status"]),
-                         ("0.0", "", "measured"))
+        # Dust: no skeleton, so no length (delivery format 4; it was "measured" with length 0).
+        self.assertEqual((rows[F]["length_um"], rows[F]["length_raw_um"], rows[F]["length_method"],
+                          rows[F]["length_status"]), ("", "", "", "no_skeleton"))
 
     def test_flags(self):
         self.run_command()

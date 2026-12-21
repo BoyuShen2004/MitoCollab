@@ -458,7 +458,7 @@ volume.
 **Morphology.** The mask that gives the cable length also gives the shape
 columns (`annotation/morphology.py`, one skeletonisation per object). They are
 empty for `crop_limit` objects; the skeleton columns are also empty when there
-is no skeleton (below the dust size, length 0).
+is no skeleton (below the dust size; the delivery calls these `no_skeleton`).
 
 - **Width** (`width_mean_nm`, `width_median_nm`, `width_min_nm`,
   `width_max_nm`). kimimaro's skeleton radius is not used. At each skeleton
@@ -576,6 +576,12 @@ is no skeleton (below the dust size, length 0).
 - **`sphericity`:** `pi^(1/3) * (6 V)^(2/3) / A` with `A` and `V` the area and
   enclosed volume of that one surface (`morphology/6` and earlier used the
   voxel volume for `V`, which let it exceed 1).
+- **`surface_volume_um3`:** that enclosed volume `V`, delivered (format 3, last
+  before the raw lengths) so `sphericity` can be reproduced from the delivered
+  columns. It is not the object's volume: `volume_um3` stays the voxel count.
+  Empty exactly when `surface_area_um2` is. `stitch_deliver` refuses a
+  `measurements.csv` that has a surface area but no `surface_volume_um3`
+  (written before this column), as it refuses one without the corrected length.
 - Everything outside the crop counts as background, so an object cut off at
   the volume edge is measured as a closed solid.
 
@@ -693,7 +699,8 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
 - **`mitochondria.csv`:** `mito_id` is the `object_id` (traceable, not
   renumbered). `cut_off_at_data_edge` is `touches_edge`;
   `touches_unproofread_tile` is `unproofread_tiles > 0`; `length_status` is
-  `measured` or `skipped_too_large` (`crop_limit`). `core` is `true` when the
+  `measured`, `no_skeleton` (a length but an empty `length_method`; see
+  below) or `skipped_too_large` (`crop_limit`). `core` is `true` when the
   object is not cut off, does not cross the region boundary, touches no
   unproofread tile and has no unresolved contacts. `not_core_reasons` lists
   the failing ones, in that order: `cut_off_at_data_edge`,
@@ -711,17 +718,24 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
   10th-90th percentile of `length_raw_um / length_um - 1` over measured rows
   with `length_um > 0`, so the figure is computed, never written in. A measured row without `length_smoothed_um` (a
   `measurements.csv` from before it existed) is refused: rerun phase 6.
-- **Objects without a skeleton.** kimimaro drops every connected piece under
-  `DUST_SIZE` (100) voxels, so an object made only of such pieces has no
-  skeleton. It is still `measured`, with `length_um` and `length_raw_um` 0 and
+- **Objects without a skeleton (delivery format 4).** kimimaro drops every
+  connected piece under `DUST_SIZE` (100) voxels, so an object made only of
+  such pieces has no skeleton: `measurements.csv` gives it
+  `skeleton_length_um` 0 and an empty `length_method`. The delivery gives it
+  `length_status` `no_skeleton`, with `length_um`, `length_raw_um`,
   `length_method`, `short_object`, the widths, the skeleton counts,
   `longest_path_um`, `end_to_end_um` and `tortuosity` empty (volume, surface,
-  sphericity, box and centroid are exact). These are the measured rows with an
-  empty `length_method`; they count at 0 in the length statistics, and the
-  README says so.
+  sphericity, box and centroid are exact). It is left out of
+  `length_measured` and the length statistics and counted in
+  `length_no_skeleton`. Format 3 and earlier delivered it as `measured` with
+  length 0, counted at 0 in the length statistics; the README's change notes
+  warn that a `length_status == "measured"` filter no longer includes it. A
+  `measurements.csv` without a `length_method` column is refused: rerun
+  phase 6.
 - **`summary.csv`:** counts for all and core objects, and the median, 90th
   percentile (numpy, linear interpolation) and maximum of volume, of measured
-  `length_um` and of measured `length_raw_um`.
+  `length_um` and of measured `length_raw_um` (`measured` rows only, so
+  `no_skeleton` and `skipped_too_large` objects are not in them).
 - **Seam decisions in the README.** Counts come from
   `decisions_resolved.csv` (also restricted to `in_region` candidates when
   known). The auto rule and its count come from `decisions_auto.csv` in the
@@ -733,7 +747,7 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
   auto-accepted pair, and the README reports how many agreed. The real 50/50
   check is recorded only through this option.
 - **README provenance:** the delivery format version
-  (`DELIVERY_FORMAT_VERSION`, 2; raised whenever a column or metric is added,
+  (`DELIVERY_FORMAT_VERSION`, 4; raised whenever a column or metric is added,
   removed, renamed, moved or changes meaning, with a *Changes from the
   previous delivery* section in the README), the code revision of the delivery
   run and of the phase 6 run (`+modified` when the checkout had uncommitted changes), the
@@ -1411,7 +1425,7 @@ It has no `decision` column, so importing it into a page decides nothing.
 `measurements.csv` — one row per object, sorted by `object_id`:
 
 ```text
-object_id,member_count,tiles,voxel_count,volume_um3,skeleton_length_um,touches_edge,edge_faces,skipped_reason,unresolved_contacts,unproofread_tiles,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,length_smoothed_um,longest_path_smoothed_um,short_object,length_method
+object_id,member_count,tiles,voxel_count,volume_um3,skeleton_length_um,touches_edge,edge_faces,skipped_reason,unresolved_contacts,unproofread_tiles,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,length_smoothed_um,longest_path_smoothed_um,short_object,length_method,surface_volume_um3
 ```
 
 - The last fifteen columns are the morphology columns (phase 6,
@@ -1507,7 +1521,7 @@ ranked_by,rank,object_id,member_count,tiles,length_um,volume_um3,bbox_z0,bbox_z1
 `delivery/mitochondria.csv` — from `stitch_deliver`, by `mito_id`:
 
 ```text
-mito_id,volume_um3,length_um,volume_in_region_um3,frac_in_region,n_tiles,tiles,cut_off_at_data_edge,crosses_region_boundary,touches_unproofread_tile,length_status,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,core,not_core_reasons,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,short_object,length_method,length_raw_um,longest_path_raw_um
+mito_id,volume_um3,length_um,volume_in_region_um3,frac_in_region,n_tiles,tiles,cut_off_at_data_edge,crosses_region_boundary,touches_unproofread_tile,length_status,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,core,not_core_reasons,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,short_object,length_method,surface_volume_um3,length_raw_um,longest_path_raw_um
 ```
 
 This is delivery format 2. The first 22 columns keep the names and order of
@@ -1522,7 +1536,8 @@ length_measured, length_skipped_too_large, cut_off_at_data_edge,
 crosses_region_boundary, touches_unproofread_tile, unresolved_contacts,
 volume_um3_{median,p90,max}, length_um_{median,p90,max} (corrected length),
 length_raw_um_{median,p90,max}, short_object, length_method_skeleton,
-length_method_centre_curve` (counts). Statistics are empty when there are no
+length_method_centre_curve, length_no_skeleton` (counts). The length
+statistics are over `measured` rows only. Statistics are empty when there are no
 values. New metrics are added at the end only.
 
 `delivery/excluded.csv`:
