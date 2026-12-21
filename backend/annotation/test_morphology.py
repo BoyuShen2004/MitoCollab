@@ -34,6 +34,8 @@ from annotation.morphology import (
     smoothed_cable_length_nm,
     skeleton_radii_nm,
     sphericity,
+    surface_area_nm2,
+    surface_mesh,
     width_stats_nm,
 )
 from annotation.test_stitching import StitchRunMixin, decide_all, read_rows, write_tiles
@@ -214,7 +216,9 @@ class SmoothedLengthTests(SimpleTestCase):
     def test_method_version_names_the_parameters(self):
         from annotation.morphology import METHOD_VERSION, SMOOTH_PASSES, SMOOTH_WINDOW_NM
 
-        self.assertTrue(METHOD_VERSION.startswith("morphology/6 "))
+        self.assertTrue(METHOD_VERSION.startswith("morphology/7 "))
+        self.assertIn("surface: marching cubes, isotropic sigma 16 nm, cut at the voxel volume, sphericity from the "
+                      "same surface's volume;", METHOD_VERSION)
         self.assertIn(f"{SMOOTH_WINDOW_NM:g} nm x {SMOOTH_PASSES}", METHOD_VERSION)
         self.assertIn("tortuosity: smoothed longest path / end-to-end", METHOD_VERSION)
         self.assertIn("short_object: smoothed length < 1.5 x largest width", METHOD_VERSION)
@@ -576,6 +580,126 @@ class WidthTests(SimpleTestCase):
         mean, median, _, _ = width_stats_nm(radii, vertices, edges)
         self.assertLess(mean, 20.0)       # unweighted would be 2 * (2 * 5 + 10 * 15) / 12 = 26.7
         self.assertEqual(median, 10.0)
+
+
+# --- surface area and sphericity on analytic shapes ----------------------------
+
+def spheroid_area(a, c):
+    """Exact area of a spheroid with equatorial radius ``a`` and polar semi-axis ``c``."""
+    if c > a:
+        e = math.sqrt(1 - a * a / (c * c))
+        return 2 * math.pi * a * a * (1 + c / (a * e) * math.asin(e))
+    if c < a:
+        e = math.sqrt(1 - c * c / (a * a))
+        return 2 * math.pi * a * a * (1 + (1 - e * e) / e * math.atanh(e))
+    return 4 * math.pi * a * a
+
+
+def analytic_shape(kind, axis, scale):
+    """``(exact volume nm^3, exact area nm^2, inside(points), half extent nm)`` of a shape of
+    size ``scale`` nm with its long (or short, for oblate) axis along array ``axis``."""
+    s = scale
+    if kind == "sphere":
+        return 4 / 3 * math.pi * s ** 3, 4 * math.pi * s ** 2, lambda p: (p ** 2).sum(-1) <= s * s, s
+    if kind == "capsule":       # radius s, straight part 4 s: aspect 3
+        straight = 4 * s
+
+        def inside(p):
+            q = p.copy()
+            q[..., axis] -= np.clip(p[..., axis], -straight / 2, straight / 2)
+            return (q ** 2).sum(-1) <= s * s
+        return (math.pi * s * s * straight + 4 / 3 * math.pi * s ** 3,
+                2 * math.pi * s * straight + 4 * math.pi * s * s, inside, straight / 2 + s)
+    c = {"prolate": 2.5, "oblate": 0.4}[kind] * s
+
+    def inside(p):
+        return sum((p[..., k] / s) ** 2 for k in range(3) if k != axis) + (p[..., axis] / c) ** 2 <= 1
+    return 4 / 3 * math.pi * s * s * c, spheroid_area(s, c), inside, max(s, c)
+
+
+def rasterised(kind, axis, n_voxels, voxel, offset):
+    """The shape scaled to an exact volume of ``n_voxels`` voxels, sampled at voxel centres:
+    ``(mask, exact volume, exact area)``."""
+    voxel = np.asarray(voxel, float)
+    scale = (n_voxels * voxel.prod() / analytic_shape(kind, axis, 1.0)[0]) ** (1 / 3)
+    volume, area, inside, half = analytic_shape(kind, axis, scale)
+    n = np.ceil(2 * half / voxel).astype(int) + 4
+    centre = (n - 1) / 2 * voxel + np.asarray(offset) * voxel
+    grid = np.stack(np.meshgrid(*[np.arange(k) * voxel[i] for i, k in enumerate(n)], indexing="ij"), -1)
+    return inside(grid - centre), volume, area
+
+
+ANALYTIC_SHAPES = (("sphere", 0), ("capsule", 2), ("capsule", 0), ("prolate", 2), ("prolate", 0),
+                   ("oblate", 2), ("oblate", 0))
+SUB_VOXEL_OFFSETS = ((0.0, 0.0, 0.0), (0.37, 0.21, 0.43), (0.5, 0.5, 0.5))
+# voxels: (largest |area error| of one object, |mean area error| over the 21 objects,
+# largest |sphericity - exact sphericity|). Measured worst cases at (30, 8, 8) / (8, 8, 8) nm are
+# in docs/engineering/stitching.md; morphology/6 read up to -58 % and sphericity 1.9 at 200-500.
+SURFACE_TOLERANCE = {200: (0.20, 0.10, 0.13), 500: (0.13, 0.07, 0.10), 2_000: (0.06, 0.03, 0.05),
+                     10_000: (0.03, 0.015, 0.025), 50_000: (0.03, 0.015, 0.025), 200_000: (0.03, 0.015, 0.025)}
+
+
+class SurfaceAreaTests(SimpleTestCase):
+    """Surface area and sphericity against exact values, from 200 to 200,000 voxels."""
+
+    def check_voxel_size(self, voxel):
+        for n_voxels, (one, mean, sph) in SURFACE_TOLERANCE.items():
+            errors = []
+            for kind, axis in ANALYTIC_SHAPES:
+                for offset in SUB_VOXEL_OFFSETS:
+                    mask, volume, area = rasterised(kind, axis, n_voxels, voxel, offset)
+                    m = measure_morphology(mask, voxel)
+                    name = f"{kind} along {'ZYX'[axis]}, {n_voxels} voxels, offset {offset}"
+                    error = m.surface_area_nm2 / area - 1
+                    errors.append(error)
+                    self.assertLess(abs(error), one, name)
+                    self.assertLessEqual(m.sphericity, 1.0, name)
+                    self.assertLess(abs(m.sphericity - sphericity(volume, area)), sph, name)
+            self.assertLess(abs(float(np.mean(errors))), mean, f"{n_voxels} voxels")
+
+    def test_analytic_shapes_on_anisotropic_voxels(self):
+        self.check_voxel_size(VOXEL)
+
+    def test_analytic_shapes_on_isotropic_voxels(self):
+        self.check_voxel_size((8.0, 8.0, 8.0))
+
+    def test_sphericity_never_exceeds_one(self):
+        # Area and volume come from one closed surface, so the isoperimetric inequality holds
+        # whatever the mask: single voxels, one-voxel sheets and rods, random blobs, speckle in
+        # many pieces, on several voxel shapes. Nothing is clamped.
+        rng = np.random.default_rng(0)
+        masks = [np.ones((1, 1, 1), bool), np.ones((1, 1, 2), bool), np.ones((1, 20, 20), bool),
+                 np.ones((1, 1, 30), bool), np.ones((3, 3, 3), bool)]
+        for _ in range(25):
+            field = ndi.gaussian_filter(rng.random((16, 40, 40)), rng.uniform(1, 4))
+            masks.append(field > np.quantile(field, rng.uniform(0.5, 0.98)))
+        for _ in range(10):
+            masks.append(rng.random((10, 30, 30)) < rng.uniform(0.01, 0.2))
+        for kind, axis in ANALYTIC_SHAPES:
+            masks += [rasterised(kind, axis, n, VOXEL, (0.5, 0.5, 0.5))[0] for n in (20, 50, 200, 500)]
+        masks = [mask for mask in masks if mask.any()]     # a 20-voxel shape can miss every voxel centre
+        for voxel in (VOXEL, (8.0, 8.0, 8.0), (40.0, 4.0, 4.0), (5.0, 5.0, 50.0)):
+            for index, mask in enumerate(masks):
+                area, volume = surface_mesh(mask, voxel)
+                self.assertLessEqual(sphericity(volume, area), 1.0, f"mask {index} at {voxel}")
+
+    def test_surface_keeps_the_voxel_volume(self):
+        # The cut is at the level that keeps the voxel count, so the surface encloses about the
+        # object's voxel volume. morphology/6's cut at 0.5 after smoothing enclosed 25-71 % less
+        # at 200 voxels and 2-4 % less at 10,000 (measured on these shapes), while sphericity
+        # paired its area with the full voxel volume.
+        for n_voxels, tolerance in ((200, 0.20), (500, 0.10), (2_000, 0.03), (10_000, 0.015), (50_000, 0.01)):
+            for kind, axis in ANALYTIC_SHAPES:
+                for offset in SUB_VOXEL_OFFSETS:
+                    mask, _, _ = rasterised(kind, axis, n_voxels, VOXEL, offset)
+                    _, enclosed = surface_mesh(mask, VOXEL)
+                    voxel_volume = mask.sum() * VOXEL[0] * VOXEL[1] * VOXEL[2]
+                    self.assertAlmostEqual(enclosed, voxel_volume, delta=tolerance * voxel_volume,
+                                           msg=f"{kind} along {'ZYX'[axis]}, {n_voxels} voxels, offset {offset}")
+
+    def test_empty_mask_has_no_surface(self):
+        self.assertIsNone(surface_mesh(np.zeros((4, 4, 4), bool), VOXEL))
+        self.assertIsNone(surface_area_nm2(np.zeros((4, 4, 4), bool), VOXEL))
 
 
 class ShapeTests(SimpleTestCase):

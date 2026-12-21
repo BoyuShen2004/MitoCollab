@@ -3,6 +3,18 @@
 Notable user-facing and operational changes are recorded here. This project
 follows semantic versioning for tagged releases.
 
+## Unreleased
+
+- Fix the surface-area / sphericity bias (method version `morphology/7`).
+  Surface area is now measured after an isotropic 16 nm Gaussian, cut at the
+  level that keeps the object's voxel volume, and sphericity uses the volume
+  enclosed by that same surface, so it can no longer exceed 1 (it read up to
+  5.85 in the p10 delivery). `surface_area_um2` keeps its meaning, but small
+  objects (under about 2,000 voxels) now read a median 5-13 % larger and
+  closer to the true area; larger objects change by 1-2 %. Lengths and widths
+  are unchanged. See "Surface area and sphericity" in
+  `docs/engineering/stitching.md`.
+
 ## 1.2.0 - 2026-12-15
 
 Release described in the PLOS Computational Biology Software article.
