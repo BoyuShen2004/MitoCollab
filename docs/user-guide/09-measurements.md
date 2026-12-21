@@ -46,18 +46,39 @@ publishing partial results. Ensure label saves have finished before retrying.
 
 - **Voxel count:** number of voxels with this ID.
 - **Volume (µm³):** voxel count multiplied by calibrated voxel volume.
-- **Skeleton cable length (µm):** total length of skeleton edges, rather than
-  the straight-line distance between the object's ends.
+- **Length (µm):** the object's length along its centreline, following its
+  bends, rather than the straight-line distance between its ends. It is
+  corrected for two effects of measuring on voxels: the skeleton steps from
+  voxel to voxel instead of running smoothly, and it stops short of rounded
+  ends. This is the same length the stitching deliveries report.
+- **Raw cable length (µm):** the uncorrected skeleton length, which earlier
+  results reported as **Skeleton cable length**. It is kept only for comparison
+  and reads longer, typically about a third longer on 30 × 8 × 8 nm data. Use
+  **Length** for analysis.
 - **Touches edge:** **Yes** when the object reaches a face of the volume. It is
   probably cut off there, so its volume and length cover only the visible part;
   decide whether to exclude such objects or report them separately. **—** means
   the result was computed before this column existed; run again to fill it in.
-- **Skipped (too large)** in the length column: the object is too large for
+- **Skipped (too large)** in the length columns: the object is too large for
   web skeletonization. Its voxel count and volume are still reported; ask the
   maintainer for an offline measurement of its length.
+- **No skeleton** in the length columns: the object is smaller than 100 voxels,
+  so it has a volume but no length. Results from before corrected lengths
+  showed 0 here.
+
+Results measured before corrected lengths show a single **Skeleton cable
+length** column: that is the raw length. Run measurements again to get the
+corrected length.
 
 The line above the table counts skipped lengths and objects touching the edge.
-Exported CSV includes both as `touches_edge` and `skipped_reason` columns.
+Exported CSV includes both as `touches_edge` and `skipped_reason` columns. It
+also has `length_um` (the corrected length), `length_raw_um` (the raw length),
+and shape features: widths, branch points and endpoints, longest path,
+end-to-end distance, tortuosity, surface area, sphericity, `short_object`
+(objects about as wide as they are long, whose length is closer to a diameter)
+and `length_method`. Empty cells mean the value is not available, not zero. The
+columns and their order match the stitching delivery's `mitochondria.csv`; see
+the [measurement implementation](../engineering/measurements.md#length-corrected-and-raw).
 
 For example, with Z/Y/X spacing of 30/16/16 nm, 100 voxels occupy
 `100 × 0.03 × 0.016 × 0.016 = 0.000768 µm³`.
@@ -66,7 +87,7 @@ This illustrates unit conversion; it is not a recommended spacing value.
 Measurements cover the whole label volume without ROI or task-range clipping.
 Disconnected regions sharing one ID are measured together. Components smaller
 than 100 voxels count toward volume but are excluded from skeletonization, so
-zero cable length does not necessarily mean zero volume.
+an object made only of them has a volume and no length.
 
 ## Recover from failures or outdated results
 

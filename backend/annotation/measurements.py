@@ -1,8 +1,18 @@
-"""Per-instance size and skeleton-length measurements for a label volume.
+"""Per-instance size, length and morphology measurements for a label volume.
 
-Skeleton length is the TEASAR (kimimaro) cable length in physical units:
-the sum of Euclidean edge lengths over the skeleton, with voxel size applied
-once, in the array's (Z, Y, X) axis order.
+The skeleton is the TEASAR (kimimaro) skeleton, voxel size applied once, in
+the array's (Z, Y, X) axis order. ``measure_label_volume`` measures each label
+with ``morphology.measure_morphology``, exactly as ``volume_measure`` does, so
+the website reports the same numbers as ``measure_volume`` and the stitching
+deliveries:
+
+- ``length_um`` is the corrected length (``Morphology.length_smoothed_nm``):
+  the skeleton smoothed along each branch, its ends carried to the object's
+  tip, short unbranched objects measured along their centre curve.
+- ``length_raw_um`` is the raw cable length (sum of skeleton edge lengths),
+  kept for comparison; it reads about a third long on (30, 8, 8) nm data.
+- ``skeleton_length_um`` is the same raw value, kept under its old name for
+  readers of earlier results.
 """
 
 from __future__ import annotations
@@ -28,12 +38,85 @@ class MeasurementError(ValueError):
 
 @dataclass(frozen=True)
 class MitoMeasurement:
+    """One label's measurements. ``None`` means not available: the label was
+    skipped (``skipped_reason``), has no skeleton (below the dust size), or the
+    value is undefined for its skeleton (e.g. no path with two ends). Never 0
+    in place of a missing value, except ``skeleton_length_um`` (below).
+
+    - ``skeleton_length_um``: the **raw** TEASAR cable length, under the name
+      results have always used. 0.0 without a skeleton, ``None`` when skipped,
+      as before. New readers should use ``length_um`` / ``length_raw_um``.
+    - ``length_um``: the corrected length (``Morphology.length_smoothed_nm``),
+      as the delivery CSV's ``length_um``.
+    - ``length_raw_um``: the raw cable length, as the delivery's
+      ``length_raw_um``; ``None`` (not 0) without a skeleton.
+    - ``longest_path_um`` / ``longest_path_raw_um``: the main path's corrected
+      and raw length, as the delivery's columns of the same names.
+    - The rest are ``Morphology``'s features in the delivery's units: widths in
+      nm, lengths in um, surface area in um^2. ``surface_area_um2`` and
+      ``sphericity`` come from the mask, so an object below the dust size has
+      them even though it has no skeleton.
+    """
     label_id: int
     voxel_count: int
     volume_um3: float
     skeleton_length_um: float | None
     touches_edge: bool = False
     skipped_reason: str | None = None
+    length_um: float | None = None
+    length_raw_um: float | None = None
+    length_method: str | None = None
+    short_object: bool | None = None
+    width_mean_nm: float | None = None
+    width_median_nm: float | None = None
+    width_min_nm: float | None = None
+    width_max_nm: float | None = None
+    branch_points: int | None = None
+    endpoints: int | None = None
+    longest_path_um: float | None = None
+    longest_path_raw_um: float | None = None
+    end_to_end_um: float | None = None
+    tortuosity: float | None = None
+    surface_area_um2: float | None = None
+    sphericity: float | None = None
+
+
+# CSV columns of a ``MitoMeasurement`` (``measure_mito`` and the browser export), in the order of
+# the delivery's ``mitochondria.csv``: the corrected length early, the morphology columns in
+# ``stitching_deliver.DELIVERED_MORPHOLOGY`` order, the raw lengths last.
+CSV_FIELDS = ("label_id", "voxel_count", "volume_um3", "length_um", "touches_edge", "skipped_reason",
+              "width_mean_nm", "width_median_nm", "width_min_nm", "width_max_nm", "branch_points", "endpoints",
+              "longest_path_um", "end_to_end_um", "tortuosity", "surface_area_um2", "sphericity",
+              "short_object", "length_method", "length_raw_um", "longest_path_raw_um")
+
+
+def _scaled(value, scale):
+    return None if value is None else value / scale
+
+
+def morphology_fields(morphology) -> dict:
+    """The ``MitoMeasurement`` fields for a ``morphology.Morphology``.
+
+    ``Morphology`` reports ``length_nm`` and ``length_smoothed_nm`` as 0.0 when
+    there is no skeleton; here they are ``None``. A skeleton exists exactly
+    when ``length_method`` is set (``measure_morphology`` sets it then)."""
+    has_skeleton = morphology.length_method is not None
+    return {
+        "skeleton_length_um": morphology.length_nm / 1000.0,
+        "length_um": morphology.length_smoothed_nm / 1000.0 if has_skeleton else None,
+        "length_raw_um": morphology.length_nm / 1000.0 if has_skeleton else None,
+        "length_method": morphology.length_method,
+        "short_object": morphology.short_object,
+        "width_mean_nm": morphology.width_mean_nm, "width_median_nm": morphology.width_median_nm,
+        "width_min_nm": morphology.width_min_nm, "width_max_nm": morphology.width_max_nm,
+        "branch_points": morphology.branch_points, "endpoints": morphology.endpoints,
+        "longest_path_um": _scaled(morphology.longest_path_smoothed_nm, 1e3),
+        "longest_path_raw_um": _scaled(morphology.longest_path_nm, 1e3),
+        "end_to_end_um": _scaled(morphology.end_to_end_nm, 1e3),
+        "tortuosity": morphology.tortuosity,
+        "surface_area_um2": _scaled(morphology.surface_area_nm2, 1e6),
+        "sphericity": morphology.sphericity,
+    }
 
 
 def validate_voxel_size(voxel_size_zyx) -> tuple[float, float, float]:
@@ -117,9 +200,19 @@ def skeleton_length_nm(mask: np.ndarray, voxel_size_zyx, *, dust_size: int = DUS
 def measure_label_volume(path, voxel_size_zyx, *, dust_size: int = DUST_SIZE, max_crop_voxels: int | None = None) -> list[MitoMeasurement]:
     """Measure every nonzero instance in the label volume at ``path``.
 
+    Each label's padded crop goes through ``morphology.measure_morphology``
+    with the array faces the label touches as ``cut_boxes``, as
+    ``volume_measure.measure_label`` does: an end cut off by the edge of the
+    data is not carried to a tip it does not have.
+
     Labels whose padded crop exceeds ``max_crop_voxels`` are reported with
-    ``skipped_reason`` set and no skeleton length, instead of failing the run.
+    ``skipped_reason`` set and no length or morphology, instead of failing the
+    run.
     """
+    # Imported here: morphology and volume_measure import this module.
+    from annotation.morphology import measure_morphology
+    from annotation.volume_measure import outer_face_layers
+
     path = Path(path)
     if not path.exists():
         raise MeasurementError(f"label file not found: {path}")
@@ -129,6 +222,7 @@ def measure_label_volume(path, voxel_size_zyx, *, dust_size: int = DUST_SIZE, ma
     summary = label_summary(path)
     volume = open_label_volume_readonly(path)
     nz, ny, nx = volume.shape
+    volume_box = (0, nz, 0, ny, 0, nx)
 
     results = []
     for entry in summary["labels"]:
@@ -156,14 +250,17 @@ def measure_label_volume(path, voxel_size_zyx, *, dust_size: int = DUST_SIZE, ma
             continue
 
         crop = np.asarray(volume[tuple(slice(a, b) for a, b in bounds)])
-        length_nm = skeleton_length_nm(crop == lid, (vz, vy, vx), dust_size=dust_size)
+        box = (z1, z2, y1, y2, x1, x2)
+        window = tuple(v for bound in bounds for v in bound)
+        morphology = measure_morphology(crop == lid, (vz, vy, vx), dust_size=dust_size,
+                                        cut_boxes=outer_face_layers(box, volume_box, window))
         results.append(
             MitoMeasurement(
                 label_id=lid,
                 voxel_count=count,
                 volume_um3=volume_um3,
-                skeleton_length_um=length_nm / 1000.0,
                 touches_edge=touches_edge,
+                **morphology_fields(morphology),
             )
         )
     return results

@@ -6,10 +6,12 @@ const active = (job: MeasurementJob | null) =>
   job != null && ["queued", "submitted", "running"].includes(job.status);
 const PAGE_SIZE = 50;
 
-const formatLength = (row: MitoMeasurement) =>
-  row.skeleton_length_um == null
-    ? row.skipped_reason === "crop_limit" ? "Skipped (too large)" : "Skipped"
-    : Number(row.skeleton_length_um.toPrecision(6));
+const formatLength = (row: MitoMeasurement, value: number | null | undefined = row.skeleton_length_um) =>
+  value == null
+    ? row.skipped_reason === "crop_limit" ? "Skipped (too large)"
+      : row.skipped_reason ? "Skipped"
+        : "No skeleton"   // below the dust size: no length, never a zero
+    : Number(value.toPrecision(6));
 // Results saved before edge detection existed have no touches_edge field.
 const formatEdge = (row: MitoMeasurement) =>
   row.touches_edge == null ? "—" : row.touches_edge ? "Yes" : "No";
@@ -99,6 +101,8 @@ function MeasurementRun({ volume, source, canRun, runBlocked }: { volume: Volume
   const rows = result?.rows ?? [];
   const skipped = rows.filter(row => row.skeleton_length_um == null).length;
   const atEdge = rows.filter(row => row.touches_edge === true).length;
+  // Results measured before corrected lengths have only the raw cable length.
+  const corrected = rows.some(row => "length_um" in row);
   return (
     <>
       <p className="muted">
@@ -127,8 +131,14 @@ function MeasurementRun({ volume, source, canRun, runBlocked }: { volume: Volume
           {!job.is_current && <p role="status">Outdated result: labels or voxel size changed. Run again to update.</p>}
           <p className="muted">
             {result.method} · Voxel size (Z, Y, X): {result.voxel_size_nm_zyx.join(", ")} nm · {rows.length} labels.
-            {" "}Components below {result.dust_size_voxels} voxels count toward volume, but not skeleton length.
-            {" "}Zero length may indicate filtering, not zero volume.
+            {corrected ? <>
+              {" "}Length is corrected for the skeleton&apos;s voxel staircase and rounded ends; the raw cable length, which reads about a third longer, is kept for comparison.
+              {" "}Components below {result.dust_size_voxels} voxels count toward volume but have no skeleton, so no length.
+            </> : <>
+              {" "}Measured before corrected lengths: this is the raw cable length, which reads about a third long. Run again for the corrected length.
+              {" "}Components below {result.dust_size_voxels} voxels count toward volume, but not skeleton length.
+              {" "}Zero length may indicate filtering, not zero volume.
+            </>}
             {skipped > 0 && <>{" "}{skipped} skipped for length: too large to skeletonize here (volume still reported).</>}
             {atEdge > 0 && <>{" "}{atEdge} touch the volume edge; their length may be cut off.</>}
           </p>
@@ -137,11 +147,16 @@ function MeasurementRun({ volume, source, canRun, runBlocked }: { volume: Volume
               <div className="measurement-table">
                 <table>
                   <caption className="sr-only">Mitochondria measurements from {source} labels</caption>
-                  <thead><tr><th>Label ID</th><th>Voxel count</th><th>Volume (µm³)</th><th>Skeleton cable length (µm)</th><th>Touches edge</th></tr></thead>
+                  <thead><tr><th>Label ID</th><th>Voxel count</th><th>Volume (µm³)</th>
+                    {corrected ? <><th>Length (µm)</th><th>Raw cable length (µm)</th></> : <th>Skeleton cable length (µm)</th>}
+                    <th>Touches edge</th></tr></thead>
                   <tbody>{rows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(row => (
                     <tr key={row.label_id}>
                       <td>{row.label_id}</td><td>{row.voxel_count.toLocaleString()}</td>
-                      <td>{Number(row.volume_um3.toPrecision(6))}</td><td>{formatLength(row)}</td>
+                      <td>{Number(row.volume_um3.toPrecision(6))}</td>
+                      {corrected
+                        ? <><td>{formatLength(row, row.length_um)}</td><td>{formatLength(row, row.length_raw_um)}</td></>
+                        : <td>{formatLength(row)}</td>}
                       <td>{formatEdge(row)}</td>
                     </tr>
                   ))}</tbody>

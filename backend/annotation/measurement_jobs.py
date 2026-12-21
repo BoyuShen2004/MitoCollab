@@ -10,6 +10,7 @@ from django.utils import timezone
 from annotation.label_paths import working_label_rel_path
 from annotation.measurement_spacing import measurement_spacing
 from annotation.measurements import DUST_SIZE, MeasurementError, measure_label_volume, validate_voxel_size
+from annotation.morphology import METHOD_VERSION
 from annotation.visualization.slice_io import resolve_path
 from core.choices import ProcessingJobStatus
 from processing.interfaces import JobResult
@@ -67,7 +68,9 @@ def run_measurement(job):
             "source": job.config["source"],
             "voxel_size_nm_zyx": job.config["input"]["voxel_size_nm_zyx"],
             "dust_size_voxels": DUST_SIZE,
-            "method": "TEASAR (kimimaro)",
+            # Results written before corrected lengths say "TEASAR (kimimaro)" and their rows have
+            # only the raw skeleton_length_um; this tells the two apart.
+            "method": METHOD_VERSION,
             "scope": "Whole label volume; no task-range or ROI clipping.",
         }
         directory = Path(settings.MITO_DATA_ROOT) / "processing_jobs" / str(job.pk)

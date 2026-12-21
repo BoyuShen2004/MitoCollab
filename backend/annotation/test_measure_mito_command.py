@@ -47,9 +47,14 @@ class MeasureMitoCommandTests(TestCase):
         rows = list(csv.DictReader(io.StringIO(out)))
         self.assertEqual([r["label_id"] for r in rows], ["5", "9"])
         self.assertEqual(rows[0]["voxel_count"], "3600")
-        self.assertGreater(float(rows[0]["skeleton_length_um"]), 1.5)
-        self.assertLess(float(rows[0]["skeleton_length_um"]), 1.8)
-        self.assertEqual(float(rows[1]["skeleton_length_um"]), 0.0)
+        # The CSV has the delivery's columns: the raw cable length (what skeleton_length_um was)
+        # is length_raw_um, and length_um is the corrected length, shorter on this tube.
+        self.assertNotIn("skeleton_length_um", rows[0])
+        self.assertGreater(float(rows[0]["length_raw_um"]), 1.5)
+        self.assertLess(float(rows[0]["length_raw_um"]), 1.8)
+        self.assertLess(float(rows[0]["length_um"]), float(rows[0]["length_raw_um"]))
+        # Label 9 is below the dust size: no length, empty rather than 0.
+        self.assertEqual((rows[1]["length_um"], rows[1]["length_raw_um"]), ("", ""))
         self.assertIn("official label", err)
 
     def test_out_writes_csv_file(self):
