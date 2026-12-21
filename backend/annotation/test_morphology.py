@@ -34,6 +34,8 @@ from annotation.morphology import (
     smoothed_cable_length_nm,
     skeleton_radii_nm,
     sphericity,
+    surface_area_nm2,
+    surface_mesh,
     width_stats_nm,
 )
 from annotation.test_stitching import StitchRunMixin, decide_all, read_rows, write_tiles
@@ -214,7 +216,9 @@ class SmoothedLengthTests(SimpleTestCase):
     def test_method_version_names_the_parameters(self):
         from annotation.morphology import METHOD_VERSION, SMOOTH_PASSES, SMOOTH_WINDOW_NM
 
-        self.assertTrue(METHOD_VERSION.startswith("morphology/6 "))
+        self.assertTrue(METHOD_VERSION.startswith("morphology/7 "))
+        self.assertIn("surface: marching cubes, isotropic sigma 16 nm, cut at the voxel volume, sphericity from the "
+                      "same surface's volume;", METHOD_VERSION)
         self.assertIn(f"{SMOOTH_WINDOW_NM:g} nm x {SMOOTH_PASSES}", METHOD_VERSION)
         self.assertIn("tortuosity: smoothed longest path / end-to-end", METHOD_VERSION)
         self.assertIn("short_object: smoothed length < 1.5 x largest width", METHOD_VERSION)
@@ -578,6 +582,126 @@ class WidthTests(SimpleTestCase):
         self.assertEqual(median, 10.0)
 
 
+# --- surface area and sphericity on analytic shapes ----------------------------
+
+def spheroid_area(a, c):
+    """Exact area of a spheroid with equatorial radius ``a`` and polar semi-axis ``c``."""
+    if c > a:
+        e = math.sqrt(1 - a * a / (c * c))
+        return 2 * math.pi * a * a * (1 + c / (a * e) * math.asin(e))
+    if c < a:
+        e = math.sqrt(1 - c * c / (a * a))
+        return 2 * math.pi * a * a * (1 + (1 - e * e) / e * math.atanh(e))
+    return 4 * math.pi * a * a
+
+
+def analytic_shape(kind, axis, scale):
+    """``(exact volume nm^3, exact area nm^2, inside(points), half extent nm)`` of a shape of
+    size ``scale`` nm with its long (or short, for oblate) axis along array ``axis``."""
+    s = scale
+    if kind == "sphere":
+        return 4 / 3 * math.pi * s ** 3, 4 * math.pi * s ** 2, lambda p: (p ** 2).sum(-1) <= s * s, s
+    if kind == "capsule":       # radius s, straight part 4 s: aspect 3
+        straight = 4 * s
+
+        def inside(p):
+            q = p.copy()
+            q[..., axis] -= np.clip(p[..., axis], -straight / 2, straight / 2)
+            return (q ** 2).sum(-1) <= s * s
+        return (math.pi * s * s * straight + 4 / 3 * math.pi * s ** 3,
+                2 * math.pi * s * straight + 4 * math.pi * s * s, inside, straight / 2 + s)
+    c = {"prolate": 2.5, "oblate": 0.4}[kind] * s
+
+    def inside(p):
+        return sum((p[..., k] / s) ** 2 for k in range(3) if k != axis) + (p[..., axis] / c) ** 2 <= 1
+    return 4 / 3 * math.pi * s * s * c, spheroid_area(s, c), inside, max(s, c)
+
+
+def rasterised(kind, axis, n_voxels, voxel, offset):
+    """The shape scaled to an exact volume of ``n_voxels`` voxels, sampled at voxel centres:
+    ``(mask, exact volume, exact area)``."""
+    voxel = np.asarray(voxel, float)
+    scale = (n_voxels * voxel.prod() / analytic_shape(kind, axis, 1.0)[0]) ** (1 / 3)
+    volume, area, inside, half = analytic_shape(kind, axis, scale)
+    n = np.ceil(2 * half / voxel).astype(int) + 4
+    centre = (n - 1) / 2 * voxel + np.asarray(offset) * voxel
+    grid = np.stack(np.meshgrid(*[np.arange(k) * voxel[i] for i, k in enumerate(n)], indexing="ij"), -1)
+    return inside(grid - centre), volume, area
+
+
+ANALYTIC_SHAPES = (("sphere", 0), ("capsule", 2), ("capsule", 0), ("prolate", 2), ("prolate", 0),
+                   ("oblate", 2), ("oblate", 0))
+SUB_VOXEL_OFFSETS = ((0.0, 0.0, 0.0), (0.37, 0.21, 0.43), (0.5, 0.5, 0.5))
+# voxels: (largest |area error| of one object, |mean area error| over the 21 objects,
+# largest |sphericity - exact sphericity|). Measured worst cases at (30, 8, 8) / (8, 8, 8) nm are
+# in docs/engineering/stitching.md; morphology/6 read up to -58 % and sphericity 1.9 at 200-500.
+SURFACE_TOLERANCE = {200: (0.20, 0.10, 0.13), 500: (0.13, 0.07, 0.10), 2_000: (0.06, 0.03, 0.05),
+                     10_000: (0.03, 0.015, 0.025), 50_000: (0.03, 0.015, 0.025), 200_000: (0.03, 0.015, 0.025)}
+
+
+class SurfaceAreaTests(SimpleTestCase):
+    """Surface area and sphericity against exact values, from 200 to 200,000 voxels."""
+
+    def check_voxel_size(self, voxel):
+        for n_voxels, (one, mean, sph) in SURFACE_TOLERANCE.items():
+            errors = []
+            for kind, axis in ANALYTIC_SHAPES:
+                for offset in SUB_VOXEL_OFFSETS:
+                    mask, volume, area = rasterised(kind, axis, n_voxels, voxel, offset)
+                    m = measure_morphology(mask, voxel)
+                    name = f"{kind} along {'ZYX'[axis]}, {n_voxels} voxels, offset {offset}"
+                    error = m.surface_area_nm2 / area - 1
+                    errors.append(error)
+                    self.assertLess(abs(error), one, name)
+                    self.assertLessEqual(m.sphericity, 1.0, name)
+                    self.assertLess(abs(m.sphericity - sphericity(volume, area)), sph, name)
+            self.assertLess(abs(float(np.mean(errors))), mean, f"{n_voxels} voxels")
+
+    def test_analytic_shapes_on_anisotropic_voxels(self):
+        self.check_voxel_size(VOXEL)
+
+    def test_analytic_shapes_on_isotropic_voxels(self):
+        self.check_voxel_size((8.0, 8.0, 8.0))
+
+    def test_sphericity_never_exceeds_one(self):
+        # Area and volume come from one closed surface, so the isoperimetric inequality holds
+        # whatever the mask: single voxels, one-voxel sheets and rods, random blobs, speckle in
+        # many pieces, on several voxel shapes. Nothing is clamped.
+        rng = np.random.default_rng(0)
+        masks = [np.ones((1, 1, 1), bool), np.ones((1, 1, 2), bool), np.ones((1, 20, 20), bool),
+                 np.ones((1, 1, 30), bool), np.ones((3, 3, 3), bool)]
+        for _ in range(25):
+            field = ndi.gaussian_filter(rng.random((16, 40, 40)), rng.uniform(1, 4))
+            masks.append(field > np.quantile(field, rng.uniform(0.5, 0.98)))
+        for _ in range(10):
+            masks.append(rng.random((10, 30, 30)) < rng.uniform(0.01, 0.2))
+        for kind, axis in ANALYTIC_SHAPES:
+            masks += [rasterised(kind, axis, n, VOXEL, (0.5, 0.5, 0.5))[0] for n in (20, 50, 200, 500)]
+        masks = [mask for mask in masks if mask.any()]     # a 20-voxel shape can miss every voxel centre
+        for voxel in (VOXEL, (8.0, 8.0, 8.0), (40.0, 4.0, 4.0), (5.0, 5.0, 50.0)):
+            for index, mask in enumerate(masks):
+                area, volume = surface_mesh(mask, voxel)
+                self.assertLessEqual(sphericity(volume, area), 1.0, f"mask {index} at {voxel}")
+
+    def test_surface_keeps_the_voxel_volume(self):
+        # The cut is at the level that keeps the voxel count, so the surface encloses about the
+        # object's voxel volume. morphology/6's cut at 0.5 after smoothing enclosed 25-71 % less
+        # at 200 voxels and 2-4 % less at 10,000 (measured on these shapes), while sphericity
+        # paired its area with the full voxel volume.
+        for n_voxels, tolerance in ((200, 0.20), (500, 0.10), (2_000, 0.03), (10_000, 0.015), (50_000, 0.01)):
+            for kind, axis in ANALYTIC_SHAPES:
+                for offset in SUB_VOXEL_OFFSETS:
+                    mask, _, _ = rasterised(kind, axis, n_voxels, VOXEL, offset)
+                    _, enclosed = surface_mesh(mask, VOXEL)
+                    voxel_volume = mask.sum() * VOXEL[0] * VOXEL[1] * VOXEL[2]
+                    self.assertAlmostEqual(enclosed, voxel_volume, delta=tolerance * voxel_volume,
+                                           msg=f"{kind} along {'ZYX'[axis]}, {n_voxels} voxels, offset {offset}")
+
+    def test_empty_mask_has_no_surface(self):
+        self.assertIsNone(surface_mesh(np.zeros((4, 4, 4), bool), VOXEL))
+        self.assertIsNone(surface_area_nm2(np.zeros((4, 4, 4), bool), VOXEL))
+
+
 class ShapeTests(SimpleTestCase):
     def test_cylinder(self):
         mask = cylinder_x()
@@ -786,13 +910,15 @@ class SeamSplitTests(StitchRunMixin, SimpleTestCase):
 
 
 class DeliveryColumnTests(SimpleTestCase):
-    def test_delivery_format_2_column_order(self):
-        self.assertEqual(stitching_deliver.DELIVERY_FORMAT_VERSION, 2)
+    def test_delivery_format_4_column_order(self):
+        # Format 3 added surface_volume_um3 at the end of the morphology columns, before the raw lengths.
+        # Format 4 changes no column, only what length_status and the lengths hold without a skeleton.
+        self.assertEqual(stitching_deliver.DELIVERY_FORMAT_VERSION, 4)
         self.assertEqual(stitching_deliver.MITO_FIELDS, (
             *ORIGINAL_MITO_FIELDS,
             "width_mean_nm", "width_median_nm", "width_min_nm", "width_max_nm", "branch_points", "endpoints",
             "longest_path_um", "end_to_end_um", "tortuosity", "surface_area_um2", "sphericity", "short_object",
-            "length_method", "length_raw_um", "longest_path_raw_um"))
+            "length_method", "surface_volume_um3", "length_raw_um", "longest_path_raw_um"))
 
     MEASURED = {"object_id": "5", "volume_um3": "0.1", "skeleton_length_um": "1.5", "skipped_reason": "",
                 "touches_edge": "false", "crosses_region_boundary": "false", "unproofread_tiles": "0",
@@ -821,12 +947,11 @@ class DeliveryColumnTests(SimpleTestCase):
         self.assertEqual(row["core"], "true")
         summary = stitching_deliver.summarise([row], [{n: False for n in stitching_deliver.NOT_CORE_REASONS}])
         self.assertEqual((summary["length_um_median"], summary["length_raw_um_median"]), ("1.1", "1.5"))
-        # No skeleton (every piece under the dust size): both lengths 0, length_method empty.
-        dust, _ = stitching_deliver.mito_row({**measured, "skeleton_length_um": "0.0", "length_smoothed_um": "0.0",
-                                              "longest_path_smoothed_um": "", "longest_path_um": "",
-                                              "length_method": ""}, 1920.0)
+        # No skeleton (every piece under the dust size): measurements.csv has both lengths 0 and
+        # length_method empty; format 4 delivers it as no_skeleton with both lengths empty.
+        dust, _ = stitching_deliver.mito_row(self.DUST, 1920.0)
         self.assertEqual((dust["length_status"], dust["length_um"], dust["length_raw_um"], dust["length_method"]),
-                         ("measured", "0.0", "0.0", ""))
+                         ("no_skeleton", "", "", ""))
         row = {**row, "length_method": "", "short_object": ""}
         summary = stitching_deliver.summarise([row], [{n: False for n in stitching_deliver.NOT_CORE_REASONS}])
         self.assertEqual((row["short_object"], summary["short_object"]), ("", 0))
@@ -840,17 +965,51 @@ class DeliveryColumnTests(SimpleTestCase):
             [{n: False for n in stitching_deliver.NOT_CORE_REASONS}] * 3)
         self.assertEqual((counted["length_method_skeleton"], counted["length_method_centre_curve"]), (1, 1))
 
+    DUST = {**MEASURED, **dict.fromkeys(MORPHOLOGY_FIELDS, ""), "skeleton_length_um": "0.0",
+            "length_smoothed_um": "0.0", "surface_area_um2": "0.05", "surface_volume_um3": "0.004",
+            "sphericity": "0.9"}
+
+    def test_object_without_a_skeleton_is_no_skeleton(self):
+        dust, flags = stitching_deliver.mito_row(self.DUST, 1920.0)
+        self.assertEqual(tuple(dust), stitching_deliver.MITO_FIELDS)
+        self.assertEqual((dust["length_status"], dust["length_um"], dust["length_raw_um"], dust["longest_path_um"],
+                          dust["longest_path_raw_um"], dust["length_method"]), ("no_skeleton", "", "", "", "", ""))
+        # Everything that does not need a skeleton is still delivered.
+        self.assertEqual((dust["volume_um3"], dust["surface_area_um2"], dust["surface_volume_um3"], dust["sphericity"],
+                          dust["core"]), ("0.1", "0.05", "0.004", "0.9", "true"))
+        measured = {**self.DUST, "skeleton_length_um": "1.5", "length_smoothed_um": "1.1", "length_method": "skeleton"}
+        row, row_flags = stitching_deliver.mito_row(measured, 1920.0)
+        self.assertEqual(row["length_status"], "measured")
+        # The dust object is left out of the length statistics and counted on its own.
+        summary = stitching_deliver.summarise([row, dust, dust], [row_flags, flags, flags])
+        self.assertEqual((summary["objects"], summary["length_measured"], summary["length_no_skeleton"],
+                          summary["length_skipped_too_large"]), (3, 1, 2, 0))
+        self.assertEqual((summary["length_um_median"], summary["length_um_max"], summary["length_raw_um_median"],
+                          summary["length_raw_um_max"]), ("1.1", "1.1", "1.5", "1.5"))
+        self.assertEqual(summary["volume_um3_median"], "0.1")      # still in the volume statistics
+        only_dust = stitching_deliver.summarise([dust], [flags])
+        self.assertEqual((only_dust["length_measured"], only_dust["length_no_skeleton"], only_dust["length_um_median"],
+                          only_dust["length_raw_um_max"]), (0, 1, "", ""))
+        self.assertIsNone(stitching_deliver.raw_length_excess([dust]))
+
+    def test_measurements_without_length_method_are_refused(self):
+        # Without the column, an object with no skeleton cannot be told apart from a measured one.
+        old = {k: v for k, v in self.DUST.items() if k != "length_method"}
+        with self.assertRaisesMessage(stitching_deliver.StitchingError, "no length_method column"):
+            stitching_deliver.mito_row(old, 1920.0)
+
     def test_raw_length_excess_comes_from_the_rows(self):
         def row(raw, corrected, status="measured"):
             return {"length_raw_um": raw, "length_um": corrected, "length_status": status}
 
-        rows = [row("1.3", "1.0"), row("2.4", "2.0"), row("1.5", "1.0"), row("0.0", "0.0"),
+        rows = [row("1.3", "1.0"), row("2.4", "2.0"), row("1.5", "1.0"), row("", "", "no_skeleton"),
                 row("", "", "skipped_too_large")]
         median, low, high = stitching_deliver.raw_length_excess(rows)
         self.assertAlmostEqual(median, 30.0)
         self.assertAlmostEqual(low, np.percentile([30.0, 20.0, 50.0], 10))
         self.assertAlmostEqual(high, np.percentile([30.0, 20.0, 50.0], 90))
-        self.assertIsNone(stitching_deliver.raw_length_excess([row("0.0", "0.0"), row("", "", "skipped_too_large")]))
+        self.assertIsNone(stitching_deliver.raw_length_excess([row("", "", "no_skeleton"),
+                                                               row("", "", "skipped_too_large")]))
         self.assertIn("(most objects -2 to 40 %", stitching_deliver.raw_length_sentence((30.0, -2.0, 40.0)))
         self.assertIn("reads a median 30 % longer than the corrected length",
                       "\n".join(stitching_deliver.readme_changes_lines((30.0, 20.0, 50.0))))
@@ -862,9 +1021,9 @@ class DeliveryColumnTests(SimpleTestCase):
             "volume_um3_p90", "volume_um3_max", "length_um_median", "length_um_p90", "length_um_max"))
         self.assertEqual(stitching_deliver.SUMMARY_METRICS[14:], (
             "length_raw_um_median", "length_raw_um_p90", "length_raw_um_max", "short_object",
-            "length_method_skeleton", "length_method_centre_curve"))
-        self.assertEqual(MORPHOLOGY_FIELDS[-4:],
-                         ("length_smoothed_um", "longest_path_smoothed_um", "short_object", "length_method"))
+            "length_method_skeleton", "length_method_centre_curve", "length_no_skeleton"))
+        self.assertEqual(MORPHOLOGY_FIELDS[-5:], ("length_smoothed_um", "longest_path_smoothed_um", "short_object",
+                                                  "length_method", "surface_volume_um3"))
 
     def test_readme_documents_every_morphology_column(self):
         docs = stitching_deliver._column_docs(VOXEL)
@@ -883,14 +1042,70 @@ class DeliveryColumnTests(SimpleTestCase):
         self.assertNotIn("length_smoothed_um", text + "".join(docs.values()))
         changes = "\n".join(stitching_deliver.readme_changes_lines())
         self.assertIn("## Changes from the previous delivery", changes)
-        self.assertIn("This is delivery format 2.", changes)
-        self.assertIn("**Volumes and counts are unchanged**", changes)
+        self.assertIn("This is delivery format 4 (measurement method `morphology/7`).", changes)
+        self.assertIn("**Objects without a skeleton have `length_status` = `no_skeleton`.**", changes)
+        self.assertIn("**If you filtered on `length_status` = `measured` to mean every valid object**", changes)
+        self.assertIn("In format 3, the previous change:", changes)
+        self.assertIn("**Surface area and sphericity changed.**", changes)
+        self.assertIn("objects under about 2,000 voxels now have a median 5-13 % larger `surface_area_um2`", changes)
+        self.assertIn("**New column `surface_volume_um3`**", changes)
+        self.assertIn("In format 2:", changes)
+        self.assertIn("**Lengths were corrected, and became shorter.**", changes)
         self.assertIn("**Ends.**", text)
         self.assertIn("**Skeleton or centre curve (`length_method`).**", text)
         self.assertIn("less path is left between them than 100 nm or the largest radius", text)
         self.assertIn("`tortuosity` their ratio", text)
         self.assertIn("is not extended", text)
         self.assertIn("Euclidean distance", text)
+
+    def test_readme_defines_sphericity_from_the_surface_volume(self):
+        docs = stitching_deliver._column_docs(VOXEL)
+        text = "\n".join(stitching_deliver.readme_length_lines("Crop sentence.", 1000))
+        for where in (docs["sphericity"], text):
+            self.assertIn("surface_volume_um3", where)
+            self.assertIn("**not**", where)
+            self.assertIn("recomputing it from `volume_um3` will not reproduce", where)
+        self.assertIn("`volume_um3` is still the voxel-count volume and is the one to use for volume.", text)
+        self.assertIn("For the mitochondrion's volume use `volume_um3`", docs["surface_volume_um3"])
+        self.assertIn("Gaussian of 16 nm, the same physical width along every axis", text)
+        self.assertIn("cut at the level that keeps the object's voxel count", text)
+        self.assertNotIn(" voxel). Without smoothing", text)        # the morphology/6 wording
+
+    def test_measurements_without_the_surface_volume_are_refused(self):
+        # A measurements.csv written before surface_volume_um3 has an area whose sphericity the
+        # delivery could not reproduce; like one without the corrected length, it must be rerun.
+        measured = {**self.MEASURED, **dict.fromkeys(MORPHOLOGY_FIELDS, ""), "length_smoothed_um": "1.1",
+                    "surface_area_um2": "0.5", "sphericity": "0.8"}
+        with self.assertRaisesMessage(stitching_deliver.StitchingError, "surface_volume_um3"):
+            stitching_deliver.mito_row(measured, 1920.0)
+        row, _ = stitching_deliver.mito_row({**measured, "surface_volume_um3": "0.03"}, 1920.0)
+        self.assertEqual((row["surface_area_um2"], row["surface_volume_um3"]), ("0.5", "0.03"))
+        # A skipped object has neither, and still delivers.
+        row, _ = stitching_deliver.mito_row({**self.MEASURED, **dict.fromkeys(MORPHOLOGY_FIELDS, ""),
+                                             "skeleton_length_um": "", "skipped_reason": "crop_limit"}, 1920.0)
+        self.assertEqual((row["surface_area_um2"], row["surface_volume_um3"], row["sphericity"]), ("", "", ""))
+
+    def test_delivered_sphericity_is_reproducible_from_delivered_columns(self):
+        # The delivered sphericity is exactly pi^(1/3) (6 V)^(2/3) / A of the delivered
+        # surface_volume_um3 and surface_area_um2 (to rounding), never above 1, from 200 to 200,000
+        # voxels. From volume_um3 instead it does not reproduce, and small objects read above 1.
+        from_voxel_volume = []
+        for n_voxels in (200, 500, 2_000, 10_000, 50_000, 200_000):
+            for kind, axis in ANALYTIC_SHAPES:
+                mask, _, _ = rasterised(kind, axis, n_voxels, VOXEL, (0.37, 0.21, 0.43))
+                voxel_nm3 = VOXEL[0] * VOXEL[1] * VOXEL[2]
+                volume_um3 = repr(int(mask.sum()) * voxel_nm3 / 1e9)
+                m = measure_morphology(mask, VOXEL)
+                row, _ = stitching_deliver.mito_row({**self.MEASURED, "volume_um3": volume_um3,
+                                                     "skeleton_length_um": repr(m.length_nm / 1000.0),
+                                                     **m.row()}, voxel_nm3)
+                name = f"{kind} along {'ZYX'[axis]}, {n_voxels} voxels"
+                area_nm2 = float(row["surface_area_um2"]) * 1e6
+                recomputed = sphericity(float(row["surface_volume_um3"]) * 1e9, area_nm2)
+                self.assertAlmostEqual(recomputed, float(row["sphericity"]), delta=1e-12, msg=name)
+                self.assertLessEqual(recomputed, 1.0, name)
+                from_voxel_volume.append(sphericity(float(row["volume_um3"]) * 1e9, area_nm2) / recomputed)
+        self.assertGreater(max(abs(r - 1) for r in from_voxel_volume), 0.05)
 
 
 @skipUnless(ts is not None, "tensorstore is not installed")
@@ -923,7 +1138,16 @@ class MeasureVolumeMorphologyTests(SimpleTestCase):
         self.assertNotEqual(rows[4]["surface_area_um2"], "")
         self.assertIn("How width and shape are measured", (result.out / "README.md").read_text())
         self.assertIn(f"- Method version: `{METHOD_VERSION}`.", (result.out / "README.md").read_text())
-        self.assertIn("- Delivery format version: 2.", (result.out / "README.md").read_text())
+        self.assertIn("- Delivery format version: 4.", (result.out / "README.md").read_text())
+        # Label 4 has no skeleton (delivery format 4: no_skeleton, no length).
+        self.assertEqual((rows[4]["length_status"], rows[4]["length_um"], rows[4]["length_raw_um"]),
+                         ("no_skeleton", "", ""))
+        self.assertTrue(METHOD_VERSION.startswith("morphology/7 "))
+        # The enclosed volume is delivered wherever there is a surface area, also without a skeleton.
+        self.assertEqual(rows[9]["surface_volume_um3"], repr(expected.surface_volume_nm3 / 1e9))
+        self.assertNotEqual(rows[4]["surface_volume_um3"], "")
+        for row in rows.values():
+            self.assertEqual(row["surface_volume_um3"] == "", row["surface_area_um2"] == "")
         self.assertIn("## Changes from the previous delivery", (result.out / "README.md").read_text())
         self.assertEqual(result.run["method_version"], METHOD_VERSION)
         self.assertIn(f"method: {METHOD_VERSION}", logs)

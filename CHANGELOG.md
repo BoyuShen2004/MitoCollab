@@ -16,6 +16,33 @@ follows semantic versioning for tagged releases.
   columns in the delivery's order and no longer have a `skeleton_length_um`
   column. Results from earlier runs are not rewritten; run again for corrected
   lengths. Web runs take about 1.8 times as long.
+- Fix the surface-area / sphericity bias (method version `morphology/7`).
+  Surface area is now measured after an isotropic 16 nm Gaussian, cut at the
+  level that keeps the object's voxel volume, and sphericity uses the volume
+  enclosed by that same surface, so it can no longer exceed 1 (it read up to
+  5.85 in the p10 delivery). `surface_area_um2` keeps its meaning, but small
+  objects (under about 2,000 voxels) now read a median 5-13 % larger and
+  closer to the true area; larger objects change by 1-2 %. Lengths and widths
+  are unchanged. See "Surface area and sphericity" in
+  `docs/engineering/stitching.md`.
+- Delivery format 3: `mitochondria.csv` gains `surface_volume_um3` (before the
+  raw lengths), the volume enclosed by the surface that `surface_area_um2`
+  measures, so the delivered `sphericity` can be reproduced from delivered
+  columns and stays at or below 1. The README now says sphericity is computed
+  from it and not from `volume_um3` (still the voxel-count volume, the one to
+  use for volume), describes the 16 nm isotropic smoothing, and notes how
+  `surface_area_um2` and `sphericity` changed since format 2. `stitch_deliver`
+  refuses a `measurements.csv` written before this column; rerun
+  `stitch_measure`.
+- Delivery format 4: objects without a skeleton (every piece under the
+  100-voxel dust size) get `length_status` = `no_skeleton` with empty
+  `length_um` and `length_raw_um`, instead of `measured` with length 0. They
+  drop out of `length_measured` and the `length_um_*` / `length_raw_um_*`
+  statistics, and the new `summary.csv` metric `length_no_skeleton` (last)
+  counts them. Applies to `stitch_deliver` and `measure_volume`. Anyone who
+  filtered on `length_status == "measured"` to mean every valid object now
+  needs `length_status != "skipped_too_large"`; the README says so.
+  `measurements.csv` and the measurements themselves are unchanged.
 
 ## 1.2.0 - 2026-12-15
 

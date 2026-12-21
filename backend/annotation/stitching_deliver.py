@@ -35,7 +35,7 @@ from annotation.morphology import (
     SHORT_OBJECT_ASPECT,
     SMOOTH_PASSES,
     SMOOTH_WINDOW_NM,
-    SURFACE_SIGMA,
+    SURFACE_SIGMA_NM,
 )
 from annotation.stitching import (
     IN_REGION,
@@ -61,7 +61,13 @@ NOT_CORE_REASONS = ("cut_off_at_data_edge", "crosses_region_boundary", "touches_
 #   2: length_um and longest_path_um are the corrected (smoothed, end-capped) lengths; the raw
 #      ones moved to the end as length_raw_um and longest_path_raw_um; summary length_um_* use
 #      the corrected length and the raw statistics are length_raw_um_*.
-DELIVERY_FORMAT_VERSION = 2
+#   3: surface_volume_um3 added (before the raw lengths), the volume enclosed by the surface that
+#      surface_area_um2 measures; sphericity is computed from those two (morphology/7), and
+#      surface_area_um2 and sphericity values changed with morphology/7.
+#   4: objects without a skeleton (every piece under the dust size) have length_status no_skeleton
+#      and empty length_um and length_raw_um (they were measured with length 0), so they drop out of
+#      the summary length statistics; summary metric length_no_skeleton added at the end.
+DELIVERY_FORMAT_VERSION = 4
 # measurements.csv columns that are delivered under another name (the delivery's primary length).
 CORRECTED_LENGTHS = {"length_um": "length_smoothed_um", "longest_path_um": "longest_path_smoothed_um"}
 RAW_LENGTHS = {"length_raw_um": "skeleton_length_um", "longest_path_raw_um": "longest_path_um"}
@@ -80,10 +86,11 @@ SUMMARY_METRICS = ("objects", "multi_tile", "length_measured", "length_skipped_t
                    "length_um_median", "length_um_p90", "length_um_max",
                    # Added later: new metrics go at the end.
                    "length_raw_um_median", "length_raw_um_p90", "length_raw_um_max",
-                   "short_object", "length_method_skeleton", "length_method_centre_curve")
+                   "short_object", "length_method_skeleton", "length_method_centre_curve",
+                   "length_no_skeleton")
 EXCLUDED_FIELDS = ("mito_id", "excluded_global_ids", "n_tiles", "tiles", "volume_um3", "reaches_region")
 DELIVERY_FILES = ("mitochondria.csv", "summary.csv", "excluded.csv", "README.md")
-MEASURED, SKIPPED_TOO_LARGE = "measured", "skipped_too_large"
+MEASURED, SKIPPED_TOO_LARGE, NO_SKELETON = "measured", "skipped_too_large", "no_skeleton"
 
 
 def _bool(flag: bool) -> str:
@@ -216,13 +223,25 @@ def core_flags(r: dict) -> dict[str, bool]:
 def mito_row(r: dict, voxel_nm3: float) -> tuple[dict, dict[str, bool]]:
     flags = core_flags(r)
     if r["skeleton_length_um"]:
-        status = MEASURED
-        # Every measured object has a corrected length (0.0 when it has no skeleton); only a
+        # Every object that was not skipped has a corrected length (0.0 when it has no skeleton); only a
         # measurements.csv written before the corrected length existed lacks it.
         if not r.get("length_smoothed_um"):
             raise StitchingError(f"measurements.csv: object {r['object_id']} has a raw length but no "
                                  "length_smoothed_um, which the delivery's length_um needs; it was written by "
                                  "an older stitch_measure. Rerun stitch_measure (phase 6)")
+        # Sphericity comes from the surface's own enclosed volume (morphology/7), which the
+        # delivery must carry alongside the area; a measurements.csv from before has only the area.
+        if r.get("surface_area_um2") and not r.get("surface_volume_um3"):
+            raise StitchingError(f"measurements.csv: object {r['object_id']} has a surface area but no "
+                                 "surface_volume_um3, which sphericity is computed from; it was written by an "
+                                 "older stitch_measure. Rerun stitch_measure (phase 6)")
+        # length_method is empty exactly when the skeletoniser made no skeleton (every piece under the
+        # dust size); it tells those objects apart from measured ones, so it must be there.
+        if "length_method" not in r:
+            raise StitchingError(f"measurements.csv: object {r['object_id']} has no length_method column, which "
+                                 "tells objects without a skeleton apart; it was written by an older "
+                                 "stitch_measure. Rerun stitch_measure (phase 6)")
+        status = MEASURED if r["length_method"] else NO_SKELETON
     elif r["skipped_reason"] == SKIPPED_CROP_LIMIT:
         status = SKIPPED_TOO_LARGE
     else:
@@ -242,6 +261,8 @@ def mito_row(r: dict, voxel_nm3: float) -> tuple[dict, dict[str, bool]]:
         **{f: r.get(CORRECTED_LENGTHS.get(f, f), "") for f in DELIVERED_MORPHOLOGY},
         **{f: r.get(source, "") for f, source in RAW_LENGTHS.items()},
     }
+    if status == NO_SKELETON:       # no length was measured: empty, not 0
+        row["length_um"] = row["length_raw_um"] = ""
     return row, flags
 
 
@@ -258,6 +279,7 @@ def summarise(rows: list[dict], flags: list[dict]) -> dict[str, object]:
         "objects": len(rows), "multi_tile": sum(r["n_tiles"] > 1 for r in rows),
         "length_measured": len(lengths),
         "length_skipped_too_large": sum(r["length_status"] == SKIPPED_TOO_LARGE for r in rows),
+        "length_no_skeleton": sum(r["length_status"] == NO_SKELETON for r in rows),
         **{name: sum(f[name] for f in flags) for name in NOT_CORE_REASONS},
     }
     out.update(zip(("volume_um3_median", "volume_um3_p90", "volume_um3_max"), _stats(volumes)))
@@ -280,8 +302,8 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
         "volume_um3": "Volume of the whole mitochondrion in µm³ (voxel count × voxel volume), including any part "
                       "outside the region.",
         "length_um": "Length in µm along the centreline, tip to tip, branches included: the corrected length "
-                     "(see *How length is measured*). Use this length. 0 when the object has no skeleton "
-                     "(`length_method` empty); empty when `length_status` is `skipped_too_large`.",
+                     "(see *How length is measured*). Use this length. Empty when `length_status` is not "
+                     "`measured`: `skipped_too_large` or `no_skeleton`.",
         "volume_in_region_um3": "Volume of the part inside the region, in µm³.",
         "frac_in_region": "Fraction of the mitochondrion's voxels inside the region (0 to 1; 1 means entirely "
                           "inside).",
@@ -294,8 +316,10 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
                                    "part was not proofread.",
         "touches_unproofread_tile": "`true` when one of its tiles still holds automatic predictions, not "
                                     "proofread labels.",
-        "length_status": "`measured`, or `skipped_too_large` when the object was too large to skeletonise "
-                         "(its volume is still exact).",
+        "length_status": "`measured`; `skipped_too_large` when the object was too large to skeletonise; or "
+                         f"`no_skeleton` when every connected piece of it is under {DUST_SIZE} voxels, so the "
+                         "skeletoniser ignored it (see *Objects without a skeleton*). Its volume is exact either "
+                         "way. Only `measured` objects have a length.",
         "bbox_z0": "Bounding box, lowest z (voxels, inclusive).",
         "bbox_z1": "Bounding box, end z (voxels, exclusive: the box covers z0 to z1 − 1).",
         "bbox_y0": "Bounding box, lowest y (voxels, inclusive).",
@@ -331,9 +355,13 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
                       "more its main path curves. Side branches do not count. For `centre_curve` objects it is "
                       "the length of the curve ÷ the distance between its two tips (straight test objects "
                       "that short read 1.00 to 1.01).",
-        "surface_area_um2": "Surface area in µm². Empty when `length_status` is `skipped_too_large`.",
-        "sphericity": "How close the shape is to a sphere: the surface of a sphere of the same volume divided by "
-                      "`surface_area_um2`. 1 for a sphere, about 0.6 for a rod five times longer than wide.",
+        "surface_area_um2": "Surface area in µm² (see *How width and shape are measured*). Empty when "
+                            "`length_status` is `skipped_too_large`.",
+        "sphericity": "How close the shape is to a sphere: 1 for a sphere, about 0.6 for a rod five times longer "
+                      "than wide, never above 1. Computed from `surface_volume_um3` and `surface_area_um2` (the "
+                      "volume and area of one surface), as π^(1/3) × (6 × `surface_volume_um3`)^(2/3) ÷ "
+                      "`surface_area_um2`, **not** from `volume_um3`: recomputing it from `volume_um3` will not "
+                      "reproduce this column, and for small objects can give a value above 1.",
         "short_object": f"`true` when `length_um` is below {SHORT_OBJECT_ASPECT:g} times `width_max_nm`: "
                         "the object is about as wide as it is long, so its length is closer to a diameter "
                         "and its `tortuosity` says little (see *How length is measured*). Prefer volume and "
@@ -341,15 +369,19 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
         "length_method": "How `length_um` was measured: `skeleton` (along the smoothed skeleton, ends "
                          "carried to the tips) or `centre_curve` (a very short unbranched mitochondrion, measured "
                          "along the curve through the centres of its cross-sections). The exact rule is under "
-                         "*How length is measured*. Empty when there is no skeleton: the object was too large "
-                         f"(`skipped_too_large`), or every connected piece of it is under {DUST_SIZE} voxels, "
-                         "so the skeletoniser ignores it and `length_um` and `length_raw_um` are 0 (see *Objects "
-                         "without a skeleton*). Does not affect `core`.",
+                         "*How length is measured*. Empty exactly when `length_status` is not `measured`: "
+                         "`skipped_too_large`, or `no_skeleton` (see *Objects without a skeleton*). Does not "
+                         "affect `core`.",
+        "surface_volume_um3": "Volume in µm³ enclosed by the surface whose area is `surface_area_um2`: the "
+                              "volume `sphericity` is computed from. It is close to `volume_um3` but not equal "
+                              "(within about 1 % from 10,000 voxels up; for objects of a few hundred voxels "
+                              "up to about 17 % lower or 8 % higher). For the mitochondrion's volume use `volume_um3`, the voxel "
+                              "count. Empty exactly when `surface_area_um2` is empty.",
         "length_raw_um": "Raw cable length in µm: the sum of the skeleton's edge lengths, with no smoothing and "
                          "no end correction. This is what `length_um` held in earlier deliveries. Kept only for "
                          "comparison with them; it reads long (how much on this dataset is under *How length is "
-                         "measured*). Empty when `length_status` is "
-                         "`skipped_too_large`.",
+                         "measured*). Empty when `length_status` is not "
+                         "`measured`.",
         "longest_path_raw_um": "Raw length in µm of the main path, as `longest_path_um` held in earlier "
                                "deliveries. Runs long like `length_raw_um`; kept only for comparison.",
     }
@@ -359,7 +391,8 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
 SUMMARY_DOCS = {
     "objects": "number of mitochondria",
     "multi_tile": "how many span two or more tiles",
-    "length_measured": "how many have a measured length",
+    "length_measured": "how many have a measured length (`length_status` = `measured`); the length "
+                       "statistics are over these",
     "length_skipped_too_large": "how many were too large to skeletonise",
     "cut_off_at_data_edge": "how many are cut off at the data edge",
     "crosses_region_boundary": "how many cross the region boundary",
@@ -378,6 +411,8 @@ SUMMARY_DOCS = {
     "short_object": "how many are flagged `short_object` (about as wide as long)",
     "length_method_skeleton": "how many have `length_method` = `skeleton`",
     "length_method_centre_curve": "how many have `length_method` = `centre_curve`",
+    "length_no_skeleton": "how many have no skeleton (`length_status` = `no_skeleton`): every piece under "
+                          f"{DUST_SIZE} voxels, so no length",
 }
 EXCLUDED_DOCS = {
     "mito_id": "the excluded object",
@@ -413,7 +448,7 @@ def readme_files_lines(mito_text: str) -> list[str]:
 def raw_length_excess(rows: list[dict]) -> tuple[float, float, float] | None:
     """How much longer ``length_raw_um`` is than ``length_um`` in this delivery, in percent:
     ``(median, 10th percentile, 90th percentile)`` over measured objects with a positive
-    ``length_um`` (objects without a skeleton have 0 for both). ``None`` when there are none."""
+    ``length_um``. ``None`` when there are none."""
     excess = [100.0 * (float(r["length_raw_um"]) / float(r["length_um"]) - 1.0) for r in rows
               if r["length_status"] == MEASURED and r["length_um"] and float(r["length_um"]) > 0]
     if not excess:
@@ -442,20 +477,43 @@ def readme_changes_lines(excess: tuple[float, float, float] | None = None) -> li
     return [
         "## Changes from the previous delivery",
         "",
-        f"This is delivery format {DELIVERY_FORMAT_VERSION}.",
+        f"This is delivery format {DELIVERY_FORMAT_VERSION} (measurement method `morphology/7`).",
         "",
-        "- **Lengths are now corrected, and shorter.** `length_um` and `longest_path_um` now hold the corrected "
-        "lengths (skeleton smoothed, ends carried to the tips; see *How length is measured*). Earlier "
-        f"deliveries put the raw cable length in these columns, {how_long}, so the same mitochondrion now has "
-        "a shorter `length_um`.",
-        "- The raw lengths are still given, at the end of each row, as `length_raw_um` and "
+        f"- **Objects without a skeleton have `length_status` = `no_skeleton`.** A mitochondrion all of whose "
+        f"pieces are under {DUST_SIZE} voxels gets no skeleton (see *Objects without a skeleton*). Format 3 "
+        "listed it as `measured` with `length_um` and `length_raw_um` 0; now both are empty and it no longer "
+        "counts in `length_measured` or the `length_um_*` and `length_raw_um_*` statistics, which are therefore "
+        "over objects with a real length. The new `summary.csv` metric `length_no_skeleton` counts them. "
+        "**If you filtered on `length_status` = `measured` to mean every valid object** (for example for volume "
+        "statistics), that filter now leaves these objects out: filter on `length_status` != "
+        "`skipped_too_large`, or not on `length_status` at all, to keep them. Nothing else about them changed.",
+        "",
+        "In format 3, the previous change:",
+        "",
+        "- **Surface area and sphericity changed.** `surface_area_um2` is now measured on a surface smoothed "
+        "by the same physical width along every axis and cut so that it keeps the object's voxel volume (see "
+        "*How width and shape are measured*). Before, the smoothing was one voxel (30 nm along Z, 8 nm along X "
+        "and Y), which shrank small objects: their area read low and their sphericity could exceed 1. "
+        "Estimated on test objects, not on this dataset: objects under about 2,000 voxels now have a median "
+        "5-13 % larger `surface_area_um2` and a lower `sphericity` (by about 0.1, and none above 1); objects "
+        "of 2,000-10,000 voxels change by about 1 %; larger ones have 1-2 % less area and sphericity higher "
+        "by under 0.01.",
+        "- **New column `surface_volume_um3`**, before the raw lengths: the volume enclosed by that surface, "
+        "from which `sphericity` is now computed. `volume_um3` is unchanged and is still the volume to use.",
+        "- Lengths, widths, paths, `tortuosity`, flags, `core`, boxes, centroids and volumes did not change.",
+        "",
+        "In format 2:",
+        "",
+        "- **Lengths were corrected, and became shorter.** `length_um` and `longest_path_um` hold the corrected "
+        "lengths (skeleton smoothed, ends carried to the tips; see *How length is measured*). Format 1 "
+        f"deliveries put the raw cable length in these columns, {how_long}, so the same mitochondrion has "
+        "a shorter `length_um` from format 2 on.",
+        "- The raw lengths are given, at the end of each row, as `length_raw_um` and "
         "`longest_path_raw_um`, for comparison with earlier deliveries. The columns `length_smoothed_um` and "
-        "`longest_path_smoothed_um` are gone: their values are now `length_um` and `longest_path_um`.",
-        "- In `summary.csv`, `length_um_median`, `length_um_p90` and `length_um_max` now describe the corrected "
+        "`longest_path_smoothed_um` are gone: their values are `length_um` and `longest_path_um`.",
+        "- In `summary.csv`, `length_um_median`, `length_um_p90` and `length_um_max` describe the corrected "
         "length; the raw statistics are `length_raw_um_median`, `length_raw_um_p90` and `length_raw_um_max` "
         "(in place of `length_smoothed_um_*`).",
-        "- **Volumes and counts are unchanged**, and so are every flag, `core`, the boxes, centroids, widths, "
-        "`tortuosity` and the other shape columns.",
         "",
     ]
 
@@ -523,8 +581,8 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
         "uses for single volumes; TEASAR scale 1.5, const 500 nm unless stated below). The voxel size above is "
         "passed in, so the skeleton is in nm. `length_um` is the **cable length** of that skeleton after "
         "correcting it (below): the sum of the lengths of all its edges, so branches count. Pieces smaller than "
-        f"{DUST_SIZE} voxels are ignored by the skeletoniser, so a very small mitochondrion can have length 0 "
-        "(*Objects without a skeleton*, below).",
+        f"{DUST_SIZE} voxels are ignored by the skeletoniser, so a very small mitochondrion can have no "
+        "length (*Objects without a skeleton*, below).",
         "",
         "A mitochondrion that is cut off at the edge of the imaged data is skeletonised like any other. The "
         "skeletoniser would otherwise treat the cut as a joint to a neighbouring block and start the skeleton "
@@ -594,12 +652,13 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
         "",
         f"**Objects without a skeleton.** The skeletoniser ignores every connected piece under {DUST_SIZE} "
         "voxels. A mitochondrion all of whose pieces are that small (a tiny object, or a few small fragments "
-        "that make up one object) gets no skeleton. It is still `measured`: `length_um` and `length_raw_um` "
-        "are 0, and `length_method`, `short_object`, the widths, the skeleton counts, `longest_path_um`, "
+        "that make up one object) gets no skeleton and has `length_status` = `no_skeleton`: `length_um`, "
+        "`length_raw_um`, `length_method`, `short_object`, the widths, the skeleton counts, `longest_path_um`, "
         "`end_to_end_um` and `tortuosity` are empty; its volume, surface area, sphericity, box and centroid are "
-        "measured as usual. Such objects count with length 0 in the length statistics of `summary.csv`, and "
-        "are the measured objects that neither `length_method_skeleton` nor `length_method_centre_curve` "
-        "counts. Filter on `length_method` to leave them out.",
+        "measured as usual. Such objects are left out of the length statistics of `summary.csv` (they are not "
+        "in `length_measured`) and counted in `length_no_skeleton`. They are still mitochondria: keep them "
+        "for counts and volume statistics (filter on `length_status` != `skipped_too_large`, not on "
+        "`length_status` = `measured`).",
         "",
         "## How width and shape are measured",
         "",
@@ -622,11 +681,18 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
         "left out, and the corrected length is used because the raw one runs long even on a straight object. For mitochondria "
         "measured along their centre curve (`length_method`) it is that curve over the distance between its "
         "tips.",
-        f"- **Surface area** is the area of a triangle mesh (marching cubes) around the voxels, after smoothing "
-        f"them slightly (Gaussian, {SURFACE_SIGMA:g} voxel). Without smoothing, voxel steps inflate the area by "
-        "5 to 19 %; with it, test spheres and cylinders are within about 3 %. Objects only one or two voxels "
-        "thin lose area to the smoothing.",
-        "- **Sphericity** is π^(1/3) × (6 × volume)^(2/3) ÷ surface area.",
+        f"- **Surface area** is the area of a triangle mesh (marching cubes) around the voxels after smoothing "
+        f"them with a Gaussian of {SURFACE_SIGMA_NM:g} nm, the same physical width along every axis. The mesh is "
+        "cut at the level that keeps the object's voxel count inside it, so smoothing does not shrink the "
+        "object. Without smoothing, voxel steps inflate the area by about 10-15 % on average. On test spheres, capsules and "
+        "spheroids the area is within about 1 % on average from 2,000 voxels up (each within 4 %); objects of a "
+        "few hundred voxels read a few percent low on average (about 7 % at 200 voxels), because so few "
+        "voxels cannot pin down a curved surface.",
+        "- **Sphericity** is π^(1/3) × (6 × `surface_volume_um3`)^(2/3) ÷ `surface_area_um2`, where "
+        "`surface_volume_um3` is the volume enclosed by that same mesh. Using the volume and area of one surface "
+        "is what keeps sphericity at or below 1. It is **not** computed from `volume_um3`: recomputing it from "
+        "`volume_um3` will not reproduce the column. `volume_um3` is still the voxel-count volume and is the "
+        "one to use for volume.",
         "- For a mitochondrion that is cut off at the data edge, all of these describe only the part inside "
         "the data, closed off at the cut.",
         "",
@@ -654,6 +720,17 @@ def readme_viewer_lines(export: dict | None) -> list[str]:
     else:
         lines += ["No such layer had been written when this delivery was made.", ""]
     return lines
+
+
+def readme_length_status_lines(s_all: dict) -> list[str]:
+    """The *Known limits* lines on objects without a length, shared with measure_volume."""
+    return [
+        f"- **Too large to skeletonise:** {s_all['length_skipped_too_large']:,} listed (see `length_status`); "
+        "their lengths are missing, not zero.",
+        f"- **No skeleton:** {s_all['length_no_skeleton']:,} listed with `length_status` = `no_skeleton` (every "
+        f"piece under {DUST_SIZE} voxels); their lengths are empty, not zero, and they are left out of the length "
+        "statistics.",
+    ]
 
 
 def build_readme(ctx: dict) -> str:
@@ -754,8 +831,7 @@ def build_readme(ctx: dict) -> str:
         + (": " + ", ".join(f"`{t}`" for t in ctx["unproofread"]) if ctx["unproofread"] else "")
         + ". Mitochondria touching them are flagged `touches_unproofread_tile`.",
         "- **Outside the region** labels are unverified; see *Scope*.",
-        f"- **Too large to skeletonise:** {s_all['length_skipped_too_large']:,} listed (see `length_status`); "
-        "their lengths are missing, not zero.",
+        *readme_length_status_lines(s_all),
         "- Seam decisions are human or rule judgements and can be wrong; a wrong yes joins two mitochondria, a "
         "wrong no splits one.",
         "",

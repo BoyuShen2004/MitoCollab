@@ -458,7 +458,7 @@ volume.
 **Morphology.** The mask that gives the cable length also gives the shape
 columns (`annotation/morphology.py`, one skeletonisation per object). They are
 empty for `crop_limit` objects; the skeleton columns are also empty when there
-is no skeleton (below the dust size, length 0).
+is no skeleton (below the dust size; the delivery calls these `no_skeleton`).
 
 - **Width** (`width_mean_nm`, `width_median_nm`, `width_min_nm`,
   `width_max_nm`). kimimaro's skeleton radius is not used. At each skeleton
@@ -567,12 +567,21 @@ is no skeleton (below the dust size, length 0).
   tip factor, surface sigma, short-object threshold). `stitch_measure` and `measure_volume` log it and write it to
   `measure_run.json` (`method_version`); both delivery READMEs print it under
   Provenance. Raise its number whenever a definition or parameter changes.
-- **`surface_area_um2`:** marching cubes (`skimage.measure`) at level 0.5 on
-  the mask smoothed with a Gaussian of 1 voxel, with the voxel size as
-  spacing. Unsmoothed, the voxel staircase reads 5-19 % high at (30, 8, 8);
-  smoothed, test spheres and cylinders are within 3 %. A mask too thin to
-  survive the smoothing is meshed unsmoothed.
-- **`sphericity`:** `pi^(1/3) * (6 V)^(2/3) / A` with `V` the voxel volume.
+- **`surface_area_um2`:** marching cubes (`skimage.measure`) on the mask
+  smoothed with a Gaussian of 16 nm on every axis (`SURFACE_SIGMA_NM`; in
+  voxels 0.53 in Z and 2 in X and Y at (30, 8, 8)), cut at the level that
+  leaves as many voxels inside as the mask has, with the voxel size as
+  spacing. See "Surface area and sphericity" below; `morphology/6` and
+  earlier used a 1-voxel Gaussian cut at 0.5.
+- **`sphericity`:** `pi^(1/3) * (6 V)^(2/3) / A` with `A` and `V` the area and
+  enclosed volume of that one surface (`morphology/6` and earlier used the
+  voxel volume for `V`, which let it exceed 1).
+- **`surface_volume_um3`:** that enclosed volume `V`, delivered (format 3, last
+  before the raw lengths) so `sphericity` can be reproduced from the delivered
+  columns. It is not the object's volume: `volume_um3` stays the voxel count.
+  Empty exactly when `surface_area_um2` is. `stitch_deliver` refuses a
+  `measurements.csv` that has a surface area but no `surface_volume_um3`
+  (written before this column), as it refuses one without the corrected length.
 - Everything outside the crop counts as background, so an object cut off at
   the volume edge is measured as a closed solid.
 
@@ -690,7 +699,8 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
 - **`mitochondria.csv`:** `mito_id` is the `object_id` (traceable, not
   renumbered). `cut_off_at_data_edge` is `touches_edge`;
   `touches_unproofread_tile` is `unproofread_tiles > 0`; `length_status` is
-  `measured` or `skipped_too_large` (`crop_limit`). `core` is `true` when the
+  `measured`, `no_skeleton` (a length but an empty `length_method`; see
+  below) or `skipped_too_large` (`crop_limit`). `core` is `true` when the
   object is not cut off, does not cross the region boundary, touches no
   unproofread tile and has no unresolved contacts. `not_core_reasons` lists
   the failing ones, in that order: `cut_off_at_data_edge`,
@@ -708,17 +718,24 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
   10th-90th percentile of `length_raw_um / length_um - 1` over measured rows
   with `length_um > 0`, so the figure is computed, never written in. A measured row without `length_smoothed_um` (a
   `measurements.csv` from before it existed) is refused: rerun phase 6.
-- **Objects without a skeleton.** kimimaro drops every connected piece under
-  `DUST_SIZE` (100) voxels, so an object made only of such pieces has no
-  skeleton. It is still `measured`, with `length_um` and `length_raw_um` 0 and
+- **Objects without a skeleton (delivery format 4).** kimimaro drops every
+  connected piece under `DUST_SIZE` (100) voxels, so an object made only of
+  such pieces has no skeleton: `measurements.csv` gives it
+  `skeleton_length_um` 0 and an empty `length_method`. The delivery gives it
+  `length_status` `no_skeleton`, with `length_um`, `length_raw_um`,
   `length_method`, `short_object`, the widths, the skeleton counts,
   `longest_path_um`, `end_to_end_um` and `tortuosity` empty (volume, surface,
-  sphericity, box and centroid are exact). These are the measured rows with an
-  empty `length_method`; they count at 0 in the length statistics, and the
-  README says so.
+  sphericity, box and centroid are exact). It is left out of
+  `length_measured` and the length statistics and counted in
+  `length_no_skeleton`. Format 3 and earlier delivered it as `measured` with
+  length 0, counted at 0 in the length statistics; the README's change notes
+  warn that a `length_status == "measured"` filter no longer includes it. A
+  `measurements.csv` without a `length_method` column is refused: rerun
+  phase 6.
 - **`summary.csv`:** counts for all and core objects, and the median, 90th
   percentile (numpy, linear interpolation) and maximum of volume, of measured
-  `length_um` and of measured `length_raw_um`.
+  `length_um` and of measured `length_raw_um` (`measured` rows only, so
+  `no_skeleton` and `skipped_too_large` objects are not in them).
 - **Seam decisions in the README.** Counts come from
   `decisions_resolved.csv` (also restricted to `in_region` candidates when
   known). The auto rule and its count come from `decisions_auto.csv` in the
@@ -730,7 +747,7 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
   auto-accepted pair, and the README reports how many agreed. The real 50/50
   check is recorded only through this option.
 - **README provenance:** the delivery format version
-  (`DELIVERY_FORMAT_VERSION`, 2; raised whenever a column or metric is added,
+  (`DELIVERY_FORMAT_VERSION`, 4; raised whenever a column or metric is added,
   removed, renamed, moved or changes meaning, with a *Changes from the
   previous delivery* section in the README), the code revision of the delivery
   run and of the phase 6 run (`+modified` when the checkout had uncommitted changes), the
@@ -1408,7 +1425,7 @@ It has no `decision` column, so importing it into a page decides nothing.
 `measurements.csv` — one row per object, sorted by `object_id`:
 
 ```text
-object_id,member_count,tiles,voxel_count,volume_um3,skeleton_length_um,touches_edge,edge_faces,skipped_reason,unresolved_contacts,unproofread_tiles,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,length_smoothed_um,longest_path_smoothed_um,short_object,length_method
+object_id,member_count,tiles,voxel_count,volume_um3,skeleton_length_um,touches_edge,edge_faces,skipped_reason,unresolved_contacts,unproofread_tiles,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,length_smoothed_um,longest_path_smoothed_um,short_object,length_method,surface_volume_um3
 ```
 
 - The last fifteen columns are the morphology columns (phase 6,
@@ -1504,7 +1521,7 @@ ranked_by,rank,object_id,member_count,tiles,length_um,volume_um3,bbox_z0,bbox_z1
 `delivery/mitochondria.csv` — from `stitch_deliver`, by `mito_id`:
 
 ```text
-mito_id,volume_um3,length_um,volume_in_region_um3,frac_in_region,n_tiles,tiles,cut_off_at_data_edge,crosses_region_boundary,touches_unproofread_tile,length_status,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,core,not_core_reasons,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,short_object,length_method,length_raw_um,longest_path_raw_um
+mito_id,volume_um3,length_um,volume_in_region_um3,frac_in_region,n_tiles,tiles,cut_off_at_data_edge,crosses_region_boundary,touches_unproofread_tile,length_status,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,core,not_core_reasons,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,short_object,length_method,surface_volume_um3,length_raw_um,longest_path_raw_um
 ```
 
 This is delivery format 2. The first 22 columns keep the names and order of
@@ -1519,7 +1536,8 @@ length_measured, length_skipped_too_large, cut_off_at_data_edge,
 crosses_region_boundary, touches_unproofread_tile, unresolved_contacts,
 volume_um3_{median,p90,max}, length_um_{median,p90,max} (corrected length),
 length_raw_um_{median,p90,max}, short_object, length_method_skeleton,
-length_method_centre_curve` (counts). Statistics are empty when there are no
+length_method_centre_curve, length_no_skeleton` (counts). The length
+statistics are over `measured` rows only. Statistics are empty when there are no
 values. New metrics are added at the end only.
 
 `delivery/excluded.csv`:
@@ -1626,6 +1644,97 @@ in it.
 python manage.py test annotation.test_stitching annotation.test_stitching_export annotation.test_stitching_rerun \
     annotation.test_morphology annotation.test_stitching_const_review
 ```
+
+## Surface area and sphericity
+
+**The `morphology/6` bias.** `surface_area_nm2` smoothed the mask with a
+Gaussian of 1 voxel on each axis and cut it at 0.5; `sphericity` paired that
+area with the voxel-count volume. A cut at 0.5 after smoothing moves a curved
+surface inward by roughly sigma^2 / radius, so on small objects the surface
+enclosed far less than the voxels did (25-71 % less at 200 voxels, 6-16 % at
+2,000, 2-4 % at 10,000 on the shapes below). The area was too small for the
+volume it was paired with, and sphericity read above 1, which no shape can do:
+in the p10 delivery 9 of 4,343 objects, up to 5.85.
+
+The anisotropic voxel size made it worse but was not the whole cause. One
+voxel of sigma is 30 nm in Z and 8 nm in X and Y at (30, 8, 8), and objects
+thin in Z lost most (a prolate spheroid along X at 200 voxels read 46 % low
+on average). But the same shapes at isotropic 8 nm voxels still read 21 % low
+at 200 voxels, with sphericity up to 1.21.
+
+**`morphology/7`.** `surface_mesh` smooths with a Gaussian of
+`SURFACE_SIGMA_NM` = 16 nm in physical units (the same width along every
+axis), then cuts at the level between the count-th and (count + 1)-th largest
+smoothed values, so the cut keeps the object's voxel count, not at 0.5. Area
+and volume both come from that mesh; the volume is the one it encloses
+(divergence theorem). By the isoperimetric inequality (A^3 >= 36 pi V^2 for
+any closed surface, several pieces included) sphericity cannot exceed 1;
+nothing is clamped. The enclosed volume is within -17..+2 % of the voxel
+volume at 200 voxels and within 1 % from 10,000.
+
+**Test shapes.** Sphere; capsule of aspect 3 (radius r, straight part 4 r);
+prolate spheroid 2.5:1 and oblate 1:2.5; capsule and spheroids with their axis
+along X and along Z. Each is scaled to an exact volume of the stated number of
+voxels and sampled at voxel centres at three sub-voxel offsets: 21 objects per
+size. Area error is measured / exact - 1. `test_morphology.SurfaceAreaTests`
+checks these shapes against the tolerances below.
+
+At (30, 8, 8) nm, area error mean (min..max) and the largest sphericity:
+
+| voxels | `morphology/6` area | sph. max | 1-voxel sigma, enclosed V | `morphology/7` area | sph. max | sph. - exact, largest |
+|---:|---|---:|---:|---|---:|---:|
+| 200 | -24.6 % (-56.0..+12.1) | 1.904 | 0.963 | -7.4 % (-16.9..+5.5) | 0.984 | 0.116 |
+| 500 | -16.3 % (-57.6..-6.8) | 1.878 | 0.979 | -3.0 % (-8.5..+3.1) | 0.991 | 0.044 |
+| 2,000 | -3.6 % (-11.4..+1.4) | 1.032 | 0.980 | -0.3 % (-3.6..+3.9) | 0.993 | 0.019 |
+| 10,000 | +0.1 % (-2.2..+1.2) | 0.994 | 0.977 | +0.2 % (-1.2..+1.7) | 0.993 | 0.016 |
+| 50,000 | +1.5 % (-0.2..+4.0) | 0.985 | 0.980 | +0.6 % (-0.2..+1.9) | 0.994 | 0.017 |
+| 200,000 | +2.0 % (+0.3..+4.8) | 0.980 | 0.978 | +0.8 % (+0.1..+2.1) | 0.993 | 0.018 |
+
+The "1-voxel sigma, enclosed V" column keeps the old surface and takes only the
+volume from it: sphericity stops exceeding 1, but the area is as wrong as
+before, so it fixes the symptom and not `surface_area_um2`.
+
+At isotropic (8, 8, 8) nm:
+
+| voxels | `morphology/6` area | sph. max | `morphology/7` area | sph. max |
+|---:|---|---:|---|---:|
+| 200 | -20.7 % (-26.8..-8.0) | 1.212 | -7.9 % (-17.7..+8.7) | 0.994 |
+| 500 | -12.0 % (-14.7..-9.0) | 1.103 | -5.9 % (-12.0..+1.4) | 0.996 |
+| 2,000 | -4.5 % (-8.5..-3.0) | 1.036 | -2.2 % (-5.4..+0.8) | 0.998 |
+| 10,000 | -1.4 % (-2.1..-1.1) | 1.010 | -0.8 % (-2.3..+0.2) | 0.999 |
+| 50,000 | -0.1 % (-0.3..+0.2) | 1.002 | -0.2 % (-0.7..+0.4) | 1.000 (0.9998) |
+| 200,000 | +0.2 % (+0.1..+0.4) | 0.999 | -0.0 % (-0.3..+0.4) | 1.000 (0.9998) |
+
+**Choice of sigma** (mean area error at (30, 8, 8), 200 / 2,000 / 200,000
+voxels, all with the volume-keeping cut): 8 nm -2.1 / +3.1 / +3.6 %; 12 nm
+-5.3 / +0.9 / +1.8 %; 16 nm -7.4 / -0.3 / +0.8 %; 20 nm -9.2 / -1.4 / +0.3 %;
+24 nm -10.4 / -2.3 / +0.1 %. Less smoothing leaves the Z staircase on large
+objects; more rounds small ones off. Isotropic smoothing cut at 0.5 instead of
+at the voxel volume was worse at both ends (16 nm: -35.8 % at 200 voxels).
+Raw voxels (no smoothing) read +9.5 to +15.3 % on average.
+
+**Remaining error.** The smallest objects (a few hundred voxels, 2-4 voxels
+thick in Z) still read low on average (-7 % at 200 voxels, worst -17 % on a
+thin prolate spheroid along X), because no smoothing can recover a curved
+surface from that few samples. Their sphericity is within 0.12 of the exact
+value, and never above 1.
+
+**What changes in a delivery** (estimated on 498 synthetic curved, branched
+and blob-shaped objects at (30, 8, 8) nm, not on the p10 data; median
+`morphology/7` / `morphology/6` area, median sphericity old → new, share of
+objects with sphericity above 1 old → new):
+
+| voxels | objects | area new / old | sphericity | above 1 |
+|---:|---:|---|---|---|
+| 200-500 | 9 | 1.13 (1.11..1.22) | 1.145 → 0.976 | 89 % → 0 |
+| 500-2,000 | 54 | 1.05 (1.02..1.18) | 0.901 → 0.810 | 26 % → 0 |
+| 2,000-10,000 | 128 | 1.005 (0.98..1.05) | 0.846 → 0.835 | 10 % → 0 |
+| 10,000-50,000 | 165 | 0.988 (0.98..1.01) | 0.825 → 0.831 | 0 → 0 |
+| over 50,000 | 142 | 0.983 (0.98..1.00) | 0.707 → 0.713 | 0 → 0 |
+
+`surface_area_um2` keeps its meaning (the object's surface area) but its
+values change: up by a median 5-13 % below 2,000 voxels, within about 1-2 %
+above. Lengths, widths, paths and tortuosity are unchanged.
 
 ## Known limits
 

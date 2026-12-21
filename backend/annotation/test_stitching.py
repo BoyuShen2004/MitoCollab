@@ -2031,11 +2031,16 @@ class DeliverTests(StitchedGridMixin, SimpleTestCase):
         for r in self.rows():
             m = measured[int(r["mito_id"])]
             with self.subTest(mito_id=r["mito_id"]):
+                # Delivery format 4: an object with no skeleton (length_method empty) is no_skeleton and
+                # has no length, not length 0.
+                skeleton = bool(m["length_method"])
                 self.assertEqual((r["volume_um3"], r["length_um"], r["frac_in_region"], r["tiles"], r["length_status"]),
-                                 (m["volume_um3"], m["length_smoothed_um"], m["frac_in_region"], m["tiles"], "measured"))
+                                 (m["volume_um3"], m["length_smoothed_um"] if skeleton else "", m["frac_in_region"],
+                                  m["tiles"], "measured" if skeleton else "no_skeleton"))
                 # Delivery format 2: the corrected lengths are the primary ones, the raw ones are last.
                 self.assertEqual((r["longest_path_um"], r["length_raw_um"], r["longest_path_raw_um"]),
-                                 (m["longest_path_smoothed_um"], m["skeleton_length_um"], m["longest_path_um"]))
+                                 (m["longest_path_smoothed_um"], m["skeleton_length_um"] if skeleton else "",
+                                  m["longest_path_um"]))
                 self.assertEqual(list(r)[-2:], ["length_raw_um", "longest_path_raw_um"])
                 self.assertEqual(r["volume_in_region_um3"], repr(int(m["region_voxels"]) * 30.0 * 8.0 * 8.0 / 1e9))
                 self.assertEqual(int(r["n_tiles"]), len(m["tiles"].split(";")))
@@ -2057,21 +2062,26 @@ class DeliverTests(StitchedGridMixin, SimpleTestCase):
         summary = {r["metric"]: (r["all"], r["core"]) for r in self.rows("summary.csv")}
         self.assertEqual(list(summary), list(stitching_deliver.SUMMARY_METRICS))
         self.assertEqual({k: summary[k] for k in stitching_deliver.SUMMARY_METRICS[:8]}, {
-            "objects": ("5", "1"), "multi_tile": ("2", "0"), "length_measured": ("3", "1"),
+            "objects": ("5", "1"), "multi_tile": ("2", "0"), "length_measured": ("0", "0"),
             "length_skipped_too_large": ("2", "0"), "cut_off_at_data_edge": ("1", "0"),
             "crosses_region_boundary": ("2", "0"), "touches_unproofread_tile": ("1", "0"),
             "unresolved_contacts": ("1", "0"),
         })
+        # The other three (A, D, H2) are under the dust size, so have no skeleton (delivery format 4: they
+        # were measured with length 0). They are left out of the length statistics, which are empty here,
+        # and counted in length_no_skeleton; they stay in the volume statistics.
+        self.assertEqual({o: s for o, s in status.items() if o not in (3, 6)},
+                         {1: ("no_skeleton", ""), 7: ("no_skeleton", ""), 70011: ("no_skeleton", "")})
+        self.assertEqual(summary["length_no_skeleton"], ("3", "1"))
+        self.assertEqual(summary["length_measured"][0], str(sum(r["length_status"] == "measured" for r in rows)))
         volumes = [float(r["volume_um3"]) for r in rows]
-        lengths = [float(r["length_um"]) for r in rows if r["length_um"]]
         core = next(r for r in rows if r["core"] == "true")
         self.assertEqual(summary["volume_um3_median"], (repr(float(np.median(volumes))), core["volume_um3"]))
         self.assertEqual(summary["volume_um3_p90"][0], repr(float(np.percentile(volumes, 90))))
         self.assertEqual(summary["volume_um3_max"][0], repr(max(volumes)))
-        self.assertEqual(summary["length_um_max"], (repr(max(lengths)), repr(float(core["length_um"]))))
-        raw = [float(r["length_raw_um"]) for r in rows if r["length_raw_um"]]
-        self.assertEqual(summary["length_raw_um_max"], (repr(max(raw)), repr(float(core["length_raw_um"]))))
-        self.assertEqual(summary["length_raw_um_median"][0], repr(float(np.median(raw))))
+        for name in ("length_um_median", "length_um_p90", "length_um_max",
+                     "length_raw_um_median", "length_raw_um_p90", "length_raw_um_max"):
+            self.assertEqual(summary[name], ("", ""))
 
     def test_exclusions(self):
         listing = self.work / "not_mito.txt"
@@ -2118,15 +2128,21 @@ class DeliverTests(StitchedGridMixin, SimpleTestCase):
                      "1 tile(s) still hold automatic predictions: `8-16_0-32_0-32_im`",
                      f"Tiles without a region file (counted as entirely outside the region): `{T4}`",
                      "command `stitch_measure --work ", "--voxel-size-zyx 30 8 8", "--region-only`",
-                     "code revision `", "- Delivery format version: 2.",
+                     "code revision `", "- Delivery format version: 4.",
                      "## Changes from the previous delivery", "**Use `length_um`.** On test shapes of known "
                      "length it is within about 3 %, up to 5-6 % short on tight bends or rough shapes. "
                      "`length_raw_um` is kept only for comparison with earlier deliveries; on this dataset it reads "
-                     "a median ", "**Volumes and counts are unchanged**"):
+                     "a median ", "**Surface area and sphericity changed.**",
+                     "- Lengths, widths, paths, `tortuosity`, flags, `core`, boxes, centroids and volumes did not change.",
+                     "**Objects without a skeleton have `length_status` = `no_skeleton`.**",
+
+                     "**Sphericity** is π^(1/3) × (6 × `surface_volume_um3`)^(2/3) ÷ `surface_area_um2`"):
             with self.subTest(text=text):
                 self.assertIn(text, readme)
         self.assertNotIn("compare the two", readme)
         self.assertNotIn("25-35", readme)
+        no_skeleton = sum(r["length_status"] == "no_skeleton" for r in self.rows())
+        self.assertIn(f"- **No skeleton:** {no_skeleton} listed with `length_status` = `no_skeleton`", readme)
         # The dataset figure is computed from the delivered rows, not written in.
         excess = [100 * (float(r["length_raw_um"]) / float(r["length_um"]) - 1) for r in self.rows()
                   if r["length_status"] == "measured" and float(r["length_um"]) > 0]
