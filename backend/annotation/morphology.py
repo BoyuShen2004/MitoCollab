@@ -15,8 +15,33 @@ skeletonisation per object); everything else is computed from the mask.
 - **Tortuosity** is the smoothed length of the longest path through the
   skeleton / the straight distance between that path's two ends. Branches off
   the path do not count.
-- **Surface area** is the marching-cubes surface of the lightly smoothed mask.
-- **Sphericity** is ``pi^(1/3) (6 V)^(2/3) / A`` (1 for a sphere).
+- **Surface area** is the marching-cubes surface of the mask after a Gaussian
+  of ``SURFACE_SIGMA_NM`` nm (the same physical width on every axis, whatever
+  the voxel size), cut at the level that keeps the object's voxel volume (see
+  ``surface_mesh``).
+- **Sphericity** is ``pi^(1/3) (6 V)^(2/3) / A`` (1 for a sphere), with ``V``
+  and ``A`` the volume and area of that one surface. By the isoperimetric
+  inequality no closed surface encloses more volume than a sphere of the same
+  area, so it cannot exceed 1.
+
+Surface error on analytic shapes (sphere, capsule of aspect 3, prolate 2.5:1
+and oblate 1:2.5 spheroids, each with its axis along X and along Z, three
+sub-voxel offsets; 21 objects per size) at (30, 8, 8) nm, area measured /
+exact - 1, mean (min..max), and the largest sphericity measured:
+
+=========  ==========================  =====  ========================  =====
+voxels     before (morphology/6)       sph.   now (morphology/7)        sph.
+=========  ==========================  =====  ========================  =====
+200        -24.6 % (-56.0 .. +12.1 %)  1.904  -7.4 % (-16.9 .. +5.5 %)  0.984
+500        -16.3 % (-57.6 .. -6.8 %)   1.878  -3.0 % (-8.5 .. +3.1 %)   0.991
+2,000      -3.6 % (-11.4 .. +1.4 %)    1.032  -0.3 % (-3.6 .. +3.9 %)   0.993
+10,000     +0.1 % (-2.2 .. +1.2 %)     0.994  +0.2 % (-1.2 .. +1.7 %)   0.993
+50,000     +1.5 % (-0.2 .. +4.0 %)     0.985  +0.6 % (-0.2 .. +1.9 %)   0.994
+200,000    +2.0 % (+0.3 .. +4.8 %)     0.980  +0.8 % (+0.1 .. +2.1 %)   0.993
+=========  ==========================  =====  ========================  =====
+
+The full tables (also at isotropic 8 nm voxels) and how they were made are in
+``docs/engineering/stitching.md`` ("Surface area and sphericity").
 
 Voxel size is in nm, (Z, Y, X), and is applied exactly once here. The part of
 the object inside the mask array is measured as a closed solid: everything
@@ -39,9 +64,14 @@ from scipy.spatial import cKDTree
 from annotation.measurements import BORDER_PAD, DUST_SIZE, TEASAR_CONST_NM, skeletonize_mask, validate_voxel_size
 from annotation.third_party.em_erl_skel import cable_length
 
-# Gaussian smoothing (in voxels) of the mask before marching cubes. The raw
-# voxel staircase overestimates area by 5-19 % on anisotropic voxels; sigma 1
-# brings spheres and cylinders within about 2 % (see test_morphology).
+# Gaussian smoothing (nm, the same on every axis) of the mask before marching cubes; see
+# ``surface_mesh``. The raw voxel staircase overestimates area by 9-23 % at (30, 8, 8) nm.
+# 16 nm was chosen on the analytic shapes in the module docstring: 12 nm leaves +2 to +4 % of
+# staircase on large objects, 20 nm and more shrink small ones (see docs/engineering/stitching.md).
+SURFACE_SIGMA_NM = 16.0
+# morphology/6 smoothed with a Gaussian of 1 voxel on each axis (30 nm in Z but 8 nm in X and Y
+# at the lab's voxel size) and cut at 0.5. Not used here any more; kept only because the
+# delivery README text in stitching_deliver still quotes it, and that text now needs updating.
 SURFACE_SIGMA = 1.0
 MORPHOLOGY_FIELDS = ("width_mean_nm", "width_median_nm", "width_min_nm", "width_max_nm", "branch_points",
                      "endpoints", "longest_path_um", "end_to_end_um", "tortuosity", "surface_area_um2",
@@ -76,14 +106,15 @@ RAY_STEP_NM = 1.0
 METHOD_SKELETON, METHOD_CENTRE_CURVE = "skeleton", "centre_curve"
 # Identifies how the numbers were made; written to measure_run.json, the logs and the delivery
 # README. Raise the number whenever a definition or a parameter changes.
-METHOD_VERSION = (f"morphology/6 (length: TEASAR cable, objects on an array face skeletonised inside a "
+METHOD_VERSION = (f"morphology/7 (length: TEASAR cable, objects on an array face skeletonised inside a "
                   f"{BORDER_PAD}-voxel margin; smoothed length: branch moving average "
                   f"{SMOOTH_WINDOW_NM:g} nm x {SMOOTH_PASSES}, ends carried to the surface along the local axis "
                   f"from {END_TRIM_FACTOR:g} radii in by following cross-section centres round bends, not at data "
                   f"edges, short unbranched objects along their centre curve; "
                   f"tortuosity: smoothed longest path / end-to-end; "
                   f"width: anisotropic EDT, tips within {END_CAP_FACTOR:g} radii left out; "
-                  f"surface: marching cubes, sigma {SURFACE_SIGMA:g} voxel; "
+                  f"surface: marching cubes, isotropic sigma {SURFACE_SIGMA_NM:g} nm, cut at the voxel volume, "
+                  f"sphericity from the same surface's volume; "
                   f"short_object: smoothed length < {SHORT_OBJECT_ASPECT:g} x largest width)")
 _HALF_STEPS = np.array(list(itertools.product((0.0, -0.5, 0.5), repeat=3)))
 
@@ -610,26 +641,54 @@ def cap_ends(mask: np.ndarray, voxel, vertices_nm: np.ndarray, edges: np.ndarray
 
 # --- surface -----------------------------------------------------------------
 
-def surface_area_nm2(mask: np.ndarray, voxel, *, sigma: float = SURFACE_SIGMA) -> float | None:
-    """Area (nm^2) of the marching-cubes surface of the mask, smoothed with a
-    Gaussian of ``sigma`` voxels and cut at 0.5. An object too thin to survive
-    the smoothing is meshed unsmoothed instead. ``None`` for an empty mask."""
+def surface_mesh(mask: np.ndarray, voxel, *, sigma_nm: float = SURFACE_SIGMA_NM) -> tuple[float, float] | None:
+    """``(area nm^2, enclosed volume nm^3)`` of the object's surface; ``None`` for an empty mask.
+
+    The mask is smoothed with a Gaussian of ``sigma_nm`` in physical units, so the smoothing
+    has the same width along Z as along X and Y however anisotropic the voxels are. The
+    surface is then cut at the level that leaves exactly as many voxels inside as the mask
+    has, not at 0.5: a 0.5 cut moves a curved surface inward by about sigma^2 / radius, which
+    shrank small objects (an object 3 voxels thick in Z lost half its area). So the surface
+    encloses the object's voxel volume, and its area is measured on a shape of the right size.
+
+    The volume is the one enclosed by this same mesh (divergence theorem), so area and volume
+    describe one closed surface and ``sphericity`` cannot exceed 1. It is close to, but not
+    exactly, the voxel count times the voxel volume. ``sigma_nm=0`` meshes the raw voxels."""
     from skimage.measure import marching_cubes, mesh_surface_area
 
     if not mask.any():
         return None
+    voxel = np.asarray(voxel, float)
+    sigma = sigma_nm / voxel
     box = ndi.find_objects(mask.astype(np.uint8))[0]
-    solid = np.pad(mask[box], 4).astype(np.float32)
-    smooth = ndi.gaussian_filter(solid, sigma) if sigma else solid
-    if smooth.max() <= 0.5:
-        smooth = solid
-    vertices, faces, _, _ = marching_cubes(smooth, 0.5, spacing=tuple(float(v) for v in voxel))
-    return float(mesh_surface_area(vertices, faces))
+    pad = [(p, p) for p in (np.ceil(4 * sigma).astype(int) + 2)]
+    solid = np.pad(mask[box], pad).astype(np.float32)
+    count = int(np.count_nonzero(solid))
+    if sigma_nm > 0:
+        field = ndi.gaussian_filter(solid, sigma)
+        # The count-th and (count+1)-th largest values; the cut lies between them.
+        ranked = -np.partition(-field.ravel(), (count - 1, count))
+        level = float((ranked[count - 1] + ranked[count]) / 2)
+    else:
+        field, level = solid, 0.5
+    vertices, faces, _, _ = marching_cubes(field, level, spacing=tuple(float(v) for v in voxel))
+    corners = vertices[faces]
+    enclosed = abs(float(np.einsum("ij,ij->i", corners[:, 0], np.cross(corners[:, 1], corners[:, 2])).sum())) / 6.0
+    return float(mesh_surface_area(vertices, faces)), enclosed
+
+
+def surface_area_nm2(mask: np.ndarray, voxel, *, sigma_nm: float = SURFACE_SIGMA_NM) -> float | None:
+    """Area (nm^2) of the object's surface (see ``surface_mesh``). ``None`` for an empty mask."""
+    mesh = surface_mesh(mask, voxel, sigma_nm=sigma_nm)
+    return None if mesh is None else mesh[0]
 
 
 def sphericity(volume_nm3: float, area_nm2: float) -> float:
     """Wadell sphericity: the surface of a sphere of the same volume over the
-    object's surface. 1 for a sphere, lower for anything else."""
+    object's surface. 1 for a sphere, lower for anything else. Pass the volume
+    enclosed by the surface whose area is given (``surface_mesh``): a volume from
+    another shape (the blocky voxel count against a smoothed surface) can read
+    above 1."""
     return math.pi ** (1 / 3) * (6.0 * volume_nm3) ** (2 / 3) / area_nm2
 
 
@@ -647,9 +706,8 @@ def measure_morphology(mask: np.ndarray, voxel_size_zyx, *, dust_size: int = DUS
     count = int(np.count_nonzero(mask))
     if not count:
         return Morphology()
-    area = surface_area_nm2(mask, voxel)
-    shape = {"surface_area_nm2": area,
-             "sphericity": sphericity(count * voxel[0] * voxel[1] * voxel[2], area) if area else None}
+    area, enclosed = surface_mesh(mask, voxel)
+    shape = {"surface_area_nm2": area, "sphericity": sphericity(enclosed, area) if area else None}
     skeleton = skeletonize_mask(mask, voxel, dust_size=dust_size, teasar_const_nm=teasar_const_nm)
     if skeleton is None or not len(skeleton.vertices):
         return Morphology(**shape)
