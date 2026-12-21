@@ -14,6 +14,15 @@ follows semantic versioning for tagged releases.
   closer to the true area; larger objects change by 1-2 %. Lengths and widths
   are unchanged. See "Surface area and sphericity" in
   `docs/engineering/stitching.md`.
+- Delivery format 3: `mitochondria.csv` gains `surface_volume_um3` (before the
+  raw lengths), the volume enclosed by the surface that `surface_area_um2`
+  measures, so the delivered `sphericity` can be reproduced from delivered
+  columns and stays at or below 1. The README now says sphericity is computed
+  from it and not from `volume_um3` (still the voxel-count volume, the one to
+  use for volume), describes the 16 nm isotropic smoothing, and notes how
+  `surface_area_um2` and `sphericity` changed since format 2. `stitch_deliver`
+  refuses a `measurements.csv` written before this column; rerun
+  `stitch_measure`.
 
 ## 1.2.0 - 2026-12-15
 

@@ -910,13 +910,14 @@ class SeamSplitTests(StitchRunMixin, SimpleTestCase):
 
 
 class DeliveryColumnTests(SimpleTestCase):
-    def test_delivery_format_2_column_order(self):
-        self.assertEqual(stitching_deliver.DELIVERY_FORMAT_VERSION, 2)
+    def test_delivery_format_3_column_order(self):
+        # Format 3 adds surface_volume_um3 at the end of the morphology columns, before the raw lengths.
+        self.assertEqual(stitching_deliver.DELIVERY_FORMAT_VERSION, 3)
         self.assertEqual(stitching_deliver.MITO_FIELDS, (
             *ORIGINAL_MITO_FIELDS,
             "width_mean_nm", "width_median_nm", "width_min_nm", "width_max_nm", "branch_points", "endpoints",
             "longest_path_um", "end_to_end_um", "tortuosity", "surface_area_um2", "sphericity", "short_object",
-            "length_method", "length_raw_um", "longest_path_raw_um"))
+            "length_method", "surface_volume_um3", "length_raw_um", "longest_path_raw_um"))
 
     MEASURED = {"object_id": "5", "volume_um3": "0.1", "skeleton_length_um": "1.5", "skipped_reason": "",
                 "touches_edge": "false", "crosses_region_boundary": "false", "unproofread_tiles": "0",
@@ -987,8 +988,8 @@ class DeliveryColumnTests(SimpleTestCase):
         self.assertEqual(stitching_deliver.SUMMARY_METRICS[14:], (
             "length_raw_um_median", "length_raw_um_p90", "length_raw_um_max", "short_object",
             "length_method_skeleton", "length_method_centre_curve"))
-        self.assertEqual(MORPHOLOGY_FIELDS[-4:],
-                         ("length_smoothed_um", "longest_path_smoothed_um", "short_object", "length_method"))
+        self.assertEqual(MORPHOLOGY_FIELDS[-5:], ("length_smoothed_um", "longest_path_smoothed_um", "short_object",
+                                                  "length_method", "surface_volume_um3"))
 
     def test_readme_documents_every_morphology_column(self):
         docs = stitching_deliver._column_docs(VOXEL)
@@ -1007,14 +1008,67 @@ class DeliveryColumnTests(SimpleTestCase):
         self.assertNotIn("length_smoothed_um", text + "".join(docs.values()))
         changes = "\n".join(stitching_deliver.readme_changes_lines())
         self.assertIn("## Changes from the previous delivery", changes)
-        self.assertIn("This is delivery format 2.", changes)
-        self.assertIn("**Volumes and counts are unchanged**", changes)
+        self.assertIn("This is delivery format 3 (measurement method `morphology/7`).", changes)
+        self.assertIn("**Surface area and sphericity changed.**", changes)
+        self.assertIn("objects under about 2,000 voxels now have a median 5-13 % larger `surface_area_um2`", changes)
+        self.assertIn("**New column `surface_volume_um3`**", changes)
+        self.assertIn("In format 2, the previous change:", changes)
+        self.assertIn("**Lengths were corrected, and became shorter.**", changes)
         self.assertIn("**Ends.**", text)
         self.assertIn("**Skeleton or centre curve (`length_method`).**", text)
         self.assertIn("less path is left between them than 100 nm or the largest radius", text)
         self.assertIn("`tortuosity` their ratio", text)
         self.assertIn("is not extended", text)
         self.assertIn("Euclidean distance", text)
+
+    def test_readme_defines_sphericity_from_the_surface_volume(self):
+        docs = stitching_deliver._column_docs(VOXEL)
+        text = "\n".join(stitching_deliver.readme_length_lines("Crop sentence.", 1000))
+        for where in (docs["sphericity"], text):
+            self.assertIn("surface_volume_um3", where)
+            self.assertIn("**not**", where)
+            self.assertIn("recomputing it from `volume_um3` will not reproduce", where)
+        self.assertIn("`volume_um3` is still the voxel-count volume and is the one to use for volume.", text)
+        self.assertIn("For the mitochondrion's volume use `volume_um3`", docs["surface_volume_um3"])
+        self.assertIn("Gaussian of 16 nm, the same physical width along every axis", text)
+        self.assertIn("cut at the level that keeps the object's voxel count", text)
+        self.assertNotIn(" voxel). Without smoothing", text)        # the morphology/6 wording
+
+    def test_measurements_without_the_surface_volume_are_refused(self):
+        # A measurements.csv written before surface_volume_um3 has an area whose sphericity the
+        # delivery could not reproduce; like one without the corrected length, it must be rerun.
+        measured = {**self.MEASURED, **dict.fromkeys(MORPHOLOGY_FIELDS, ""), "length_smoothed_um": "1.1",
+                    "surface_area_um2": "0.5", "sphericity": "0.8"}
+        with self.assertRaisesMessage(stitching_deliver.StitchingError, "surface_volume_um3"):
+            stitching_deliver.mito_row(measured, 1920.0)
+        row, _ = stitching_deliver.mito_row({**measured, "surface_volume_um3": "0.03"}, 1920.0)
+        self.assertEqual((row["surface_area_um2"], row["surface_volume_um3"]), ("0.5", "0.03"))
+        # A skipped object has neither, and still delivers.
+        row, _ = stitching_deliver.mito_row({**self.MEASURED, **dict.fromkeys(MORPHOLOGY_FIELDS, ""),
+                                             "skeleton_length_um": "", "skipped_reason": "crop_limit"}, 1920.0)
+        self.assertEqual((row["surface_area_um2"], row["surface_volume_um3"], row["sphericity"]), ("", "", ""))
+
+    def test_delivered_sphericity_is_reproducible_from_delivered_columns(self):
+        # The delivered sphericity is exactly pi^(1/3) (6 V)^(2/3) / A of the delivered
+        # surface_volume_um3 and surface_area_um2 (to rounding), never above 1, from 200 to 200,000
+        # voxels. From volume_um3 instead it does not reproduce, and small objects read above 1.
+        from_voxel_volume = []
+        for n_voxels in (200, 500, 2_000, 10_000, 50_000, 200_000):
+            for kind, axis in ANALYTIC_SHAPES:
+                mask, _, _ = rasterised(kind, axis, n_voxels, VOXEL, (0.37, 0.21, 0.43))
+                voxel_nm3 = VOXEL[0] * VOXEL[1] * VOXEL[2]
+                volume_um3 = repr(int(mask.sum()) * voxel_nm3 / 1e9)
+                m = measure_morphology(mask, VOXEL)
+                row, _ = stitching_deliver.mito_row({**self.MEASURED, "volume_um3": volume_um3,
+                                                     "skeleton_length_um": repr(m.length_nm / 1000.0),
+                                                     **m.row()}, voxel_nm3)
+                name = f"{kind} along {'ZYX'[axis]}, {n_voxels} voxels"
+                area_nm2 = float(row["surface_area_um2"]) * 1e6
+                recomputed = sphericity(float(row["surface_volume_um3"]) * 1e9, area_nm2)
+                self.assertAlmostEqual(recomputed, float(row["sphericity"]), delta=1e-12, msg=name)
+                self.assertLessEqual(recomputed, 1.0, name)
+                from_voxel_volume.append(sphericity(float(row["volume_um3"]) * 1e9, area_nm2) / recomputed)
+        self.assertGreater(max(abs(r - 1) for r in from_voxel_volume), 0.05)
 
 
 @skipUnless(ts is not None, "tensorstore is not installed")
@@ -1047,7 +1101,13 @@ class MeasureVolumeMorphologyTests(SimpleTestCase):
         self.assertNotEqual(rows[4]["surface_area_um2"], "")
         self.assertIn("How width and shape are measured", (result.out / "README.md").read_text())
         self.assertIn(f"- Method version: `{METHOD_VERSION}`.", (result.out / "README.md").read_text())
-        self.assertIn("- Delivery format version: 2.", (result.out / "README.md").read_text())
+        self.assertIn("- Delivery format version: 3.", (result.out / "README.md").read_text())
+        self.assertTrue(METHOD_VERSION.startswith("morphology/7 "))
+        # The enclosed volume is delivered wherever there is a surface area, also without a skeleton.
+        self.assertEqual(rows[9]["surface_volume_um3"], repr(expected.surface_volume_nm3 / 1e9))
+        self.assertNotEqual(rows[4]["surface_volume_um3"], "")
+        for row in rows.values():
+            self.assertEqual(row["surface_volume_um3"] == "", row["surface_area_um2"] == "")
         self.assertIn("## Changes from the previous delivery", (result.out / "README.md").read_text())
         self.assertEqual(result.run["method_version"], METHOD_VERSION)
         self.assertIn(f"method: {METHOD_VERSION}", logs)

@@ -35,7 +35,7 @@ from annotation.morphology import (
     SHORT_OBJECT_ASPECT,
     SMOOTH_PASSES,
     SMOOTH_WINDOW_NM,
-    SURFACE_SIGMA,
+    SURFACE_SIGMA_NM,
 )
 from annotation.stitching import (
     IN_REGION,
@@ -61,7 +61,10 @@ NOT_CORE_REASONS = ("cut_off_at_data_edge", "crosses_region_boundary", "touches_
 #   2: length_um and longest_path_um are the corrected (smoothed, end-capped) lengths; the raw
 #      ones moved to the end as length_raw_um and longest_path_raw_um; summary length_um_* use
 #      the corrected length and the raw statistics are length_raw_um_*.
-DELIVERY_FORMAT_VERSION = 2
+#   3: surface_volume_um3 added (before the raw lengths), the volume enclosed by the surface that
+#      surface_area_um2 measures; sphericity is computed from those two (morphology/7), and
+#      surface_area_um2 and sphericity values changed with morphology/7.
+DELIVERY_FORMAT_VERSION = 3
 # measurements.csv columns that are delivered under another name (the delivery's primary length).
 CORRECTED_LENGTHS = {"length_um": "length_smoothed_um", "longest_path_um": "longest_path_smoothed_um"}
 RAW_LENGTHS = {"length_raw_um": "skeleton_length_um", "longest_path_raw_um": "longest_path_um"}
@@ -223,6 +226,12 @@ def mito_row(r: dict, voxel_nm3: float) -> tuple[dict, dict[str, bool]]:
             raise StitchingError(f"measurements.csv: object {r['object_id']} has a raw length but no "
                                  "length_smoothed_um, which the delivery's length_um needs; it was written by "
                                  "an older stitch_measure. Rerun stitch_measure (phase 6)")
+        # Sphericity comes from the surface's own enclosed volume (morphology/7), which the
+        # delivery must carry alongside the area; a measurements.csv from before has only the area.
+        if r.get("surface_area_um2") and not r.get("surface_volume_um3"):
+            raise StitchingError(f"measurements.csv: object {r['object_id']} has a surface area but no "
+                                 "surface_volume_um3, which sphericity is computed from; it was written by an "
+                                 "older stitch_measure. Rerun stitch_measure (phase 6)")
     elif r["skipped_reason"] == SKIPPED_CROP_LIMIT:
         status = SKIPPED_TOO_LARGE
     else:
@@ -331,9 +340,13 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
                       "more its main path curves. Side branches do not count. For `centre_curve` objects it is "
                       "the length of the curve ÷ the distance between its two tips (straight test objects "
                       "that short read 1.00 to 1.01).",
-        "surface_area_um2": "Surface area in µm². Empty when `length_status` is `skipped_too_large`.",
-        "sphericity": "How close the shape is to a sphere: the surface of a sphere of the same volume divided by "
-                      "`surface_area_um2`. 1 for a sphere, about 0.6 for a rod five times longer than wide.",
+        "surface_area_um2": "Surface area in µm² (see *How width and shape are measured*). Empty when "
+                            "`length_status` is `skipped_too_large`.",
+        "sphericity": "How close the shape is to a sphere: 1 for a sphere, about 0.6 for a rod five times longer "
+                      "than wide, never above 1. Computed from `surface_volume_um3` and `surface_area_um2` (the "
+                      "volume and area of one surface), as π^(1/3) × (6 × `surface_volume_um3`)^(2/3) ÷ "
+                      "`surface_area_um2`, **not** from `volume_um3`: recomputing it from `volume_um3` will not "
+                      "reproduce this column, and for small objects can give a value above 1.",
         "short_object": f"`true` when `length_um` is below {SHORT_OBJECT_ASPECT:g} times `width_max_nm`: "
                         "the object is about as wide as it is long, so its length is closer to a diameter "
                         "and its `tortuosity` says little (see *How length is measured*). Prefer volume and "
@@ -345,6 +358,11 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
                          f"(`skipped_too_large`), or every connected piece of it is under {DUST_SIZE} voxels, "
                          "so the skeletoniser ignores it and `length_um` and `length_raw_um` are 0 (see *Objects "
                          "without a skeleton*). Does not affect `core`.",
+        "surface_volume_um3": "Volume in µm³ enclosed by the surface whose area is `surface_area_um2`: the "
+                              "volume `sphericity` is computed from. It is close to `volume_um3` but not equal "
+                              "(within about 1 % from 10,000 voxels up; for objects of a few hundred voxels "
+                              "up to about 17 % lower or 8 % higher). For the mitochondrion's volume use `volume_um3`, the voxel "
+                              "count. Empty exactly when `surface_area_um2` is empty.",
         "length_raw_um": "Raw cable length in µm: the sum of the skeleton's edge lengths, with no smoothing and "
                          "no end correction. This is what `length_um` held in earlier deliveries. Kept only for "
                          "comparison with them; it reads long (how much on this dataset is under *How length is "
@@ -442,20 +460,32 @@ def readme_changes_lines(excess: tuple[float, float, float] | None = None) -> li
     return [
         "## Changes from the previous delivery",
         "",
-        f"This is delivery format {DELIVERY_FORMAT_VERSION}.",
+        f"This is delivery format {DELIVERY_FORMAT_VERSION} (measurement method `morphology/7`).",
         "",
-        "- **Lengths are now corrected, and shorter.** `length_um` and `longest_path_um` now hold the corrected "
-        "lengths (skeleton smoothed, ends carried to the tips; see *How length is measured*). Earlier "
-        f"deliveries put the raw cable length in these columns, {how_long}, so the same mitochondrion now has "
-        "a shorter `length_um`.",
-        "- The raw lengths are still given, at the end of each row, as `length_raw_um` and "
+        "- **Surface area and sphericity changed.** `surface_area_um2` is now measured on a surface smoothed "
+        "by the same physical width along every axis and cut so that it keeps the object's voxel volume (see "
+        "*How width and shape are measured*). Before, the smoothing was one voxel (30 nm along Z, 8 nm along X "
+        "and Y), which shrank small objects: their area read low and their sphericity could exceed 1. "
+        "Estimated on test objects, not on this dataset: objects under about 2,000 voxels now have a median "
+        "5-13 % larger `surface_area_um2` and a lower `sphericity` (by about 0.1, and none above 1); objects "
+        "of 2,000-10,000 voxels change by about 1 %; larger ones have 1-2 % less area and sphericity higher "
+        "by under 0.01.",
+        "- **New column `surface_volume_um3`**, before the raw lengths: the volume enclosed by that surface, "
+        "from which `sphericity` is now computed. `volume_um3` is unchanged and is still the volume to use.",
+        "- Lengths, widths, paths, `tortuosity`, flags, `core`, boxes, centroids and volumes are unchanged.",
+        "",
+        "In format 2, the previous change:",
+        "",
+        "- **Lengths were corrected, and became shorter.** `length_um` and `longest_path_um` hold the corrected "
+        "lengths (skeleton smoothed, ends carried to the tips; see *How length is measured*). Format 1 "
+        f"deliveries put the raw cable length in these columns, {how_long}, so the same mitochondrion has "
+        "a shorter `length_um` from format 2 on.",
+        "- The raw lengths are given, at the end of each row, as `length_raw_um` and "
         "`longest_path_raw_um`, for comparison with earlier deliveries. The columns `length_smoothed_um` and "
-        "`longest_path_smoothed_um` are gone: their values are now `length_um` and `longest_path_um`.",
-        "- In `summary.csv`, `length_um_median`, `length_um_p90` and `length_um_max` now describe the corrected "
+        "`longest_path_smoothed_um` are gone: their values are `length_um` and `longest_path_um`.",
+        "- In `summary.csv`, `length_um_median`, `length_um_p90` and `length_um_max` describe the corrected "
         "length; the raw statistics are `length_raw_um_median`, `length_raw_um_p90` and `length_raw_um_max` "
         "(in place of `length_smoothed_um_*`).",
-        "- **Volumes and counts are unchanged**, and so are every flag, `core`, the boxes, centroids, widths, "
-        "`tortuosity` and the other shape columns.",
         "",
     ]
 
@@ -622,11 +652,18 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
         "left out, and the corrected length is used because the raw one runs long even on a straight object. For mitochondria "
         "measured along their centre curve (`length_method`) it is that curve over the distance between its "
         "tips.",
-        f"- **Surface area** is the area of a triangle mesh (marching cubes) around the voxels, after smoothing "
-        f"them slightly (Gaussian, {SURFACE_SIGMA:g} voxel). Without smoothing, voxel steps inflate the area by "
-        "5 to 19 %; with it, test spheres and cylinders are within about 3 %. Objects only one or two voxels "
-        "thin lose area to the smoothing.",
-        "- **Sphericity** is π^(1/3) × (6 × volume)^(2/3) ÷ surface area.",
+        f"- **Surface area** is the area of a triangle mesh (marching cubes) around the voxels after smoothing "
+        f"them with a Gaussian of {SURFACE_SIGMA_NM:g} nm, the same physical width along every axis. The mesh is "
+        "cut at the level that keeps the object's voxel count inside it, so smoothing does not shrink the "
+        "object. Without smoothing, voxel steps inflate the area by about 10-15 % on average. On test spheres, capsules and "
+        "spheroids the area is within about 1 % on average from 2,000 voxels up (each within 4 %); objects of a "
+        "few hundred voxels read a few percent low on average (about 7 % at 200 voxels), because so few "
+        "voxels cannot pin down a curved surface.",
+        "- **Sphericity** is π^(1/3) × (6 × `surface_volume_um3`)^(2/3) ÷ `surface_area_um2`, where "
+        "`surface_volume_um3` is the volume enclosed by that same mesh. Using the volume and area of one surface "
+        "is what keeps sphericity at or below 1. It is **not** computed from `volume_um3`: recomputing it from "
+        "`volume_um3` will not reproduce the column. `volume_um3` is still the voxel-count volume and is the "
+        "one to use for volume.",
         "- For a mitochondrion that is cut off at the data edge, all of these describe only the part inside "
         "the data, closed off at the cut.",
         "",
