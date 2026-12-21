@@ -1,9 +1,11 @@
-"""Measure per-mitochondrion volume and skeleton length for one volume.
+"""Measure per-mitochondrion volume, length and morphology for one volume.
 
 Read-only: nothing in the database or the label files is changed. Measures
 the official (approved) label by default; --working measures the annotator's
-working copy instead. Skeleton length is the TEASAR cable length (see
-annotation.measurements).
+working copy instead. ``length_um`` is the corrected length and
+``length_raw_um`` the raw TEASAR cable length, kept for comparison (see
+annotation.measurements). Columns are ``measurements.CSV_FIELDS``, in the
+delivery CSV's order.
 
     python manage.py measure_mito --volume 12                  # CSV to stdout
     python manage.py measure_mito --volume 12 --out mito_12.csv
@@ -17,15 +19,26 @@ from django.core.management.base import BaseCommand, CommandError
 
 from annotation.label_paths import working_label_rel_path
 from annotation.measurement_spacing import measurement_spacing
-from annotation.measurements import MeasurementError, measure_label_volume
+from annotation.measurements import CSV_FIELDS, MeasurementError, measure_label_volume
 from annotation.visualization.slice_io import resolve_path
 from volumes.models import Volume
 
-FIELDS = ("label_id", "voxel_count", "volume_um3", "skeleton_length_um", "touches_edge", "skipped_reason")
+FIELDS = CSV_FIELDS
+
+
+def cell(value) -> str:
+    """CSV text of one value: empty when not available, never 0 in its place."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return f"{value:.6g}"
+    return str(value)
 
 
 class Command(BaseCommand):
-    help = "Measure each mitochondrion's volume and skeleton length as CSV."
+    help = "Measure each mitochondrion's volume, length and morphology as CSV."
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -66,14 +79,7 @@ class Command(BaseCommand):
         writer = csv.writer(buf)
         writer.writerow(FIELDS)
         for r in results:
-            writer.writerow([
-                r.label_id,
-                r.voxel_count,
-                f"{r.volume_um3:.6g}",
-                "" if r.skeleton_length_um is None else f"{r.skeleton_length_um:.6g}",
-                "true" if r.touches_edge else "false",
-                r.skipped_reason or "",
-            ])
+            writer.writerow([cell(getattr(r, field)) for field in FIELDS])
 
         if opts["out"]:
             with open(opts["out"], "w", newline="") as fh:

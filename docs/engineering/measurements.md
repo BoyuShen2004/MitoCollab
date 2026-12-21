@@ -23,21 +23,63 @@ are described in [frontend refresh and draft ownership](architecture.md#frontend
 Saving spacing preserves the source selection and refetches the backend's
 result freshness; it does not automatically rerun measurements.
 
-Each nonzero label ID produces a voxel count, volume in µm³, TEASAR skeleton
-cable length in µm, and an edge flag. The volume/header storage contract is µm; the UI and skeleton engine use nm.
+Each nonzero label ID produces a voxel count, volume in µm³, a corrected length
+and the raw TEASAR cable length in µm, morphology features, and an edge flag. The
+volume/header storage contract is µm; the UI and skeleton engine use nm.
 The measurement boundary converts µm to nm exactly once. Voxel spacing comes from
 registered values or supported source-file
 metadata in **Z, Y, X** order; missing, nonpositive or nonfinite spacing blocks
-a run. Cable length is the sum of skeleton edge lengths, not end-to-end extent.
-The method excludes connected components smaller than 100 voxels from the
-skeleton, but counts them in volume. Zero cable length can therefore mean that
-no skeleton survived the threshold. Labels sharing an ID are measured together.
+a run. The method excludes connected components smaller than 100 voxels from the
+skeleton, but counts them in volume. Labels sharing an ID are measured together.
+
+## Length: corrected and raw
+
+`annotation/measurements.py` measures each label's padded crop with
+`morphology.measure_morphology`, called exactly as `volume_measure.measure_label`
+calls it (`cut_boxes=outer_face_layers(...)` for the volume faces the label
+touches). The website, `measure_mito`, `measure_volume` and the stitching
+deliveries therefore report the same numbers for the same mask and spacing, and
+share one definition, documented under "Morphology" in [stitching](stitching.md).
+
+- **`length_um`** is the corrected length (`Morphology.length_smoothed_nm`). The
+  raw skeleton follows voxel centres, so it zigzags between equally central rows
+  and climbs oblique stretches in voxel steps; and it stops beside a rounded tip
+  rather than at it. The corrected length smooths each branch along its path,
+  carries each end to the object's tip along its local axis (not at the volume
+  edge, where the object is cut off), and measures short unbranched objects
+  along their centre curve.
+- **`length_raw_um`** is the raw cable length: the sum of the skeleton's edge
+  lengths, unchanged. It is kept for comparison with earlier results. On the
+  lab's (30, 8, 8) nm data it reads about a third (around 34 %) longer than
+  `length_um`; on the synthetic test tubes the gap is a few percent (see
+  `test_measurements`).
+- **`skeleton_length_um`** is the same raw value under the name results have
+  always used, so existing readers keep working. It is 0 for an object without a
+  skeleton, as before; every new field is `null` there instead.
+- **`length_method`** is `skeleton` or `centre_curve` (how `length_um` was
+  measured) and **`short_object`** is true when the object's corrected length is
+  under 1.5 times its largest width, so its length is closer to a diameter.
+- **Morphology:** `width_mean_nm`, `width_median_nm`, `width_min_nm`,
+  `width_max_nm`, `branch_points`, `endpoints`, `longest_path_um` (corrected) and
+  `longest_path_raw_um`, `end_to_end_um`, `tortuosity`, `surface_area_um2`,
+  `sphericity`. Names and units match the delivery `mitochondria.csv`.
+
+A value that is not available is `null` in JSON and empty in CSV, never 0:
+labels skipped for the crop cap have no length or morphology; objects with no
+skeleton (below the dust size) have no length, width, path or branch values, but
+keep `surface_area_um2` and `sphericity`, which come from the mask.
+
+The result's `method` is `morphology.METHOD_VERSION` (it starts `morphology/`).
+Results written before this change say `TEASAR (kimimaro)` and their rows have
+only `skeleton_length_um`; they are not rewritten. The UI labels their length
+column as the raw cable length, and the browser export puts that value in
+`length_raw_um` with the corrected and morphology columns empty.
 
 `touches_edge` is true when a label's tight bounding box reaches any face of the
 volume, which means at least one of its voxels lies on the boundary. Because
 components sharing an ID are measured together, one boundary component flags the
 whole ID. Such objects are probably cut off by the volume edge, so their volume
-and cable length describe only the visible part. The flag marks rows; it never
+and lengths describe only the visible part. The flag marks rows; it never
 removes them or changes their values.
 
 Measurements cover the **whole label volume**, without task-range or ROI
@@ -53,7 +95,7 @@ source, spacing, threshold, timestamp and full-precision values.
 
 Web runs limit each padded label crop to 8,000,000 voxels to bound skeletonization
 memory. A label over the limit does not fail the run: its row keeps voxel count
-and volume, has no cable length (`null` in JSON, empty in CSV) and records
+and volume, has no lengths or morphology (`null` in JSON, empty in CSV) and records
 `skipped_reason: "crop_limit"`. All other labels are measured normally, and the
 UI states how many lengths were skipped. This replaces the earlier behavior, in
 which one oversized crop failed the whole run; skipped rows are explicit, so a
@@ -86,14 +128,20 @@ cache caveat does not supply missing physical calibration.
 Browser CSV columns, in order, are:
 
 ```text
-volume_id,run_id,source,measured_at,voxel_size_z_nm,voxel_size_y_nm,voxel_size_x_nm,dust_size_voxels,label_id,voxel_count,volume_um3,skeleton_length_um,touches_edge,skipped_reason
+volume_id,run_id,source,measured_at,voxel_size_z_nm,voxel_size_y_nm,voxel_size_x_nm,dust_size_voxels,label_id,voxel_count,volume_um3,length_um,touches_edge,skipped_reason,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,short_object,length_method,length_raw_um,longest_path_raw_um
 ```
+
+The per-label columns (from `label_id`) are `measurements.CSV_FIELDS` and follow
+the delivery `mitochondria.csv`: the corrected length early, the morphology
+columns in the delivery's order, the raw lengths last. `skeleton_length_um` is
+not a CSV column (it equals `length_raw_um`, or is 0 where `length_raw_um` is
+empty).
 
 Browser export uses unrounded numeric values from the result. `touches_edge` is
 `true`/`false`, or empty for results saved before edge reporting existed;
 `skipped_reason` is empty unless a length was skipped. The offline command
-exports `label_id,voxel_count,volume_um3,skeleton_length_um,touches_edge,skipped_reason`,
-with six significant digits for physical values. It runs synchronously without a
+exports the same per-label columns, from `label_id` on, with six significant
+digits for physical values. It runs synchronously without a
 ProcessingJob, web crop cap or before/after fingerprint check; keep inputs stable
 and archive spacing/source/command separately.
 
@@ -111,6 +159,15 @@ The full label scan and input reader can also consume memory: this cap is not a
 guarantee of total process memory. TEASAR uses the vendored helper's fixed parameters
 (`scale=1.5`, `const=500`, `max_paths=50`, branching/border fixes); retain exact
 `annotation/third_party/em_erl_skel.py` and kimimaro version for reproducibility.
+
+`measure_morphology` does more per label than the bare cable length did (one
+skeletonisation as before, plus marching cubes for the surface, a distance query
+for widths and cross-sections at each end). On a synthetic 120 × 1000 × 1000
+volume at (30, 8, 8) nm with 120 tube, branched and blob labels (median 77,000
+voxels each), a web run took 37.5 s instead of 21 s on an Apple M2: 0.31 s per
+label on average instead of 0.17 s (median 0.23 s instead of 0.13 s, slowest
+1.06 s instead of 0.62 s), about 1.8 times as long. The 8,000,000-voxel crop
+cap is unchanged.
 
 ## Deployment prerequisites
 

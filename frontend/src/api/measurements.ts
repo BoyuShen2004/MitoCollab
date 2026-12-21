@@ -1,6 +1,8 @@
 import { api } from "./client";
 
 export type MeasurementSource = "official" | "working";
+// Rows written before corrected lengths have only the fields up to skipped_reason;
+// skeleton_length_um is always the raw cable length.
 export interface MitoMeasurement {
   label_id: number;
   voxel_count: number;
@@ -8,7 +10,25 @@ export interface MitoMeasurement {
   skeleton_length_um: number | null;
   touches_edge?: boolean;
   skipped_reason?: string | null;
+  length_um?: number | null;
+  length_raw_um?: number | null;
+  length_method?: "skeleton" | "centre_curve" | null;
+  short_object?: boolean | null;
+  width_mean_nm?: number | null;
+  width_median_nm?: number | null;
+  width_min_nm?: number | null;
+  width_max_nm?: number | null;
+  branch_points?: number | null;
+  endpoints?: number | null;
+  longest_path_um?: number | null;
+  longest_path_raw_um?: number | null;
+  end_to_end_um?: number | null;
+  tortuosity?: number | null;
+  surface_area_um2?: number | null;
+  sphericity?: number | null;
 }
+/** Whether a row carries the corrected length (results measured after it was added). */
+export const hasCorrectedLength = (row: MitoMeasurement) => "length_um" in row;
 export interface MeasurementResult {
   rows: MitoMeasurement[];
   measured_at: string;
@@ -33,15 +53,31 @@ export const getMeasurements = (volume: number, source: MeasurementSource) =>
 export const runMeasurements = (volume: number, source: MeasurementSource) =>
   api.post<{ job: MeasurementJob }>(`/volumes/${volume}/measurements/`, { source });
 
+// Per-label columns in the order of measurements.CSV_FIELDS (backend), which follows the
+// delivery mitochondria.csv: corrected length early, morphology, raw lengths last.
+export const MEASUREMENT_CSV_FIELDS = [
+  "label_id", "voxel_count", "volume_um3", "length_um", "touches_edge", "skipped_reason",
+  "width_mean_nm", "width_median_nm", "width_min_nm", "width_max_nm", "branch_points", "endpoints",
+  "longest_path_um", "end_to_end_um", "tortuosity", "surface_area_um2", "sphericity",
+  "short_object", "length_method", "length_raw_um", "longest_path_raw_um",
+] as const;
+
+const csvCell = (value: unknown) => (value == null ? "" : String(value));
+
 export function measurementCSV(volume: number, job: MeasurementJob): string {
   const result = job.result;
   if (!result) return "";
-  const header = "volume_id,run_id,source,measured_at,voxel_size_z_nm,voxel_size_y_nm,voxel_size_x_nm,dust_size_voxels,label_id,voxel_count,volume_um3,skeleton_length_um,touches_edge,skipped_reason";
-  return [header, ...result.rows.map(row => [
-    volume, job.id, result.source, result.measured_at, ...result.voxel_size_nm_zyx,
-    result.dust_size_voxels, row.label_id, row.voxel_count, row.volume_um3, row.skeleton_length_um ?? "",
-    row.touches_edge == null ? "" : String(row.touches_edge), row.skipped_reason ?? "",
-  ].join(","))].join("\n") + "\n";
+  const header = ["volume_id", "run_id", "source", "measured_at", "voxel_size_z_nm", "voxel_size_y_nm", "voxel_size_x_nm",
+    "dust_size_voxels", ...MEASUREMENT_CSV_FIELDS].join(",");
+  return [header, ...result.rows.map(row => {
+    // An older result has only the raw skeleton_length_um: it is exported as length_raw_um,
+    // and the corrected length and morphology columns stay empty.
+    const values: Record<string, unknown> = hasCorrectedLength(row) ? { ...row } : { ...row, length_raw_um: row.skeleton_length_um };
+    return [
+      volume, job.id, result.source, result.measured_at, ...result.voxel_size_nm_zyx, result.dust_size_voxels,
+      ...MEASUREMENT_CSV_FIELDS.map(field => csvCell(values[field])),
+    ].join(",");
+  })].join("\n") + "\n";
 }
 
 

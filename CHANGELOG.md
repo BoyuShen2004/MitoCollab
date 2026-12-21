@@ -5,6 +5,17 @@ follows semantic versioning for tagged releases.
 
 ## Unreleased
 
+- Measurements now report the corrected length: each row's `length_um` is the
+  smoothed, end-capped length the stitching deliveries use, and the raw TEASAR
+  cable length, which reads about a third long, is kept as `length_raw_um` for
+  comparison. Rows also carry the morphology features (widths, branch points
+  and endpoints, longest path, end-to-end distance, tortuosity, surface area,
+  sphericity, `short_object`, `length_method`). Values that are not available
+  are empty, not 0. `skeleton_length_um` is unchanged (the raw value) for
+  existing readers. The browser export and `measure_mito` CSVs gain the new
+  columns in the delivery's order and no longer have a `skeleton_length_um`
+  column. Results from earlier runs are not rewritten; run again for corrected
+  lengths. Web runs take about 1.8 times as long.
 - Fix the surface-area / sphericity bias (method version `morphology/7`).
   Surface area is now measured after an isotropic 16 nm Gaussian, cut at the
   level that keeps the object's voxel volume, and sphericity uses the volume

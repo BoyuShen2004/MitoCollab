@@ -11,6 +11,8 @@ from rest_framework.test import APIClient
 
 from annotation.label_paths import working_label_rel_path
 from annotation.measurement_jobs import run_measurement
+from annotation.measurements import MitoMeasurement
+from annotation.morphology import METHOD_SKELETON, METHOD_VERSION
 from annotation.visualization import slice_io
 from core.choices import LabelType
 from processing.models import ProcessingJob
@@ -67,6 +69,17 @@ class MeasurementAPITests(TestCase):
         self.assertGreater(row["skeleton_length_um"], 1.5)
         self.assertFalse(row["touches_edge"])
         self.assertIsNone(row["skipped_reason"])
+        # Every MitoMeasurement field reaches the API: corrected and raw lengths and morphology.
+        self.assertEqual(set(row), set(MitoMeasurement.__dataclass_fields__))
+        self.assertEqual(data["result"]["method"], METHOD_VERSION)
+        self.assertEqual(row["length_raw_um"], row["skeleton_length_um"])
+        self.assertLess(row["length_um"], row["length_raw_um"])
+        self.assertEqual(row["length_method"], METHOD_SKELETON)
+        self.assertIs(row["short_object"], False)
+        self.assertEqual((row["branch_points"], row["endpoints"]), (0, 2))
+        for field in ("width_mean_nm", "width_median_nm", "width_min_nm", "width_max_nm", "longest_path_um",
+                      "longest_path_raw_um", "end_to_end_um", "tortuosity", "surface_area_um2", "sphericity"):
+            self.assertGreater(row[field], 0, field)
         self.assertEqual(before, hashlib.sha256((self.root / "labels.tif").read_bytes()).hexdigest())
         self.assertFalse((self.root / working_label_rel_path(self.volume)).exists())
         self.volume.refresh_from_db()
@@ -152,6 +165,25 @@ class MeasurementAPITests(TestCase):
         self.assertIsNone(row["skeleton_length_um"])
         self.assertEqual(row["skipped_reason"], "crop_limit")
         self.assertFalse(row["touches_edge"])
+        # No length or morphology at all: null, never 0.
+        for field in MitoMeasurement.__dataclass_fields__:
+            if field not in ("label_id", "voxel_count", "volume_um3", "touches_edge", "skipped_reason"):
+                self.assertIsNone(row[field], field)
+
+    def test_dust_object_reports_null_lengths_through_the_api(self):
+        labels = np.zeros((20, 20, 120), dtype=np.uint16)
+        labels[7:13, 7:13, 10:110] = 5
+        labels[1:3, 1:3, 1:3] = 9    # 8 voxels: below the dust size
+        tifffile.imwrite(self.root / "labels.tif", labels)
+        self.queue()
+        run_dispatch_once(max_new=1, job_types=("measure_mito",))
+        rows = {row["label_id"]: row for row in self.client.get(self.url).data["job"]["result"]["rows"]}
+        dust = rows[9]
+        for field in ("length_um", "length_raw_um", "length_method", "short_object", "width_median_nm",
+                      "branch_points", "endpoints", "longest_path_um", "end_to_end_um", "tortuosity"):
+            self.assertIsNone(dust[field], field)
+        self.assertEqual(dust["skeleton_length_um"], 0.0)
+        self.assertIsNotNone(rows[5]["length_um"])
 
     def test_missing_result_is_explicit(self):
         job = self.queue()
