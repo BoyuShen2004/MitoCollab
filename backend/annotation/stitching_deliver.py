@@ -19,6 +19,7 @@ No tile is read: everything comes from the phase 2-6 outputs. The design is in
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +28,7 @@ import numpy as np
 
 from annotation.measurements import CROP_PAD, DUST_SIZE, SKIPPED_CROP_LIMIT, TEASAR_CONST_NM
 from annotation.morphology import (
+    END_CAP_FACTOR,
     END_DIRECTION_NM,
     END_TRIM_FACTOR,
     METHOD_SKELETON,
@@ -67,7 +69,13 @@ NOT_CORE_REASONS = ("cut_off_at_data_edge", "crosses_region_boundary", "touches_
 #   4: objects without a skeleton (every piece under the dust size) have length_status no_skeleton
 #      and empty length_um and length_raw_um (they were measured with length 0), so they drop out of
 #      the summary length statistics; summary metric length_no_skeleton added at the end.
-DELIVERY_FORMAT_VERSION = 4
+#   5: width_mean_nm, width_median_nm and width_min_nm changed meaning (morphology/8): measured along
+#      the corrected centreline between the tips, and equal to the largest inscribed diameter for
+#      objects without a stretch between their tips. No column added, removed or moved.
+DELIVERY_FORMAT_VERSION = 5
+# Measurements older than this method hold the wrong widths of short objects; nothing in their
+# columns shows it, so they are refused by the version recorded in measure_run.json.
+OLDEST_METHOD = 8
 # measurements.csv columns that are delivered under another name (the delivery's primary length).
 CORRECTED_LENGTHS = {"length_um": "length_smoothed_um", "longest_path_um": "longest_path_smoothed_um"}
 RAW_LENGTHS = {"length_raw_um": "skeleton_length_um", "longest_path_raw_um": "longest_path_um"}
@@ -207,6 +215,16 @@ def carry_stats(work: Path, resolved: list[dict]) -> dict | None:
             "invalidated": int(run.get("counts", {}).get("invalidated", 0)), "finished_at": run.get("finished_at", "")}
 
 
+def check_method_version(run: dict) -> None:
+    """Refuse measurements made with a method older than ``OLDEST_METHOD``. A run that recorded no
+    version is older still and lacks columns that ``mito_row`` asks for."""
+    version = re.match(r"morphology/(\d+)", str(run.get("method_version", "")))
+    if version and int(version[1]) < OLDEST_METHOD:
+        raise StitchingError(f"measurements.csv was measured with {version[0]}, whose width_mean_nm, "
+                             "width_median_nm and width_min_nm are wrong for short objects (fixed in "
+                             f"morphology/{OLDEST_METHOD}). Rerun stitch_measure (phase 6)")
+
+
 # --- tables ------------------------------------------------------------------
 
 def core_flags(r: dict) -> dict[str, bool]:
@@ -336,13 +354,16 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
                             "`crosses_region_boundary`, `touches_unproofread_tile`, `unresolved_contacts` (a seam "
                             "contact with a neighbouring piece was answered unsure or never reviewed, so the "
                             "mitochondrion may continue into it). Empty for core objects.",
-        "width_mean_nm": "Mean width (diameter) in nm along the centreline skeleton (see *How width and shape are "
-                         "measured*). The four width columns, the skeleton counts and `tortuosity` are empty when "
-                         "there is no skeleton (`length_method` empty).",
-        "width_median_nm": "Median width in nm along the skeleton. The most robust single width.",
-        "width_min_nm": "Smallest width in nm along the skeleton (the narrowest point, tips left out).",
+        "width_mean_nm": "Mean width (diameter) in nm along the centreline, tips left out: at each point, the "
+                         "diameter of the largest sphere centred there that fits inside (see *How width and shape "
+                         "are measured*). For an object about as long as wide it equals `width_max_nm`. On a "
+                         "flattened object it is the thin dimension. The four width columns, the skeleton counts "
+                         "and `tortuosity` are empty when there is no skeleton (`length_method` empty).",
+        "width_median_nm": "Median width in nm along the centreline, tips left out. The most robust single width.",
+        "width_min_nm": "Width in nm at the thinnest place along the centreline, tips left out: a real neck shows "
+                        "here, the narrowing at a rounded tip does not. The least certain of the four.",
         "width_max_nm": "Largest width in nm along the skeleton: the diameter of the largest sphere that fits "
-                        "inside. The width to use for round objects.",
+                        "inside.",
         "branch_points": "Number of skeleton points where three or more branches meet. 0 for an unbranched "
                          "mitochondrion.",
         "endpoints": "Number of skeleton ends. 2 for an unbranched mitochondrion.",
@@ -477,7 +498,21 @@ def readme_changes_lines(excess: tuple[float, float, float] | None = None) -> li
     return [
         "## Changes from the previous delivery",
         "",
-        f"This is delivery format {DELIVERY_FORMAT_VERSION} (measurement method `morphology/7`).",
+        f"This is delivery format {DELIVERY_FORMAT_VERSION} (measurement method `morphology/{OLDEST_METHOD}`).",
+        "",
+        "- **`width_mean_nm`, `width_median_nm` and `width_min_nm` changed. Do not use their values from earlier "
+        "deliveries.** They were wrong for short, round objects: only points near the surface were left after "
+        "the tips were taken off, so a 300 nm sphere read a mean of about 140 nm. They are now measured along "
+        "the corrected centreline between the tips, and an object with nothing between its tips has one width, "
+        "its largest inscribed diameter (see *How width and shape are measured*). "
+        "On one real tile (1,030 objects of 500 to 250,000 voxels clear of its edge) `width_mean_nm` rose by "
+        "a median 126 % for objects shorter than 1.5 times their largest width, 21 % at 1.5 to 2.5 times, 8 % "
+        "at 2.5 to 4 times and 3 % for longer ones. "
+        "Anything computed from these three columns has to be computed again.",
+        "- `width_max_nm`, lengths, paths, `tortuosity`, counts, surface area, sphericity, flags, `core`, boxes, "
+        "centroids and volumes did not change. No column was added, removed or moved.",
+        "",
+        "In format 4, the previous change:",
         "",
         f"- **Objects without a skeleton have `length_status` = `no_skeleton`.** A mitochondrion all of whose "
         f"pieces are under {DUST_SIZE} voxels gets no skeleton (see *Objects without a skeleton*). Format 3 "
@@ -488,7 +523,7 @@ def readme_changes_lines(excess: tuple[float, float, float] | None = None) -> li
         "statistics), that filter now leaves these objects out: filter on `length_status` != "
         "`skipped_too_large`, or not on `length_status` at all, to keep them. Nothing else about them changed.",
         "",
-        "In format 3, the previous change:",
+        "In format 3:",
         "",
         "- **Surface area and sphericity changed.** `surface_area_um2` is now measured on a surface smoothed "
         "by the same physical width along every axis and cut so that it keeps the object's voxel volume (see "
@@ -500,7 +535,8 @@ def readme_changes_lines(excess: tuple[float, float, float] | None = None) -> li
         "by under 0.01.",
         "- **New column `surface_volume_um3`**, before the raw lengths: the volume enclosed by that surface, "
         "from which `sphericity` is now computed. `volume_um3` is unchanged and is still the volume to use.",
-        "- Lengths, widths, paths, `tortuosity`, flags, `core`, boxes, centroids and volumes did not change.",
+        "- Lengths, widths, paths, `tortuosity`, flags, `core`, boxes, centroids and volumes did not change. "
+        "(That is about format 3 only: three of the width columns changed later, in format 5.)",
         "",
         "In format 2:",
         "",
@@ -665,15 +701,28 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
         "These columns come from the same skeleton as the length, and from the object's voxels. They are empty "
         "for objects that were too large to skeletonise.",
         "",
-        "- **Width** is not the radius the skeletoniser reports (skeleton-derived radii can be off by up to "
-        "50 %). At each skeleton point, the width is twice the Euclidean distance to the nearest voxel outside "
-        "the mitochondrion, using the true voxel size on each axis (a Euclidean distance transform, sampled "
-        "along the skeleton): the diameter of the largest sphere that fits there. Points closer to a skeleton "
-        "end than 1.5 times their own radius are left out, because there the sphere is limited by the tip, not "
-        "the sides (the maximum always uses every point). A blob with no other points uses all of them, and "
-        "for objects that are not clearly longer than wide only `width_max_nm` is meaningful. Mean and median "
-        "are weighted by skeleton length. Expect an accuracy of about half a voxel, which along Z is half the "
-        "Z voxel size.",
+        "- **Width** at a point is the diameter of the largest sphere centred there that fits inside the "
+        "mitochondrion: twice the Euclidean distance to the nearest voxel outside it, using the true voxel size on "
+        "each axis. It is not the radius the skeletoniser reports (which can be off by up to 50 %). The points are "
+        "those of the centreline that `length_um` is measured on (smoothed, ends carried to the tips), each moved "
+        "square to it onto the middle of the object.",
+        f"  - *Tips are left out.* A point is in a tip when its sphere, enlarged {END_CAP_FACTOR:g} times, reaches the "
+        "end of the centreline: there the sphere is limited by the end, not by the sides. The mean and median are "
+        "over the rest, the body, weighted by length along it; the minimum is the thinnest place of the body, "
+        "so a real neck shows and a rounded tip does not.",
+        "  - *Short objects.* A sphere, or anything else with no body between its tips, has mean = median = "
+        "minimum = `width_max_nm`, the largest inscribed diameter. When the body is shorter than half of "
+        "`width_max_nm`, the three move gradually toward it, so nothing jumps between short and long objects.",
+        "  - *Flattened objects.* The largest sphere touches the two flat sides, so every width is the thin "
+        "dimension, not the broad one.",
+        "  - *Several pieces* are measured one by one and pooled by body length (each counts for at least half its "
+        "own largest width). Every branch counts; its free end is a tip.",
+        "  - *Data edge.* Where the object is cut off, the cut limits the sphere as a tip does, so the last stretch "
+        "before it (about 0.6 widths) is left out too.",
+        "  - *Accuracy.* On test objects of one known width of 200 nm or more, at 30 × 8 × 8 nm, the mean and "
+        "median are within 1 % on average and 5 % at worst, the minimum within 10 %; at 150 nm (5 Z planes) within "
+        "10 % at worst. A slab lying flat in XY can read up to one plane (30 nm) thick or thin. On pointed ends the "
+        "minimum is uncertain by 30 % or more.",
         "- **Branch points and endpoints** are counted on the skeleton. Short side spurs made by the "
         "skeletoniser on bumpy surfaces count too, so treat small counts on thick objects with care.",
         "- **Tortuosity** is the corrected length of the main path (`longest_path_um`, the longest path "
@@ -878,6 +927,7 @@ def run_deliver(work, *, out=None, exclude_global_ids=None, overwrite: bool = Fa
     if data.measurements and any(f not in fields for f in (*BBOX_FIELDS, *CENTER_FIELDS)):
         raise StitchingError("measurements.csv has no bounding boxes or centroids; rerun stitch_measure (phase 6)")
     run = load_measure_run(work)
+    check_method_version(run)
     voxel = tuple(float(v) for v in run["voxel_size_zyx_nm"])
     voxel_nm3 = voxel[0] * voxel[1] * voxel[2]
     excluded = read_exclusions(exclude_global_ids, data.objects) if exclude_global_ids else {}

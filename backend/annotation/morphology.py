@@ -4,10 +4,14 @@ Used by stitching phase 6 (``stitch_measure``) and ``measure_volume``. The
 skeleton is the same TEASAR skeleton the cable length comes from (one
 skeletonisation per object); everything else is computed from the mask.
 
-- **Width** does not use kimimaro's skeleton radius. It is twice the Euclidean
-  distance from a skeleton point to the nearest background voxel, with the
-  anisotropic voxel size applied: the Euclidean distance transform, evaluated
-  only at skeleton points. See ``skeleton_radii_nm``.
+- **Width** at a point of the object's centreline is the diameter of the
+  largest sphere centred there that fits inside: twice the Euclidean distance
+  to the nearest background voxel, with the anisotropic voxel size applied
+  (not kimimaro's skeleton radius). Mean, median and minimum are taken along
+  the smoothed centreline carried to the tips, without the tips themselves;
+  an object too short to have anything between its tips has one width, its
+  largest inscribed diameter. On a flattened object the width is the thin
+  dimension. See ``centreline_widths_nm`` and ``width_stats_nm``.
 - **Smoothed length** is the cable length of the same skeleton after each
   branch is smoothed along its path. The raw cable length follows voxel
   centres, so it zigzags and staircases; see ``smoothed_cable_length_nm``.
@@ -30,7 +34,7 @@ sub-voxel offsets; 21 objects per size) at (30, 8, 8) nm, area measured /
 exact - 1, mean (min..max), and the largest sphericity measured:
 
 =========  ==========================  =====  ========================  =====
-voxels     before (morphology/6)       sph.   now (morphology/7)        sph.
+voxels     before (morphology/6)       sph.   since morphology/7        sph.
 =========  ==========================  =====  ========================  =====
 200        -24.6 % (-56.0 .. +12.1 %)  1.904  -7.4 % (-16.9 .. +5.5 %)  0.984
 500        -16.3 % (-57.6 .. -6.8 %)   1.878  -3.0 % (-8.5 .. +3.1 %)   0.991
@@ -80,9 +84,11 @@ SMOOTH_WINDOW_NM = 200.0
 SMOOTH_PASSES = 2
 # Skeleton points are voxel centres; the true centreline can sit up to half a
 # voxel away. The radius is the best of the point and its half-voxel shifts.
-# Skeleton points closer to a skeleton end than this many of their own radii
-# are left out of the width statistics (see ``width_stats_nm``).
-END_CAP_FACTOR = 1.5
+# Width: a point is in a tip when its inscribed sphere, enlarged this many times, reaches the end
+# of the centreline (see ``_tips``). 1 is exact on a perfect capsule; the rest is for voxel noise.
+END_CAP_FACTOR = 1.2
+WIDTH_STEP_FACTOR = 1 / 12  # the centreline is sampled every this many radii (at least one voxel) ...
+WIDTH_REACH_FACTOR = 0.5    # ... and a sample is centred within this many radii (at least one voxel)
 # An object whose smoothed length is below this many times its largest width is flagged
 # ``short_object``: about as wide as it is long, so its length is nearer a diameter (within
 # 10 % on every test capsule and blob, 5 % above the threshold) and its tortuosity is 1.
@@ -104,13 +110,15 @@ RAY_STEP_NM = 1.0
 METHOD_SKELETON, METHOD_CENTRE_CURVE = "skeleton", "centre_curve"
 # Identifies how the numbers were made; written to measure_run.json, the logs and the delivery
 # README. Raise the number whenever a definition or a parameter changes.
-METHOD_VERSION = (f"morphology/7 (length: TEASAR cable, objects on an array face skeletonised inside a "
+METHOD_VERSION = (f"morphology/8 (length: TEASAR cable, objects on an array face skeletonised inside a "
                   f"{BORDER_PAD}-voxel margin; smoothed length: branch moving average "
                   f"{SMOOTH_WINDOW_NM:g} nm x {SMOOTH_PASSES}, ends carried to the surface along the local axis "
                   f"from {END_TRIM_FACTOR:g} radii in by following cross-section centres round bends, not at data "
                   f"edges, short unbranched objects along their centre curve; "
                   f"tortuosity: smoothed longest path / end-to-end; "
-                  f"width: anisotropic EDT, tips within {END_CAP_FACTOR:g} radii left out; "
+                  f"width: largest inscribed sphere along the smoothed, end-capped centreline, tips (sphere x "
+                  f"{END_CAP_FACTOR:g} reaches the end) left out, moved to the largest inscribed diameter when the "
+                  f"rest is shorter than its radius; "
                   f"surface: marching cubes, isotropic sigma {SURFACE_SIGMA_NM:g} nm, cut at the voxel volume, "
                   f"sphericity from the same surface's volume; "
                   f"short_object: smoothed length < {SHORT_OBJECT_ASPECT:g} x largest width)")
@@ -212,37 +220,181 @@ def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
     return float(values[order][np.searchsorted(cumulative, cumulative[-1] / 2.0)])
 
 
-def width_stats_nm(radii: np.ndarray, vertices_nm: np.ndarray, edges: np.ndarray) -> tuple[float, float, float, float]:
-    """``(mean, median, min, max)`` width (2 x radius) along the skeleton.
+def _refine_path(vertices_nm: np.ndarray, edges: np.ndarray, step_nm: float) -> tuple[np.ndarray, np.ndarray]:
+    """The same graph with every edge cut into pieces of at most ``step_nm``. The original
+    vertices keep their indices; the new ones follow."""
+    lengths = np.linalg.norm(vertices_nm[edges[:, 0]] - vertices_nm[edges[:, 1]], axis=1)
+    points, pieces, n = [vertices_nm], [], len(vertices_nm)
+    for (a, b), length in zip(edges.tolist(), lengths):
+        inner = max(int(math.ceil(length / step_nm)) - 1, 0)
+        share = (np.arange(inner) + 1)[:, None] / (inner + 1)
+        points.append(vertices_nm[a] + share * (vertices_nm[b] - vertices_nm[a]))
+        chain = [a, *range(n, n + inner), b]
+        pieces += zip(chain[:-1], chain[1:])
+        n += inner
+    return np.vstack(points), np.array(pieces, np.int64).reshape(-1, 2)
 
-    Vertices closer to a skeleton endpoint than ``END_CAP_FACTOR`` times
-    their own radius are left out: there the inscribed sphere is limited by
-    the object's end, not its sides, so the value measures the distance to
-    the tip (in a rounded tip the radius equals that distance, hence a factor
-    above 1). When that removes every vertex (a blob about as long as it is
-    wide) all vertices are used. The maximum is always over all vertices: the
-    largest inscribed sphere is never a tip effect, and for a blob it is the
-    only meaningful width. Mean
-    and median are weighted by the cable each vertex stands for (half of each
-    edge at it), so they do not depend on how densely the path is sampled:
-    vertices are one per voxel, 30 nm apart along Z but 8 nm along X."""
-    degree = np.bincount(edges.ravel(), minlength=len(vertices_nm))
+
+def _neighbours(n_vertices: int, edges: np.ndarray) -> list[list[int]]:
+    neighbours: list[list[int]] = [[] for _ in range(n_vertices)]
+    for a, b in edges.tolist():
+        neighbours[a].append(b)
+        neighbours[b].append(a)
+    return neighbours
+
+
+def _centred_radii(tree: cKDTree, points: np.ndarray, across: tuple[np.ndarray, np.ndarray], voxel: np.ndarray,
+                   limits: np.ndarray, reach: np.ndarray) -> np.ndarray:
+    """Radius of the largest inscribed sphere centred on the object's centreline beside each
+    point: the point is moved square to the path (``across``: two unit vectors per point, zero
+    where the path has no single direction) to where the distance to the background is largest,
+    at most ``reach`` nm. The path itself can be part of a voxel off the centreline, and more
+    where it crosses a neck between two blobs that are not in line. Never along the path: that
+    would walk out of a neck. Stops at ``limits``, the largest inscribed radius of the piece."""
+    turns = np.arange(8) * (math.pi / 4)
+    best, centres = tree.query(points)[0], points.copy()
+    step = float(voxel.max()) / 2
+    while step >= float(voxel.min()) / 4:
+        active = np.flatnonzero((best < limits) & (np.abs(across[0]).sum(axis=1) > 0))
+        for _ in range(4):
+            if not len(active):
+                break
+            ring = (np.cos(turns)[:, None, None] * across[0][active]
+                    + np.sin(turns)[:, None, None] * across[1][active])
+            tried = centres[active] + step * ring
+            radii = tree.query(tried.reshape(-1, 3))[0].reshape(len(turns), -1)
+            radii[np.linalg.norm(tried - points[active], axis=2) > reach[active]] = -1.0
+            pick = radii.argmax(axis=0)
+            found = radii[pick, np.arange(len(active))]
+            better = found > best[active] + 1e-9
+            moved = active[better]
+            centres[moved], best[moved] = tried[pick[better], better], found[better]
+            active = moved[best[moved] < limits[moved]]
+        step /= 2
+    return np.minimum(best, limits)
+
+
+def centreline_widths_nm(mask: np.ndarray, voxel, centreline_nm: np.ndarray, edges: np.ndarray,
+                         radii: np.ndarray) -> tuple[float, float, float, float]:
+    """``(mean, median, min, max)`` width (nm) of the object along its centreline.
+
+    ``centreline_nm`` is the smoothed skeleton with its ends carried to the tips (``cap_ends``),
+    ``edges`` its edges and ``radii`` the inscribed radii at the raw skeleton's vertices
+    (``skeleton_radii_nm``), whose largest is the largest inscribed sphere. The raw skeleton
+    itself is not used for the other three: near its ends it leaves the axis and runs beside
+    the surface, and in a short object that is most of it.
+
+    The centreline is sampled every ``WIDTH_STEP_FACTOR`` radii (at least the smallest voxel
+    size), each sample centred across the path (``_centred_radii``), and the samples are
+    reduced by ``width_stats_nm``. What this measures on branches, rings, sheets, several pieces
+    and cut-off ends is in docs/engineering/stitching.md ("Morphology")."""
+    voxel = np.asarray(voxel, float)
+    edges = unique_edges(edges)
+    pieces = _pieces(len(centreline_nm), edges)
+    largest = np.zeros(pieces.max() + 1)
+    np.maximum.at(largest, pieces, radii)
+    points, fine = _refine_path(np.asarray(centreline_nm, float), edges,
+                                max(float(voxel.min()), WIDTH_STEP_FACTOR * float(radii.max())))
+    limits = largest[_pieces(len(points), fine)]    # pieces are numbered by their first vertex: same numbers
+    along = np.zeros_like(points)
+    for vertex, near in enumerate(_neighbours(len(points), fine)):
+        if len(near) == 1:
+            along[vertex] = points[near[0]] - points[vertex]
+        elif len(near) == 2:
+            along[vertex] = points[near[1]] - points[near[0]]
+    along /= np.maximum(np.linalg.norm(along, axis=1), 1e-12)[:, None]
+    side = np.cross(along, np.eye(3)[np.argmin(np.abs(along), axis=1)])
+    side /= np.maximum(np.linalg.norm(side, axis=1), 1e-12)[:, None]
+    reach = np.maximum(float(voxel.max()), WIDTH_REACH_FACTOR * limits)
+    fine_radii = _centred_radii(cKDTree(background_shell_nm(mask, voxel)), points, (side, np.cross(along, side)),
+                                voxel, limits, reach)
+    return width_stats_nm(fine_radii, points, fine, largest=limits)
+
+
+def _pieces(n_vertices: int, edges: np.ndarray) -> np.ndarray:
+    """The number of the connected piece each vertex belongs to."""
+    graph = coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(n_vertices, n_vertices))
+    return connected_components(graph, directed=False)[1]
+
+
+def _tips(radii: np.ndarray, vertices_nm: np.ndarray, edges: np.ndarray, largest: np.ndarray) -> np.ndarray:
+    """Which vertices lie in a tip. A point belongs to the tip at a centreline end when its
+    inscribed sphere, enlarged ``END_CAP_FACTOR`` times, reaches that end (measured along the
+    path), and so does everything between it and the end. There the sphere is limited by the
+    object's end, not by its sides: in a rounded tip its radius is the distance to the tip.
+
+    What lies between counts whatever its own radius is. Judged alone, a point deep in a tip
+    but close to the surface has a small sphere that reaches nothing, and would pass for body.
+    ``largest`` (per vertex) is the largest inscribed radius of the piece: no sphere reaches
+    farther, so the walk from each end stops there."""
+    neighbours = _neighbours(len(vertices_nm), edges)
+    tips = np.zeros(len(vertices_nm), bool)
+    for end, near in enumerate(neighbours):
+        if len(near) != 1:
+            continue
+        came_from, stack = {end: end}, [(end, 0.0)]
+        while stack:
+            vertex, distance = stack.pop()
+            if distance >= END_CAP_FACTOR * largest[end]:
+                continue
+            if distance < END_CAP_FACTOR * radii[vertex]:
+                back = vertex
+                while not tips[back]:
+                    tips[back] = True
+                    back = came_from[back]
+            for other in neighbours[vertex]:
+                if other not in came_from:
+                    came_from[other] = vertex
+                    stack.append((other, distance + math.dist(vertices_nm[vertex], vertices_nm[other])))
+    return tips
+
+
+def width_stats_nm(radii: np.ndarray, vertices_nm: np.ndarray, edges: np.ndarray,
+                   *, largest: np.ndarray | None = None) -> tuple[float, float, float, float]:
+    """``(mean, median, min, max)`` width (2 x radius) along a centreline.
+
+    The **body** is the centreline without its tips (``_tips``). Mean and median are weighted
+    by the path each vertex stands for (half of each edge at it), so they do not depend on how
+    densely the path is sampled. The minimum is the thinnest place of the body.
+
+    An object with little or no body (a sphere has none) has one meaningful width, that of the
+    largest sphere that fits inside. The change to it is gradual: with a body shorter than the
+    largest radius ``R``, every body width is moved toward ``2 R`` by the missing share
+    ``1 - body / R``. So nothing jumps where the body vanishes, and all three equal ``2 R``
+    without one.
+
+    Each connected piece is treated this way by itself, with its own ``R``, and counts with its
+    body length, at least ``R``. ``largest`` is ``R`` per vertex; by default the largest of
+    ``radii`` on the vertex's piece. The maximum is over the whole object."""
+    edges = unique_edges(edges)
+    pieces = _pieces(len(vertices_nm), edges)
+    if largest is None:
+        largest = np.zeros(pieces.max() + 1)
+        np.maximum.at(largest, pieces, radii)
+        largest = largest[pieces]
     weights = np.zeros(len(vertices_nm))
-    if len(edges):
-        lengths = np.linalg.norm(vertices_nm[edges[:, 0]] - vertices_nm[edges[:, 1]], axis=1)
-        np.add.at(weights, edges[:, 0], lengths / 2)
-        np.add.at(weights, edges[:, 1], lengths / 2)
-    keep = np.ones(len(vertices_nm), bool)
-    ends = vertices_nm[degree == 1]
-    if len(ends):
-        keep = cKDTree(ends).query(vertices_nm)[0] > END_CAP_FACTOR * radii
-        if not keep.any():
-            keep[:] = True
-    widths, weights = 2.0 * radii[keep], weights[keep]
-    if weights.sum() <= 0:
-        weights = np.ones(len(widths))
-    return (float(np.average(widths, weights=weights)), _weighted_median(widths, weights),
-            float(widths.min()), float(2.0 * radii.max()))
+    lengths = np.linalg.norm(vertices_nm[edges[:, 0]] - vertices_nm[edges[:, 1]], axis=1)
+    np.add.at(weights, edges[:, 0], lengths / 2)
+    np.add.at(weights, edges[:, 1], lengths / 2)
+    weights[_tips(radii, vertices_nm, edges, largest)] = 0.0
+    all_widths, all_weights = [], []
+    for piece in range(pieces.max() + 1):
+        members = pieces == piece
+        biggest = float(largest[members][0])
+        body = np.flatnonzero(members & (weights > 0))
+        length = float(weights[body].sum())
+        if not len(body):
+            all_widths.append(np.array([2.0 * biggest]))
+            all_weights.append(np.array([biggest]))
+            continue
+        share = min(1.0, length / biggest)
+        # The minimum only removes rounding: no radius is above the largest.
+        all_widths.append(2.0 * np.minimum(share * radii[body] + (1.0 - share) * biggest, biggest))
+        all_weights.append(weights[body] * max(1.0, biggest / length))
+    widths, weights = np.concatenate(all_widths), np.concatenate(all_weights)
+    low, high = float(widths.min()), float(2.0 * largest.max())
+    mean = min(max(float(np.average(widths, weights=weights)), low), high)      # rounding only
+    return mean, _weighted_median(widths, weights), low, high
 
 
 # --- skeleton graph ----------------------------------------------------------
@@ -720,10 +872,13 @@ def measure_morphology(mask: np.ndarray, voxel_size_zyx, *, dust_size: int = DUS
     length = float(cable_length(skeleton.vertices, skeleton.edges, [1, 1, 1]))
     degree = np.bincount(edges.ravel(), minlength=len(vertices))
     radii = skeleton_radii_nm(mask, vertices, voxel)
-    mean, median, low, high = width_stats_nm(radii, vertices, edges)
     # One main path, chosen on the smoothed and end-capped skeleton and measured both ways.
-    smoothed, centre_curve = cap_ends(mask, voxel, smooth_skeleton(vertices, edges), edges, radii,
-                                       cut_boxes=cut_boxes)
+    uncapped = smooth_skeleton(vertices, edges)
+    smoothed, centre_curve = cap_ends(mask, voxel, uncapped, edges, radii, cut_boxes=cut_boxes)
+    # Widths need a centreline that stays on the axis up to its ends. An end cut off at the data
+    # edge is left where the skeleton has it for the length, but not here.
+    centreline = cap_ends(mask, voxel, uncapped, edges, radii)[0] if cut_boxes else smoothed
+    mean, median, low, high = centreline_widths_nm(mask, voxel, centreline, edges, radii)
     main = longest_path(smoothed, edges)
     end_to_end = float(np.linalg.norm(smoothed[main[0]] - smoothed[main[-1]])) if main else 0.0
     has_path = end_to_end > 0

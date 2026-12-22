@@ -216,7 +216,7 @@ class SmoothedLengthTests(SimpleTestCase):
     def test_method_version_names_the_parameters(self):
         from annotation.morphology import METHOD_VERSION, SMOOTH_PASSES, SMOOTH_WINDOW_NM
 
-        self.assertTrue(METHOD_VERSION.startswith("morphology/7 "))
+        self.assertTrue(METHOD_VERSION.startswith("morphology/8 "))
         self.assertIn("surface: marching cubes, isotropic sigma 16 nm, cut at the voxel volume, sphericity from the "
                       "same surface's volume;", METHOD_VERSION)
         self.assertIn(f"{SMOOTH_WINDOW_NM:g} nm x {SMOOTH_PASSES}", METHOD_VERSION)
@@ -226,6 +226,9 @@ class SmoothedLengthTests(SimpleTestCase):
                       "cross-section centres round bends, not at data edges, short unbranched objects along "
                       "their centre curve;", METHOD_VERSION)
         self.assertIn("objects on an array face skeletonised inside a 1-voxel margin", METHOD_VERSION)
+        self.assertIn("width: largest inscribed sphere along the smoothed, end-capped centreline, tips (sphere x 1.2 "
+                      "reaches the end) left out, moved to the largest inscribed diameter when the rest is shorter "
+                      "than its radius;", METHOD_VERSION)
 
     def test_short_object_flags_round_objects_only(self):
         ball = measure_morphology(sphere(), VOXEL)
@@ -580,6 +583,211 @@ class WidthTests(SimpleTestCase):
         mean, median, _, _ = width_stats_nm(radii, vertices, edges)
         self.assertLess(mean, 20.0)       # unweighted would be 2 * (2 * 5 + 10 * 15) / 12 = 26.7
         self.assertEqual(median, 10.0)
+
+
+# --- widths on shapes of known width ---------------------------------------------
+
+WIDTH_OFFSETS = ((0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.37, 0.21, 0.43))     # voxels
+DIRECTIONS = {"X": (0, 0, 1), "Z": (1, 0, 0), "oblique": (1, 1, 1)}
+
+
+def round_solid(points_nm, radii_nm, offset=(0.0, 0.0, 0.0), voxel=VOXEL, pad=3):
+    """Every voxel centre inside one of the spheres ``radii_nm`` at ``points_nm`` (densely
+    sampled along a curve), shifted ``offset`` voxels on the grid."""
+    voxel = np.asarray(voxel, float)
+    points = np.asarray(points_nm, float)
+    radii = np.broadcast_to(np.asarray(radii_nm, float), len(points))
+    low = (points - radii[:, None]).min(axis=0) - (pad + np.asarray(offset)) * voxel
+    shape = np.ceil(((points + radii[:, None]).max(axis=0) - low) / voxel).astype(int) + pad
+    mask = np.zeros(shape, bool)
+    for point, radius in zip(points - low, radii):
+        first = np.maximum(np.floor((point - radius) / voxel).astype(int), 0)
+        last = np.ceil((point + radius) / voxel).astype(int) + 1
+        z, y, x = (np.arange(a, b) * v - c for a, b, v, c in zip(first, last, voxel, point))
+        box = tuple(slice(a, a + len(g)) for a, g in zip(first, (z, y, x)))
+        mask[box] |= z[:, None, None] ** 2 + y[None, :, None] ** 2 + x[None, None, :] ** 2 <= radius ** 2
+    return mask
+
+
+def width_capsule(width, aspect, direction="X", offset=(0.0, 0.0, 0.0), voxel=VOXEL):
+    """A capsule ``width`` nm wide and ``aspect`` times as long, tip to tip (1: a sphere)."""
+    unit = np.asarray(DIRECTIONS[direction], float)
+    unit /= np.linalg.norm(unit)
+    straight = width * (aspect - 1)
+    along = np.linspace(0.0, straight, max(int(straight / 4), 1) + 1)
+    return round_solid(along[:, None] * unit, width / 2, offset, voxel)
+
+
+def dumbbell(ball, neck, distance, direction="X", offset=(0.0, 0.0, 0.0)):
+    """Two balls of diameter ``ball``, ``distance`` apart, joined by a rod of diameter ``neck``."""
+    unit = np.asarray(DIRECTIONS[direction], float)
+    unit /= np.linalg.norm(unit)
+    along = np.linspace(0.0, distance, int(distance / 4) + 1)
+    radii = np.full(len(along), neck / 2)
+    radii[[0, -1]] = ball / 2
+    return round_solid(along[:, None] * unit, radii, offset)
+
+
+def widths(mask, voxel=VOXEL):
+    m = measure_morphology(mask, voxel)
+    return m.width_mean_nm, m.width_median_nm, m.width_min_nm, m.width_max_nm
+
+
+class TrueWidthTests(SimpleTestCase):
+    """Mean, median and minimum on shapes whose width is known. Tolerances are the errors
+    measured on 4,000 shapes (docs/engineering/stitching.md, "Width accuracy"), rounded up."""
+
+    def assertOrdered(self, values):
+        mean, median, low, high = values
+        self.assertLessEqual(low, median)
+        self.assertLessEqual(median, high)
+        self.assertLessEqual(low, mean)
+        self.assertLessEqual(mean, high)
+
+    def assertWidth(self, mask, true, share=0.06, low_share=0.12):
+        mean, median, low, high = values = widths(mask)
+        self.assertOrdered(values)
+        self.assertAlmostEqual(mean, true, delta=share * true)
+        self.assertAlmostEqual(median, true, delta=share * true)
+        self.assertAlmostEqual(low, true, delta=low_share * true)
+        return values
+
+    def test_sphere_300_nm(self):
+        # morphology/7 read 139 / 132 / 79: vertices beside the surface only.
+        for offset in WIDTH_OFFSETS:
+            with self.subTest(offset):
+                mean, median, low, high = self.assertWidth(width_capsule(300, 1, offset=offset), 300)
+                self.assertEqual((mean, median, low), (high, high, high))       # nothing between its tips
+
+    def test_sphere_800_nm(self):
+        # morphology/7 read 289 / 288 / 267.
+        mean, median, low, high = self.assertWidth(width_capsule(800, 1), 800)
+        self.assertEqual((mean, median, low), (high, high, high))
+
+    def test_capsule_300_by_600_nm_along_z(self):
+        # morphology/7 read 202 / 199 / 145.
+        for offset in WIDTH_OFFSETS:
+            with self.subTest(offset):
+                self.assertWidth(width_capsule(300, 2, "Z", offset), 300)
+
+    def test_one_true_width_in_every_orientation(self):
+        errors = []
+        for width, aspects in ((200, (1, 1.3, 2, 2.5, 3, 6)), (300, (1.1, 1.6, 2.5, 4)), (500, (1.3, 2.5))):
+            for aspect in aspects:
+                for index, direction in enumerate(DIRECTIONS):
+                    with self.subTest(width=width, aspect=aspect, direction=direction):
+                        mean, median, _, _ = self.assertWidth(
+                            width_capsule(width, aspect, direction, WIDTH_OFFSETS[index]), width)
+                        errors.append((abs(mean / width - 1), abs(median / width - 1)))
+        self.assertLess(np.mean(errors), 0.02)          # measured 0.006
+
+    def test_150_nm_is_five_planes_and_less_certain(self):
+        for aspect in (1, 1.6, 3):
+            for direction, offset in zip(DIRECTIONS, WIDTH_OFFSETS):
+                with self.subTest(aspect=aspect, direction=direction):
+                    self.assertWidth(width_capsule(150, aspect, direction, offset), 150, share=0.10)
+
+    def test_isotropic_voxels(self):
+        for direction in DIRECTIONS:
+            with self.subTest(direction):
+                mean, median, low, _ = widths(width_capsule(200, 1.6, direction, voxel=(8.0,) * 3), (8.0,) * 3)
+                for value in (mean, median, low):
+                    self.assertAlmostEqual(value, 200, delta=0.05 * 200)
+
+    def test_bent_capsules(self):
+        for aspect, degrees in ((2.5, 60), (3, 120), (6, 90)):
+            with self.subTest(aspect=aspect, degrees=degrees):
+                angle = math.radians(degrees)
+                t = np.linspace(0.0, angle, 300)
+                bend = 200 * (aspect - 1) / angle
+                curve = np.stack([0 * t, bend * np.sin(t), bend * np.cos(t)], axis=1)
+                self.assertWidth(round_solid(curve, 100, WIDTH_OFFSETS[2]), 200)
+
+    def test_nothing_jumps_as_the_aspect_ratio_grows(self):
+        # Through the vanishing body (aspect 1 to 2.2) and the switch from centre curve to skeleton.
+        aspects = (1, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.8, 2, 2.2, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9, 3, 3.5, 4, 5, 6)
+        for direction in ("X", "Z"):
+            with self.subTest(direction):
+                measured = [measure_morphology(width_capsule(300, a, direction, WIDTH_OFFSETS[2]), VOXEL)
+                            for a in aspects]
+                self.assertEqual({m.length_method for m in measured}, {"centre_curve", "skeleton"})
+                for field in ("width_mean_nm", "width_median_nm", "width_min_nm"):
+                    steps = np.abs(np.diff([getattr(m, field) for m in measured]))
+                    self.assertLess(steps.max(), 0.05 * 300, field)
+
+    def test_nothing_jumps_on_a_tapered_rod(self):
+        # A cone from 300 to 180 nm: its body does not start at its widest place, so without the
+        # gradual change to the largest inscribed diameter the mean would drop at once.
+        means = []
+        for distance in (80, 100, 120, 140, 160, 180, 200, 220, 240, 270, 300, 400, 500, 600):
+            along = np.linspace(0.0, distance, distance // 2)
+            solid = round_solid(np.stack([0 * along, 0 * along, along], axis=1), 150 - 60 * along / distance,
+                                WIDTH_OFFSETS[2])
+            values = widths(solid)
+            self.assertOrdered(values)
+            means.append(values[0])
+        self.assertLess(np.abs(np.diff(means)).max(), 0.06 * 300)
+        self.assertAlmostEqual(means[-1], 240, delta=0.05 * 240)
+
+    def test_dumbbell_neck_shows_in_the_minimum(self):
+        for ball, neck, distance in ((400, 120, 700), (500, 160, 900), (400, 200, 600)):
+            for direction, offset in zip(DIRECTIONS, WIDTH_OFFSETS):
+                with self.subTest(neck=neck, direction=direction):
+                    mean, median, low, high = values = widths(dumbbell(ball, neck, distance, direction, offset))
+                    self.assertOrdered(values)
+                    self.assertAlmostEqual(low, neck, delta=0.10 * neck)
+                    self.assertAlmostEqual(high, ball, delta=0.06 * ball)
+                    self.assertGreater(mean, 1.1 * neck)
+
+    def test_volume_agrees_with_width_and_length(self):
+        # A capsule holds slightly less than a cylinder of its width and length.
+        for aspect in (2, 2.5, 3, 4, 6):
+            for direction, offset in zip(DIRECTIONS, WIDTH_OFFSETS):
+                with self.subTest(aspect=aspect, direction=direction):
+                    mask = width_capsule(300, aspect, direction, offset)
+                    m = measure_morphology(mask, VOXEL)
+                    ratio = mask.sum() * math.prod(VOXEL) / (math.pi / 4 * m.width_mean_nm ** 2 * m.length_smoothed_nm)
+                    self.assertGreater(ratio, 0.6)
+                    self.assertLess(ratio, 1.3)
+
+    def test_order_on_every_kind_of_shape(self):
+        sheet, thick, block = (np.zeros((14, 60, 60), bool) for _ in range(3))
+        sheet[6, 8:50, 8:50] = thick[6:8, 8:50, 8:50] = block[4:9, 20:40, 20:40] = True
+        line = np.zeros((9, 9, 200), bool)
+        line[4, 4, 20:180] = True
+        z, y, x = grid_nm((14, 130, 130))
+        ring = np.hypot(np.hypot(y - 520, x - 520) - 350, z - 200) <= 90
+        balls = round_solid([[0, 0, 0], [0, 0, 700]], [150, 90])
+        shapes = {"sheet": sheet, "two planes": thick, "line": line, "block": block, "ring": ring, "balls": balls,
+                  "Y": y_shape(), "sphere": width_capsule(200, 1.2, "oblique", WIDTH_OFFSETS[2]),
+                  "oblate": rasterised("oblate", 0, 20_000, VOXEL, WIDTH_OFFSETS[2])[0]}
+        for name, mask in shapes.items():
+            with self.subTest(name):
+                self.assertOrdered(widths(mask))
+        single = np.zeros((9, 9, 9), bool)
+        single[4, 4, 4] = True
+        self.assertEqual(widths(single), (None,) * 4)       # dust: no skeleton, no width
+        # A ring has no tips and one width; one plane reads the distance between the planes beside it.
+        self.assertAlmostEqual(widths(ring)[0], 180, delta=0.06 * 180)
+        self.assertAlmostEqual(widths(sheet)[1], 2 * VOXEL[0], delta=2.0)
+        # Two balls have no body: each counts with its own diameter, by its radius.
+        mean, _, low, high = widths(balls)
+        self.assertAlmostEqual(low, 180, delta=0.06 * 180)
+        self.assertAlmostEqual(high, 300, delta=0.06 * 300)
+        self.assertAlmostEqual(mean, (300 * 150 + 180 * 90) / 240, delta=0.06 * 255)
+
+    def test_cut_off_end_is_measured_up_to_the_cut(self):
+        # Half a capsule, cut at the array's +X face: the width does not depend on whether the cut
+        # is known, because the end is left out either way (the cut limits the sphere like a tip).
+        mask = width_capsule(300, 5)
+        mask = mask[:, :, :mask.shape[2] // 2]
+        layer = (0, mask.shape[0], 0, mask.shape[1], mask.shape[2] - 1, mask.shape[2])
+        cut = measure_morphology(mask, VOXEL, cut_boxes=[layer])
+        for value in (cut.width_mean_nm, cut.width_median_nm, cut.width_min_nm):
+            self.assertAlmostEqual(value, 300, delta=0.06 * 300)
+        whole = measure_morphology(mask, VOXEL)
+        self.assertEqual((cut.width_mean_nm, cut.width_min_nm), (whole.width_mean_nm, whole.width_min_nm))
+        self.assertNotEqual(cut.length_smoothed_nm, whole.length_smoothed_nm)
 
 
 # --- surface area and sphericity on analytic shapes ----------------------------
@@ -1042,10 +1250,18 @@ class DeliveryColumnTests(SimpleTestCase):
         self.assertNotIn("length_smoothed_um", text + "".join(docs.values()))
         changes = "\n".join(stitching_deliver.readme_changes_lines())
         self.assertIn("## Changes from the previous delivery", changes)
-        self.assertIn("This is delivery format 4 (measurement method `morphology/7`).", changes)
+        self.assertIn("This is delivery format 5 (measurement method `morphology/8`).", changes)
         self.assertIn("**Objects without a skeleton have `length_status` = `no_skeleton`.**", changes)
         self.assertIn("**If you filtered on `length_status` = `measured` to mean every valid object**", changes)
-        self.assertIn("In format 3, the previous change:", changes)
+        self.assertIn("**`width_mean_nm`, `width_median_nm` and `width_min_nm` changed. Do not use their values from "
+                      "earlier deliveries.**", changes)
+        self.assertIn("In format 4, the previous change:", changes)
+        self.assertIn("In format 3:", changes)
+        # Format 3 did leave the widths alone; next to format 5 that has to say so.
+        self.assertIn("volumes did not change. (That is about format 3 only: three of the width columns changed "
+                      "later, in format 5.)", changes)
+        self.assertLess(changes.index("Do not use their values"), changes.index("In format 4"))
+        self.assertIn("the thin dimension", docs["width_mean_nm"] + text)
         self.assertIn("**Surface area and sphericity changed.**", changes)
         self.assertIn("objects under about 2,000 voxels now have a median 5-13 % larger `surface_area_um2`", changes)
         self.assertIn("**New column `surface_volume_um3`**", changes)
@@ -1070,6 +1286,13 @@ class DeliveryColumnTests(SimpleTestCase):
         self.assertIn("Gaussian of 16 nm, the same physical width along every axis", text)
         self.assertIn("cut at the level that keeps the object's voxel count", text)
         self.assertNotIn(" voxel). Without smoothing", text)        # the morphology/6 wording
+
+    def test_measurements_with_the_old_widths_are_refused(self):
+        # Their columns look the same, so the recorded method version decides.
+        with self.assertRaisesMessage(stitching_deliver.StitchingError, "measured with morphology/7"):
+            stitching_deliver.check_method_version({"method_version": "morphology/7 (length: ...)"})
+        stitching_deliver.check_method_version({"method_version": METHOD_VERSION})
+        stitching_deliver.check_method_version({})
 
     def test_measurements_without_the_surface_volume_are_refused(self):
         # A measurements.csv written before surface_volume_um3 has an area whose sphericity the
@@ -1142,7 +1365,7 @@ class MeasureVolumeMorphologyTests(SimpleTestCase):
         # Label 4 has no skeleton (delivery format 4: no_skeleton, no length).
         self.assertEqual((rows[4]["length_status"], rows[4]["length_um"], rows[4]["length_raw_um"]),
                          ("no_skeleton", "", ""))
-        self.assertTrue(METHOD_VERSION.startswith("morphology/7 "))
+        self.assertTrue(METHOD_VERSION.startswith("morphology/8 "))
         # The enclosed volume is delivered wherever there is a surface area, also without a skeleton.
         self.assertEqual(rows[9]["surface_volume_um3"], repr(expected.surface_volume_nm3 / 1e9))
         self.assertNotEqual(rows[4]["surface_volume_um3"], "")

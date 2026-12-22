@@ -461,24 +461,59 @@ empty for `crop_limit` objects; the skeleton columns are also empty when there
 is no skeleton (below the dust size; the delivery calls these `no_skeleton`).
 
 - **Width** (`width_mean_nm`, `width_median_nm`, `width_min_nm`,
-  `width_max_nm`). kimimaro's skeleton radius is not used. At each skeleton
-  vertex the radius is the Euclidean distance to the nearest background voxel
-  centre with the voxel size applied per axis, which is the anisotropic
-  Euclidean distance transform sampled at that vertex (a test checks it against
+  `width_max_nm`). The width at a point of the object's centreline, away from
+  its tips, is the diameter of the largest sphere centred there that fits
+  inside: twice the distance to the nearest background voxel centre with the
+  voxel size applied per axis (the anisotropic Euclidean distance transform; a
+  test checks the raw-skeleton radii against
   `scipy.ndimage.distance_transform_edt(sampling=...)`). It is computed with a
   KD-tree over the background voxels that share a face with the object, so no
-  distance array the size of the crop is allocated. Width is twice the radius.
-  - *Half-voxel refinement.* A skeleton vertex is a voxel centre, and can be
-    half a voxel off the true centreline (always, when the object is an even
-    number of voxels across). The radius is therefore the largest over the
-    vertex and its 26 half-voxel shifts. Without it a 240 nm cylinder reads
-    212 nm at (30, 8, 8); with it, 231-242 nm.
-  - *Tips.* Vertices closer to a skeleton endpoint than 1.5 times their own
-    radius are left out of mean, median and minimum: there the inscribed
-    sphere is limited by the tip. If none remain (a blob), all are used. The
-    maximum always uses every vertex.
-  - Mean and median are weighted by cable (half of each edge at the vertex),
-    because vertices are one per voxel: 30 nm apart along Z, 8 nm along X.
+  distance array the size of the crop is allocated. kimimaro's skeleton radius
+  is not used. Since `morphology/8`, mean, median and minimum are:
+  - *Centreline.* The smoothed skeleton with its ends carried to the tips, or
+    the centre curve when `length_method` is `centre_curve`: the line
+    `length_smoothed_um` is measured on. Not the raw skeleton, which bends to
+    the surface near its ends. It is sampled every 1/12 of the largest radius
+    (at least the smallest voxel size), and each sample is moved square to the
+    path, by at most half the largest radius (at least one voxel), to where the
+    sphere is largest (`_centred_radii`). Never along the path: that would
+    walk out of a neck.
+  - *Tips.* A point is in a tip when its sphere, enlarged 1.2 times
+    (`END_CAP_FACTOR`), reaches the end of the centreline, and so is
+    everything between it and that end (`_tips`). There the sphere is limited
+    by the end, not by the sides. What is left is the **body**.
+  - *Mean and median* are over the body, weighted by length along it. The
+    *minimum* is the thinnest place of the body: a real neck shows, the
+    narrowing at a rounded tip does not.
+  - *Little or no body.* A sphere has none, and has one width: the diameter
+    `2 R` of its largest inscribed sphere. When the body is shorter than `R`,
+    every body width is moved toward `2 R` by the missing share
+    `1 - body / R`, so nothing jumps as the body appears.
+  - *Maximum.* The largest inscribed sphere over every raw skeleton vertex and
+    its 26 half-voxel shifts, unchanged since `morphology/1`; no other width is
+    above it, so `min <= median <= max` and `min <= mean <= max` always hold.
+
+  What this gives on particular shapes:
+  - *Flattened objects:* the sphere touches the two flat sides, so every width
+    is the **thin** dimension, never the broad one.
+  - *Branches:* every branch counts by its length. A free end is a tip, a branch
+    point is not. A spur too short to leave its own tip adds nothing.
+  - *Several pieces:* each piece with a skeleton is measured by itself, with its
+    own `R`, and they are pooled by body length, each counting for at least its
+    `R`. Pieces under the dust size have no skeleton and do not count.
+  - *Rings:* a TEASAR skeleton is a tree, so it runs round a ring and stops
+    where it would close. The two stops are treated as tips, which leaves out a
+    short stretch of an even ring and changes nothing.
+  - *One or two voxels thick:* the distance between background voxel centres is
+    one voxel more than the thickness, so one 30 nm plane reads 60 nm and two
+    read 90 nm, as `width_max_nm` does.
+  - *Ends cut off at the data edge* (`cut_boxes`) are not tips, but the cut
+    limits the sphere just as a tip does (everything outside the data counts
+    as background), so the stretch within 1.2 radii of it is left out. It was
+    before, by the vertex's own radius, with the same fault as at tips: half a
+    300 nm capsule cut across read a minimum of 124 nm and now reads 290. The
+    widths no longer depend on `cut_boxes`: their centreline is carried to
+    the cut face even though the one for the length is not.
 - **`length_smoothed_um`:** the cable length of the same skeleton after each
   branch (the path between two endpoints or branch points) is smoothed with a
   moving average over 200 nm of path, twice. Endpoints and branch points do
@@ -522,7 +557,7 @@ is no skeleton (below the dust size; the delivery calls these `no_skeleton`).
   (`edge_layers`), `measure_volume` the outer faces its box touches
   (`outer_face_layers`). The assembled mask is the same whether or not the
   object crosses a seam, so the result is too. `skeleton_length_um`,
-  `longest_path_um`, the widths and the counts do not use the capped skeleton.
+  `longest_path_um`, `width_max_nm` and the counts do not use the capped skeleton.
 - **Centre curve** (`length_method`). An object too short for two end
   stretches is measured without its skeleton, which at that size is mostly a
   diagonal from one side to the other. `length_method` is `centre_curve` when
@@ -564,7 +599,8 @@ is no skeleton (below the dust size; the delivery calls these `no_skeleton`).
   `morphology/5`.
 - **Method version.** `morphology.METHOD_VERSION` names the definitions and
   parameters (smoothing window and passes, end caps, tortuosity definition,
-  tip factor, surface sigma, short-object threshold). `stitch_measure` and `measure_volume` log it and write it to
+  width definition and tip factor, surface sigma, short-object threshold).
+  `stitch_measure` and `measure_volume` log it and write it to
   `measure_run.json` (`method_version`); both delivery READMEs print it under
   Provenance. Raise its number whenever a definition or parameter changes.
 - **`surface_area_um2`:** marching cubes (`skimage.measure`) on the mask
@@ -718,6 +754,11 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
   10th-90th percentile of `length_raw_um / length_um - 1` over measured rows
   with `length_um > 0`, so the figure is computed, never written in. A measured row without `length_smoothed_um` (a
   `measurements.csv` from before it existed) is refused: rerun phase 6.
+- **Widths (delivery format 5).** `width_mean_nm`, `width_median_nm` and
+  `width_min_nm` follow the `morphology/8` definition; values from earlier
+  formats should not be used. The columns look the same, so `stitch_deliver`
+  refuses a `measure_run.json` that records an older `method_version`; rerun
+  `stitch_measure`.
 - **Objects without a skeleton (delivery format 4).** kimimaro drops every
   connected piece under `DUST_SIZE` (100) voxels, so an object made only of
   such pieces has no skeleton: `measurements.csv` gives it
@@ -747,7 +788,7 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
   auto-accepted pair, and the README reports how many agreed. The real 50/50
   check is recorded only through this option.
 - **README provenance:** the delivery format version
-  (`DELIVERY_FORMAT_VERSION`, 4; raised whenever a column or metric is added,
+  (`DELIVERY_FORMAT_VERSION`, 5; raised whenever a column or metric is added,
   removed, renamed, moved or changes meaning, with a *Changes from the
   previous delivery* section in the README), the code revision of the delivery
   run and of the phase 6 run (`+modified` when the checkout had uncommitted changes), the
@@ -1524,7 +1565,7 @@ ranked_by,rank,object_id,member_count,tiles,length_um,volume_um3,bbox_z0,bbox_z1
 mito_id,volume_um3,length_um,volume_in_region_um3,frac_in_region,n_tiles,tiles,cut_off_at_data_edge,crosses_region_boundary,touches_unproofread_tile,length_status,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,core,not_core_reasons,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,short_object,length_method,surface_volume_um3,length_raw_um,longest_path_raw_um
 ```
 
-This is delivery format 2. The first 22 columns keep the names and order of
+The first 22 columns keep the names and order of
 the first deliveries, and a test pins the whole order; `length_um` and
 `longest_path_um` now hold the corrected lengths, and the raw ones are always
 the last two columns. New columns go before them. The morphology columns are
@@ -1622,7 +1663,9 @@ in it.
 - `backend/annotation/test_morphology.py` — analytic shapes on (30, 8, 8) nm
   voxels, placed off the grid: flat-ended cylinders along X and Z, a capsule, a
   sphere and a Y-shaped branch, each against its known radius, length, area,
-  sphericity and branch/end counts. Smoothed length is checked on the
+  sphericity and branch/end counts. Widths are checked on spheres, straight and
+  bent capsules, a tapered rod and dumbbells of known width (`TrueWidthTests`),
+  including that nothing jumps as the aspect ratio grows. Smoothed length is checked on the
   between-planes cylinder, capsules, a slanted tube, half-circle arcs in XY
   and XZ and the Y branch, each against its known length. End caps: straight
   capsules in six orientations must read their tip-to-tip length within 3 %
@@ -1734,7 +1777,89 @@ objects with sphericity above 1 old → new):
 
 `surface_area_um2` keeps its meaning (the object's surface area) but its
 values change: up by a median 5-13 % below 2,000 voxels, within about 1-2 %
-above. Lengths, widths, paths and tortuosity are unchanged.
+above. `morphology/7` left lengths, widths, paths and tortuosity unchanged.
+
+## Width accuracy
+
+**The bias up to `morphology/7`.** Mean, median and minimum were taken over the
+raw skeleton's vertices, without those closer to a skeleton end than 1.5 times
+*their own* radius. On a short object that removed the middle, where radii are
+large, and kept vertices beside the surface, whose radius is tiny. A 300 nm
+sphere read 139 / 132 / 79 nm (mean / median / minimum), and a 300 x 600 nm
+capsule along Z 202 / 199 / 145. `width_max_nm` and the lengths were right.
+
+**Benchmark.** Analytic solids rasterised at (30, 8, 8) nm: spheres of 150 to
+800 nm; straight capsules 1.1 to 10 times as long as wide, 150 to 800 nm wide,
+along X, along Z and in two oblique directions; capsules bent by 30 to 120
+degrees; prolate and oblate spheroids, tapered rods, dumbbells with a neck and
+Y shapes. Six sub-voxel offsets each (two for the bent ones). Absolute error in
+%, mean (largest), before (`morphology/7`) and after (`morphology/8`):
+
+| Shapes | n | mean, before | median, before | min, before | mean, now | median, now | min, now |
+|---|---|---|---|---|---|---|---|
+| One width, 150 nm | 336 | 9.7 (50) | 9.7 (52) | 20.1 (74) | 0.6 (8) | 0.6 (8) | 1.2 (8) |
+| One width, 200 nm and more | 1,227 | 17.4 (69) | 16.0 (70) | 47.3 (93) | 0.6 (4) | 0.6 (4) | 0.9 (6) |
+| ... spheres | 42 | 59.3 (68) | 60.9 (70) | 68.5 (93) | 1.8 (4) | 1.8 (4) | 1.8 (4) |
+| ... capsules, aspect 1.1-1.6 | 288 | 47.8 (69) | 49.6 (69) | 62.1 (87) | 0.5 (4) | 0.5 (4) | 0.6 (4) |
+| ... capsules, aspect 2-2.5 | 192 | 12.9 (43) | 8.6 (45) | 50.9 (69) | 0.5 (4) | 0.5 (4) | 0.8 (4) |
+| ... capsules, aspect 3-4 | 192 | 4.7 (25) | 2.3 (22) | 43.8 (69) | 0.5 (4) | 0.5 (4) | 0.9 (4) |
+| ... capsules, aspect 6-10 | 171 | 1.3 (6) | 0.7 (4) | 34.1 (69) | 0.5 (4) | 0.5 (4) | 0.9 (4) |
+| ... capsules along X | 216 | 20.1 (69) | 19.2 (69) | 53.4 (87) | 1.3 (4) | 1.3 (4) | 1.3 (4) |
+| ... capsules along Z | 216 | 24.9 (61) | 24.9 (63) | 39.0 (70) | 0.4 (2) | 0.4 (2) | 0.5 (2) |
+| ... capsules, oblique | 411 | 18.7 (69) | 17.0 (69) | 53.3 (87) | 0.2 (2) | 0.2 (2) | 0.6 (2) |
+| ... bent capsules | 342 | 4.4 (29) | 1.7 (33) | 38.8 (69) | 0.7 (3) | 0.7 (3) | 1.2 (6) |
+| Prolate spheroids | 360 | 22.5 (77) | 21.3 (77) | 49.5 (92) | 0.8 (6) | 0.6 (4) | 4.2 (59) |
+| Oblate spheroids | 288 | 30.0 (76) | 29.1 (76) | 47.4 (92) | 2.2 (15) | 2.0 (17) | 4.3 (27) |
+| Tapered rods | 96 | 4.8 (26) | 3.5 (25) | 26.0 (62) | 0.3 (2) | 0.6 (2) | 1.2 (6) |
+| Dumbbells | 120 | 6.8 (12) | 2.8 (14) | 8.4 (39) | 1.2 (6) | 1.9 (10) | 1.1 (5) |
+| Y shapes | 72 | 2.1 (7) | 1.1 (6) | 33.1 (64) | 0.7 (4) | 0.3 (4) | 2.4 (10) |
+
+At isotropic 8 nm the 1,117 shapes of one width of 200 nm and more read within
+0.4 % on average and 3 % at worst (minimum 0.6 % and 9 %).
+
+**What "true" is where the width varies.** The definition above applied to the
+exact radius along the exact centreline, including the 1.2 for tips and the
+move toward the largest inscribed diameter. On a spheroid the narrow ends are
+largely tips by that rule, so its mean is 7 % (prolate) to 11 % (oblate) above
+the mean over its whole medial axis (at most 13 % and 24 %), and its minimum
+well above the thinnest point of that axis. Tapered rods, dumbbells and Y shapes
+differ by 0.6-4 % on average.
+
+**Choices, on samples of 110 to 600 of the same shapes.** Sampling the corrected centreline but judging
+tips by each point's own radius left errors up to 42 % (mean) and 91 %
+(minimum). A tip factor of 1.1 let a tip pass for body now and then (minimum 43 %
+low on a 200 nm capsule, 62 % on a 150 nm one); 1.2 did so on no shape of one
+width. Without centring the samples the minimum was up to 14 % low instead of
+3 % at 150 nm.
+
+**Where it is still wrong or uncertain.**
+
+- *150 nm* is five Z planes: 0.6 % on average, 8 % at worst.
+- *Slabs lying flat in XY* are whole planes thick: a spheroid 160 nm thick reads
+  12-15 % too wide in the mean (180 nm at its middle, as `width_max_nm` does).
+- *Pointed ends along Z.* The last plane of a sharp tip is one or two voxels
+  wide, so the minimum of a slender spheroid is off by up to 30 %, and three of
+  360 read a point inside the tip (36-59 % low).
+- *Short lopsided objects.* The centre curve of a flat-ended blob can run into
+  the rim of the flat end, which lowers mean and minimum.
+- *Ragged fragments and thin stray tails* of a predicted label are measured as
+  they are: a tail one plane thick sets the minimum.
+
+**Real labels.** One real prediction tile, all 1,030 objects of 500 to 250,000
+voxels that do not touch its edge. Volume / (pi/4 x `width_mean_nm`^2 x
+`length_smoothed_um`) is about 1 for a rod and 2/3 for a sphere:
+
+| | 5th | median | 95th | 99th | `width_mean` < 0.6 `width_max` |
+|---|---|---|---|---|---|
+| `morphology/7` | 1.16 | 1.98 | 7.46 | 11.28 | 374 |
+| `morphology/8` | 0.76 | 1.07 | 1.85 | 2.74 | 16 |
+
+The 16 were looked at one by one: 12 have a real neck or thin tail in the
+label, one is a flat plate joined to a thicker body, two are ragged fragments
+(one a broken ring), and one is two blobs side by side whose neck the
+centreline crosses at a slant. Every other column is
+bit-identical on all 1,030, and on 467 generated objects (114 cut at a data
+edge). Measuring takes about 1.2 to 1.5 times the CPU time of `morphology/7`.
 
 ## Known limits
 
@@ -2015,9 +2140,9 @@ above. Lengths, widths, paths and tortuosity are unchanged.
     their smoothed length from 330 to 360 µm (+9 %). Branch points on them go
     from 63 to 34. All 1,053 other objects are identical in every column. The
     bend table above is measured with the fix.
-- **Width accuracy** is about half a voxel, so half the Z voxel size for
-  objects lying in the XY plane. `width_min_nm` is the least stable of the
-  four: a flat end or a skeleton spur can still pull it down.
+- **Width accuracy:** see [the table above](#width-accuracy). Thin slabs, pointed
+  ends and objects of 150 nm and less are limited by the voxels, and short
+  lopsided objects by their centre curve.
 - **Branch counts** include short spurs the skeletoniser makes on bumpy
   surfaces; they are not pruned.
 - **Sparse label IDs.** The label scan reuses the per-volume code's

@@ -63,6 +63,14 @@ share one definition, documented under "Morphology" in [stitching](stitching.md)
   `width_max_nm`, `branch_points`, `endpoints`, `longest_path_um` (corrected) and
   `longest_path_raw_um`, `end_to_end_um`, `tortuosity`, `surface_area_um2`,
   `sphericity`. Names and units match the delivery `mitochondria.csv`.
+  Widths are diameters of the largest sphere that fits, along the corrected
+  centreline between the tips; an object about as long as it is wide has one
+  width, its largest inscribed diameter, and a flattened object reads its thin
+  dimension. Up to `morphology/7`, mean, median and minimum were far too small
+  for short objects (a 300 nm sphere read about 140 nm). The web uses the same
+  function as the stitching deliveries, so its values changed too; results that
+  say `morphology/7` or lower are not rewritten and need a new run. Definition
+  and accuracy: [stitching, Width accuracy](stitching.md#width-accuracy).
 
 A value that is not available is `null` in JSON and empty in CSV, never 0:
 labels skipped for the crop cap have no length or morphology; objects with no

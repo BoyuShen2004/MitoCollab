@@ -70,6 +70,12 @@ Results measured before corrected lengths show a single **Skeleton cable
 length** column: that is the raw length. Run measurements again to get the
 corrected length.
 
+**Widths changed.** The mean, median and smallest width in results from before
+this correction are far too small for short, round objects. Run measurements
+again before using them. Largest widths and lengths did not change. A width is
+the diameter of the largest ball that fits inside the object: for a round object
+its diameter, for a flattened one its thin dimension.
+
 The line above the table counts skipped lengths and objects touching the edge.
 Exported CSV includes both as `touches_edge` and `skipped_reason` columns. It
 also has `length_um` (the corrected length), `length_raw_um` (the raw length),
