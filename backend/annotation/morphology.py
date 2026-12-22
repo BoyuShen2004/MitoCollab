@@ -793,6 +793,34 @@ def cap_ends(mask: np.ndarray, voxel, vertices_nm: np.ndarray, edges: np.ndarray
     return capped, centre_curve
 
 
+# --- topology ----------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Topology:
+    """Shape facts of a mask that do not depend on its skeleton."""
+    euler_number: int           # pieces - holes + cavities
+    piece_voxels: list[int]     # voxels of each disconnected piece, largest first
+    cavities: int               # enclosed background pockets
+
+    @property
+    def holes(self) -> int:
+        """Through-holes: 1 for a ring, 0 for a hook however nearly closed."""
+        return len(self.piece_voxels) + self.cavities - self.euler_number
+
+
+def mask_topology(mask: np.ndarray) -> Topology:
+    """Pieces, cavities and Euler number of a (Z, Y, X) mask. Voxels that share a face, edge or
+    corner are connected, as they are for the skeleton (kimimaro), so background is connected
+    through faces only. Every through-hole counts, down to one voxel wide."""
+    from skimage.measure import euler_number
+
+    solid = np.pad(np.asarray(mask) > 0, 1)
+    pieces, count = ndi.label(solid, np.ones((3, 3, 3), bool))
+    _, outside = ndi.label(~solid)
+    sizes = sorted(np.bincount(pieces.ravel(), minlength=count + 1)[1:].tolist(), reverse=True)
+    return Topology(int(euler_number(solid, connectivity=3)), sizes, max(0, outside - 1))
+
+
 # --- surface -----------------------------------------------------------------
 
 def surface_mesh(mask: np.ndarray, voxel, *, sigma_nm: float = SURFACE_SIGMA_NM) -> tuple[float, float] | None:
@@ -848,6 +876,42 @@ def sphericity(volume_nm3: float, area_nm2: float) -> float:
 
 # --- entry point -------------------------------------------------------------
 
+@dataclass(frozen=True)
+class LengthTrace:
+    """The lines one object's lengths are measured on. ``vertices``, ``smoothed`` and ``final``
+    are the same skeleton vertices (nm, (Z, Y, X)) at three stages, so ``edges`` applies to each."""
+    vertices: np.ndarray        # the raw TEASAR skeleton
+    edges: np.ndarray
+    radii: np.ndarray           # inscribed radius (nm) at each raw vertex
+    smoothed: np.ndarray        # after ``smooth_skeleton``
+    final: np.ndarray           # after ``cap_ends``: ``length_smoothed_nm`` is ``cable_nm(final, edges)``
+    centre_curve: bool          # measured along the centre curve (``cap_ends``)
+    main: list[int]             # ``longest_path`` of ``final``
+    length_nm: float            # raw cable length
+
+    @property
+    def moved(self) -> np.ndarray:
+        """For each vertex, whether ``cap_ends`` placed it (True) or left it as smoothed."""
+        return (self.final != self.smoothed).any(axis=1)
+
+
+def trace_length(mask: np.ndarray, voxel, *, dust_size: int = DUST_SIZE, cut_boxes=(),
+                 teasar_const_nm: float = TEASAR_CONST_NM) -> LengthTrace | None:
+    """The skeleton of ``mask`` and the corrected line ``measure_morphology`` measures;
+    ``None`` when the mask has no skeleton (empty, or below the dust size)."""
+    skeleton = skeletonize_mask(mask, voxel, dust_size=dust_size, teasar_const_nm=teasar_const_nm)
+    if skeleton is None or not len(skeleton.vertices):
+        return None
+    vertices = np.asarray(skeleton.vertices, float)        # nm, (Z, Y, X)
+    edges = np.asarray(skeleton.edges, np.int64).reshape(-1, 2)
+    radii = skeleton_radii_nm(mask, vertices, voxel)
+    smoothed = smooth_skeleton(vertices, edges)
+    # One main path, chosen on the smoothed and end-capped skeleton and measured both ways.
+    final, centre_curve = cap_ends(mask, voxel, smoothed, edges, radii, cut_boxes=cut_boxes)
+    return LengthTrace(vertices, edges, radii, smoothed, final, centre_curve, longest_path(final, edges),
+                       float(cable_length(skeleton.vertices, skeleton.edges, [1, 1, 1])))
+
+
 def measure_morphology(mask: np.ndarray, voxel_size_zyx, *, dust_size: int = DUST_SIZE,
                        cut_boxes=(), teasar_const_nm: float = TEASAR_CONST_NM) -> Morphology:
     """Cable length and morphology of a binary (Z, Y, X) mask.
@@ -863,28 +927,21 @@ def measure_morphology(mask: np.ndarray, voxel_size_zyx, *, dust_size: int = DUS
     area, enclosed = surface_mesh(mask, voxel)
     shape = {"surface_area_nm2": area, "surface_volume_nm3": enclosed,
              "sphericity": sphericity(enclosed, area) if area else None}
-    skeleton = skeletonize_mask(mask, voxel, dust_size=dust_size, teasar_const_nm=teasar_const_nm)
-    if skeleton is None or not len(skeleton.vertices):
+    trace = trace_length(mask, voxel, dust_size=dust_size, cut_boxes=cut_boxes, teasar_const_nm=teasar_const_nm)
+    if trace is None:
         return Morphology(**shape)
 
-    vertices = np.asarray(skeleton.vertices, float)        # nm, (Z, Y, X)
-    edges = np.asarray(skeleton.edges, np.int64).reshape(-1, 2)
-    length = float(cable_length(skeleton.vertices, skeleton.edges, [1, 1, 1]))
+    vertices, edges, smoothed, main = trace.vertices, trace.edges, trace.final, trace.main
     degree = np.bincount(edges.ravel(), minlength=len(vertices))
-    radii = skeleton_radii_nm(mask, vertices, voxel)
-    # One main path, chosen on the smoothed and end-capped skeleton and measured both ways.
-    uncapped = smooth_skeleton(vertices, edges)
-    smoothed, centre_curve = cap_ends(mask, voxel, uncapped, edges, radii, cut_boxes=cut_boxes)
     # Widths need a centreline that stays on the axis up to its ends. An end cut off at the data
     # edge is left where the skeleton has it for the length, but not here.
-    centreline = cap_ends(mask, voxel, uncapped, edges, radii)[0] if cut_boxes else smoothed
-    mean, median, low, high = centreline_widths_nm(mask, voxel, centreline, edges, radii)
-    main = longest_path(smoothed, edges)
+    centreline = cap_ends(mask, voxel, trace.smoothed, edges, trace.radii)[0] if cut_boxes else trace.final
+    mean, median, low, high = centreline_widths_nm(mask, voxel, centreline, edges, trace.radii)
     end_to_end = float(np.linalg.norm(smoothed[main[0]] - smoothed[main[-1]])) if main else 0.0
     has_path = end_to_end > 0
     main_smoothed = path_length_nm(smoothed[main])
     return Morphology(
-        length_nm=length,
+        length_nm=trace.length_nm,
         length_smoothed_nm=cable_nm(smoothed, edges),
         width_mean_nm=mean, width_median_nm=median, width_min_nm=low, width_max_nm=high,
         branch_points=int(np.count_nonzero(degree >= 3)), endpoints=int(np.count_nonzero(degree == 1)),
@@ -892,4 +949,4 @@ def measure_morphology(mask: np.ndarray, voxel_size_zyx, *, dust_size: int = DUS
         longest_path_smoothed_nm=main_smoothed if has_path else None,
         end_to_end_nm=end_to_end if has_path else None,
         tortuosity=main_smoothed / end_to_end if has_path else None,
-        length_method=METHOD_CENTRE_CURVE if centre_curve else METHOD_SKELETON, **shape)
+        length_method=METHOD_CENTRE_CURVE if trace.centre_curve else METHOD_SKELETON, **shape)

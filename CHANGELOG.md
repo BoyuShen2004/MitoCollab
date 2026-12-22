@@ -5,6 +5,13 @@ follows semantic versioning for tagged releases.
 
 ## Unreleased
 
+- New command `stitch_length_review` writes an offline page that shows, for
+  chosen stitched objects, the raw skeleton and the exact line `length_um` is
+  measured on, with the number of disconnected pieces and through-holes, and
+  collects a reviewer's answer per object. No measured value changes. A
+  benchmark of rings and hooks is under "Known limits" in
+  `docs/engineering/stitching.md`: closed rings read 0.91-1.63 of their true
+  length.
 - Measurements now report the corrected length: each row's `length_um` is the
   smoothed, end-capped length the stitching deliveries use, and the raw TEASAR
   cable length, which reads about a third long, is kept as `length_raw_um` for
