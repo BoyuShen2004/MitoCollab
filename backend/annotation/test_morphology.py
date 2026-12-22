@@ -1118,10 +1118,11 @@ class SeamSplitTests(StitchRunMixin, SimpleTestCase):
 
 
 class DeliveryColumnTests(SimpleTestCase):
-    def test_delivery_format_4_column_order(self):
+    def test_delivery_format_5_column_order(self):
         # Format 3 added surface_volume_um3 at the end of the morphology columns, before the raw lengths.
         # Format 4 changes no column, only what length_status and the lengths hold without a skeleton.
-        self.assertEqual(stitching_deliver.DELIVERY_FORMAT_VERSION, 4)
+        # Format 5 changes no column either, only what the mean, median and minimum width mean.
+        self.assertEqual(stitching_deliver.DELIVERY_FORMAT_VERSION, 5)
         self.assertEqual(stitching_deliver.MITO_FIELDS, (
             *ORIGINAL_MITO_FIELDS,
             "width_mean_nm", "width_median_nm", "width_min_nm", "width_max_nm", "branch_points", "endpoints",
@@ -1361,7 +1362,7 @@ class MeasureVolumeMorphologyTests(SimpleTestCase):
         self.assertNotEqual(rows[4]["surface_area_um2"], "")
         self.assertIn("How width and shape are measured", (result.out / "README.md").read_text())
         self.assertIn(f"- Method version: `{METHOD_VERSION}`.", (result.out / "README.md").read_text())
-        self.assertIn("- Delivery format version: 4.", (result.out / "README.md").read_text())
+        self.assertIn("- Delivery format version: 5.", (result.out / "README.md").read_text())
         # Label 4 has no skeleton (delivery format 4: no_skeleton, no length).
         self.assertEqual((rows[4]["length_status"], rows[4]["length_um"], rows[4]["length_raw_um"]),
                          ("no_skeleton", "", ""))

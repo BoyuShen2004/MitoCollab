@@ -1850,15 +1850,15 @@ Y shapes. Six sub-voxel offsets each (two for the bent ones). Absolute error in
 | Shapes | n | mean, before | median, before | min, before | mean, now | median, now | min, now |
 |---|---|---|---|---|---|---|---|
 | One width, 150 nm | 336 | 9.7 (50) | 9.7 (52) | 20.1 (74) | 0.6 (8) | 0.6 (8) | 1.2 (8) |
-| One width, 200 nm and more | 1,227 | 17.4 (69) | 16.0 (70) | 47.3 (93) | 0.6 (4) | 0.6 (4) | 0.9 (6) |
+| One width, 200 nm and more | 1,236 | 17.3 (69) | 15.9 (70) | 47.4 (93) | 0.6 (4) | 0.6 (4) | 0.9 (6) |
 | ... spheres | 42 | 59.3 (68) | 60.9 (70) | 68.5 (93) | 1.8 (4) | 1.8 (4) | 1.8 (4) |
 | ... capsules, aspect 1.1-1.6 | 288 | 47.8 (69) | 49.6 (69) | 62.1 (87) | 0.5 (4) | 0.5 (4) | 0.6 (4) |
 | ... capsules, aspect 2-2.5 | 192 | 12.9 (43) | 8.6 (45) | 50.9 (69) | 0.5 (4) | 0.5 (4) | 0.8 (4) |
 | ... capsules, aspect 3-4 | 192 | 4.7 (25) | 2.3 (22) | 43.8 (69) | 0.5 (4) | 0.5 (4) | 0.9 (4) |
-| ... capsules, aspect 6-10 | 171 | 1.3 (6) | 0.7 (4) | 34.1 (69) | 0.5 (4) | 0.5 (4) | 0.9 (4) |
+| ... capsules, aspect 6-10 | 180 | 1.4 (6) | 0.7 (4) | 35.6 (69) | 0.5 (4) | 0.5 (4) | 0.9 (4) |
 | ... capsules along X | 216 | 20.1 (69) | 19.2 (69) | 53.4 (87) | 1.3 (4) | 1.3 (4) | 1.3 (4) |
 | ... capsules along Z | 216 | 24.9 (61) | 24.9 (63) | 39.0 (70) | 0.4 (2) | 0.4 (2) | 0.5 (2) |
-| ... capsules, oblique | 411 | 18.7 (69) | 17.0 (69) | 53.3 (87) | 0.2 (2) | 0.2 (2) | 0.6 (2) |
+| ... capsules, oblique | 420 | 18.3 (69) | 16.7 (69) | 53.6 (87) | 0.2 (2) | 0.2 (2) | 0.6 (2) |
 | ... bent capsules | 342 | 4.4 (29) | 1.7 (33) | 38.8 (69) | 0.7 (3) | 0.7 (3) | 1.2 (6) |
 | Prolate spheroids | 360 | 22.5 (77) | 21.3 (77) | 49.5 (92) | 0.8 (6) | 0.6 (4) | 4.2 (59) |
 | Oblate spheroids | 288 | 30.0 (76) | 29.1 (76) | 47.4 (92) | 2.2 (15) | 2.0 (17) | 4.3 (27) |
@@ -1866,8 +1866,9 @@ Y shapes. Six sub-voxel offsets each (two for the bent ones). Absolute error in
 | Dumbbells | 120 | 6.8 (12) | 2.8 (14) | 8.4 (39) | 1.2 (6) | 1.9 (10) | 1.1 (5) |
 | Y shapes | 72 | 2.1 (7) | 1.1 (6) | 33.1 (64) | 0.7 (4) | 0.3 (4) | 2.4 (10) |
 
-At isotropic 8 nm the 1,117 shapes of one width of 200 nm and more read within
-0.4 % on average and 3 % at worst (minimum 0.6 % and 9 %).
+At isotropic 8 nm the 1,212 shapes of one width of 200 nm and more read within
+0.4 % on average and 3 % at worst (minimum 0.6 % and 9 %). 24 oblique capsules 500 and 800 nm wide were too
+large to measure there.
 
 **What "true" is where the width varies.** The definition above applied to the
 exact radius along the exact centreline, including the 1.2 for tips and the
