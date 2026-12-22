@@ -103,23 +103,39 @@ def _ends(edges: set) -> set:
     return {p for p, n in count.items() if n == 1}
 
 
+class Panel:
+    """One projection of ``mask`` (grey), the same nm per pixel on both axes, to draw on."""
+
+    def __init__(self, mask: np.ndarray, voxel, projected: int, horizontal: int, vertical: int):
+        footprint = mask.any(axis=projected)
+        if horizontal < vertical:
+            footprint = footprint.T
+        height_nm, width_nm = footprint.shape[0] * voxel[vertical], footprint.shape[1] * voxel[horizontal]
+        self.voxel, self.horizontal, self.vertical = voxel, horizontal, vertical
+        self.scale = min(PANEL / width_nm, PANEL / height_nm)
+        self.size = (max(1, int(width_nm * self.scale)), max(1, int(height_nm * self.scale)))
+        grey = Image.fromarray(np.where(footprint, 205, 255).astype(np.uint8))
+        self.image = grey.resize(self.size, Image.NEAREST).convert("RGB")
+        self.draw = ImageDraw.Draw(self.image)
+
+    def pixel(self, point) -> tuple[float, float]:
+        """Where a (Z, Y, X) nm position of the mask lands (voxel i's centre is at i * size)."""
+        return tuple((point[a] + self.voxel[a] / 2) * self.scale for a in (self.horizontal, self.vertical))
+
+    def finish(self) -> np.ndarray:
+        """The RGB image, ``PANEL`` pixels square, with a 200 nm scale bar."""
+        width, height = self.size
+        self.draw.line([(8, height - 8), (8 + 200 * self.scale, height - 8)], fill=(0, 0, 0), width=4)
+        canvas = Image.new("RGB", (PANEL, PANEL), (255, 255, 255))
+        canvas.paste(self.image, ((PANEL - width) // 2, (PANEL - height) // 2))
+        return np.asarray(canvas)
+
+
 def render_view(mask: np.ndarray, voxel, own: set, other: set, projected: int, horizontal: int,
                 vertical: int) -> np.ndarray:
-    """RGB image of one projection of ``mask`` (grey) with both skeletons drawn on it, the
-    same nm per pixel on both axes, ``PANEL`` pixels square, and a 200 nm scale bar."""
-    footprint = mask.any(axis=projected)
-    if horizontal < vertical:
-        footprint = footprint.T
-    height_nm, width_nm = footprint.shape[0] * voxel[vertical], footprint.shape[1] * voxel[horizontal]
-    scale = min(PANEL / width_nm, PANEL / height_nm)
-    size = (max(1, int(width_nm * scale)), max(1, int(height_nm * scale)))
-    image = Image.fromarray(np.where(footprint, 205, 255).astype(np.uint8)).resize(size, Image.NEAREST).convert("RGB")
-    draw = ImageDraw.Draw(image)
-
-    def pixel(point):
-        return ((point[horizontal] + voxel[horizontal] / 2) * scale,
-                (point[vertical] + voxel[vertical] / 2) * scale)
-
+    """RGB image of one projection of ``mask`` with both skeletons drawn on it (see ``Panel``)."""
+    panel = Panel(mask, voxel, projected, horizontal, vertical)
+    draw, pixel = panel.draw, panel.pixel
     layers = ((other - own, COLOR_NEW, 5), (own - other, COLOR_GONE, 3), (own & other, COLOR_BOTH, 2))
     for edges, color, width in layers:
         for a, b in sorted(edges):
@@ -129,10 +145,42 @@ def render_view(mask: np.ndarray, voxel, own: set, other: set, projected: int, h
         for p in sorted(points):
             x, y = pixel(p)
             draw.ellipse([x - radius, y - radius, x + radius, y + radius], fill=color)
-    draw.line([(8, size[1] - 8), (8 + 200 * scale, size[1] - 8)], fill=(0, 0, 0), width=4)
-    canvas = Image.new("RGB", (PANEL, PANEL), (255, 255, 255))
-    canvas.paste(image, ((PANEL - size[0]) // 2, (PANEL - size[1]) // 2))
-    return np.asarray(canvas)
+    return panel.finish()
+
+
+class ObjectMasks:
+    """Assembles objects' masks again from their tiles, exactly as ``stitch_measure`` did."""
+
+    def __init__(self, work):
+        work = Path(work)
+        tiles = load_tiles_csv(work)
+        load_tile_ids(work, tiles)                   # refuses when a tile changed since stitch_ids
+        self.tiles = {t.name: t for t in tiles}
+        self.order = {t.name: i for i, t in enumerate(sorted(tiles, key=lambda t: t.sort_key))}
+        self.region = region_box(tiles)
+        object_of = {int(r["global_id"]): int(r["object_id"]) for r in read_csv(work / "objects.csv")}
+        self.members: dict[int, list[dict]] = {}
+        for r in read_csv(work / "label_boxes.csv"):
+            self.members.setdefault(object_of[int(r["global_id"])], []).append(r)
+
+    def assemble(self, row: dict) -> tuple[np.ndarray, tuple[int, ...]]:
+        """``(mask, window)`` of a measurements.csv row's object, the window in region
+        coordinates. Refuses when the mask no longer has the row's voxel count."""
+        object_id = int(row["object_id"])
+        labels = self.members[object_id]
+        window = padded_window(box_union(tuple(int(r[f]) for f in LABEL_BOXES_FIELDS[3:]) for r in labels),
+                               self.region)
+        locals_by_tile: dict[str, list[int]] = {}
+        for r in labels:
+            locals_by_tile.setdefault(r["tile"], []).append(int(r["local_id"]))
+        with ExitStack() as stack:
+            parts = [(self.tiles[n], stack.enter_context(open_tile(self.tiles[n].path)), ids)
+                     for n, ids in sorted(locals_by_tile.items(), key=lambda kv: self.order[kv[0]])]
+            mask = assemble_mask(window, parts)
+        if int(mask.sum()) != int(row["voxel_count"]):
+            raise StitchingError(f"object {object_id}: {int(mask.sum())} voxels in its crop but {row['voxel_count']} "
+                                 "in measurements.csv; rerun stitch_measure")
+        return mask, window
 
 
 def build_const_review(work, out=None, *, overwrite: bool = False, log=lambda message: None) -> ConstReviewResult:
@@ -147,33 +195,13 @@ def build_const_review(work, out=None, *, overwrite: bool = False, log=lambda me
     rows, compare_rows = read_csv(work / "measurements.csv"), read_csv(work / compare_file)
     pairs, counts = differing_core(rows, compare_rows)
 
-    tiles = load_tiles_csv(work)
-    load_tile_ids(work, tiles)                       # refuses when a tile changed since stitch_ids
-    by_name = {t.name: t for t in tiles}
-    order = {t.name: i for i, t in enumerate(sorted(tiles, key=lambda t: t.sort_key))}
-    region = region_box(tiles)
-    object_of = {int(r["global_id"]): int(r["object_id"]) for r in read_csv(work / "objects.csv")}
-    members: dict[int, list[dict]] = {}
-    for r in read_csv(work / "label_boxes.csv"):
-        members.setdefault(object_of[int(r["global_id"])], []).append(r)
-
+    masks = ObjectMasks(work)
     out = Path(out) if out is not None else work / "const_review"
     _prepare_out(out, overwrite)
     cards = []
     for index, (row, other) in enumerate(pairs):
         object_id = int(row["object_id"])
-        labels = members[object_id]
-        window = padded_window(box_union(tuple(int(r[f]) for f in LABEL_BOXES_FIELDS[3:]) for r in labels), region)
-        locals_by_tile: dict[str, list[int]] = {}
-        for r in labels:
-            locals_by_tile.setdefault(r["tile"], []).append(int(r["local_id"]))
-        with ExitStack() as stack:
-            parts = [(by_name[n], stack.enter_context(open_tile(by_name[n].path)), ids)
-                     for n, ids in sorted(locals_by_tile.items(), key=lambda kv: order[kv[0]])]
-            mask = assemble_mask(window, parts)
-        if int(mask.sum()) != int(row["voxel_count"]):
-            raise StitchingError(f"object {object_id}: {int(mask.sum())} voxels in its crop but {row['voxel_count']} "
-                                 "in measurements.csv; rerun stitch_measure")
+        mask, _ = masks.assemble(row)
         own = _skeleton_edges(skeletonize_mask(mask, voxel, teasar_const_nm=const))
         new = _skeleton_edges(skeletonize_mask(mask, voxel, teasar_const_nm=float(compare_const)))
         images = {}
@@ -231,23 +259,46 @@ def _card_html(card: dict, position: int, total: int) -> str:
 
 
 def render_html(cards: list[dict], *, store: str, const: float, compare_const: float) -> str:
-    data = json.dumps(page_data(cards, store=store), ensure_ascii=True).replace("</", "<\\/")
-    body = "\n".join(_card_html(c, i + 1, len(cards)) for i, c in enumerate(cards))
-    return (PAGE.replace("__CONST__", f"{const:g}").replace("__COMPARE__", f"{compare_const:g}")
-            .replace("__CARDS__", body).replace("__DATA__", data))
+    intro = INTRO.replace("__CONST__", f"{const:g}").replace("__COMPARE__", f"{compare_const:g}")
+    return render_page(f"TEASAR const {const:g} vs {compare_const:g}", intro,
+                       [_card_html(c, i + 1, len(cards)) for i, c in enumerate(cards)],
+                       page_data(cards, store=store), DECISIONS, "const_decisions.csv")
 
+
+def render_page(title: str, intro: str, cards_html: list[str], data: dict, decisions, export_name: str) -> str:
+    """A self-contained review page. ``decisions`` are ``(value, label, key, colour)``, one button
+    each; ``data`` is what ``page_data`` returns."""
+    e = html.escape
+    data = {**data, "export_name": export_name, "keys": {key.lower(): value for value, _, key, _ in decisions}}
+    css = "\n".join(f"button.{value} {{ border-color: {color}; color: {color}; }} "
+                    f"button.{value}.chosen {{ background: {color}; color: #fff; }}" for value, _, _, color in decisions)
+    buttons = "\n".join(f'<button class="{value}" data-decision="{value}">{e(label)} ({e(key)})</button>'
+                        for value, label, key, _ in decisions)
+    return (PAGE.replace("__TITLE__", e(title)).replace("__CSS__", css).replace("__BUTTONS__", buttons)
+            .replace("__EXPORT_NAME__", e(export_name)).replace("__INTRO__", intro)
+            .replace("__CARDS__", "\n".join(cards_html))
+            .replace("__DATA__", json.dumps(data, ensure_ascii=True).replace("</", "<\\/")))
+
+
+DECISIONS = (("yes", "Yes", "Y", "#1a7f37"), ("no", "No", "N", "#b42318"), ("unsure", "Unsure", "U", "#8a6100"))
+INTRO = '''<p>Each card is one core stitched object whose skeleton has other branch points or ends at TEASAR const
+__COMPARE__ nm than at __CONST__ nm. Answer <strong>Yes</strong> if what the __COMPARE__ nm setting adds (orange)
+is a part of the mitochondrion that sticks out from its body, <strong>No</strong> if it is a bump, a second path
+inside a wide body, or the object is not one mitochondrion, <strong>Unsure</strong> otherwise. With several orange
+pieces that differ, answer for the majority and say so in the note. Progress is saved in this browser; export to keep it.</p>
+<p><span class="sw" style="background:#d95f02"></span>only at __COMPARE__ nm &nbsp; <span class="sw" style="background:#1f4e9c"></span>in both
+&nbsp; <span class="sw" style="background:#963caa"></span>only at __CONST__ nm &nbsp; grey = the object's footprint &nbsp; dots = skeleton ends
+&nbsp; black bar = 200 nm. Every view uses the same nm per pixel on both axes.</p>'''
 
 PAGE = r'''<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>TEASAR const __CONST__ vs __COMPARE__</title>
+<html lang="en"><head><meta charset="utf-8"><title>__TITLE__</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 body { font: 15px/1.4 system-ui, sans-serif; margin: 0; color: #1c1c1c; background: #f4f4f2; }
 header { position: sticky; top: 0; background: #fff; border-bottom: 1px solid #ccc; padding: 8px 14px;
   display: flex; flex-wrap: wrap; gap: 8px; align-items: center; z-index: 2; }
 button { font: inherit; padding: 5px 12px; border: 1px solid #888; border-radius: 4px; background: #fff; cursor: pointer; }
-button.yes { border-color: #1a7f37; color: #1a7f37; } button.no { border-color: #b42318; color: #b42318; }
-button.unsure { border-color: #8a6100; color: #8a6100; } button.chosen { color: #fff; }
-button.yes.chosen { background: #1a7f37; } button.no.chosen { background: #b42318; } button.unsure.chosen { background: #8a6100; }
+__CSS__
 main { padding: 12px 16px 40px; max-width: 1340px; margin: 0 auto; }
 .card { background: #fff; border: 1px solid #ccc; border-radius: 6px; padding: 12px 16px; }
 h2 { margin: 0 0 6px; font-size: 18px; } h2 small { font-weight: normal; color: #555; font-size: 13px; }
@@ -261,27 +312,18 @@ img { max-width: 100%; height: auto; border: 1px solid #ddd; display: block; } f
 </style></head><body>
 <header>
 <button id="prev" title="Previous (left arrow)">&larr;</button>
-<button class="yes" data-decision="yes">Yes (Y)</button>
-<button class="no" data-decision="no">No (N)</button>
-<button class="unsure" data-decision="unsure">Unsure (U)</button>
+__BUTTONS__
 <button id="next" title="Next (right arrow)">&rarr;</button>
 <span id="position"></span><span id="progress"></span>
 <label><input type="checkbox" id="undecided-only"> Undecided only</label>
 <label>Reviewer <input type="text" id="reviewer" autocomplete="off"></label>
-<button id="export">Export const_decisions.csv</button>
+<button id="export">Export __EXPORT_NAME__</button>
 <label>Import <input type="file" id="import" accept=".csv,text/csv"></label>
 <span id="message"></span>
 </header>
 <main>
 <p class="warn" id="storage-warning" hidden>This browser is not saving progress for this page. Export regularly.</p>
-<p>Each card is one core stitched object whose skeleton has other branch points or ends at TEASAR const
-__COMPARE__ nm than at __CONST__ nm. Answer <strong>Yes</strong> if what the __COMPARE__ nm setting adds (orange)
-is a part of the mitochondrion that sticks out from its body, <strong>No</strong> if it is a bump, a second path
-inside a wide body, or the object is not one mitochondrion, <strong>Unsure</strong> otherwise. With several orange
-pieces that differ, answer for the majority and say so in the note. Progress is saved in this browser; export to keep it.</p>
-<p><span class="sw" style="background:#d95f02"></span>only at __COMPARE__ nm &nbsp; <span class="sw" style="background:#1f4e9c"></span>in both
-&nbsp; <span class="sw" style="background:#963caa"></span>only at __CONST__ nm &nbsp; grey = the object's footprint &nbsp; dots = skeleton ends
-&nbsp; black bar = 200 nm. Every view uses the same nm per pixel on both axes.</p>
+__INTRO__
 <p id="empty" hidden>No cards to show. Untick "Undecided only" to see decided cards.</p>
 __CARDS__
 </main>
@@ -289,6 +331,7 @@ __CARDS__
 <script>
 (function () {
   var data = JSON.parse(document.getElementById("review-data").textContent), cards = data.cards, storeKey = data.store;
+  var decisions = Object.keys(data.keys).map(function (k) { return data.keys[k]; });
   function $(id) { return document.getElementById(id); }
   var state = {};
   try { state = JSON.parse(localStorage.getItem(storeKey)) || {}; } catch (e) { $("storage-warning").hidden = false; }
@@ -352,9 +395,9 @@ __CARDS__
   document.addEventListener("keydown", function (e) {
     if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && e.target.type !== "checkbox") return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
-    var act = { y: function () { decide("yes"); }, n: function () { decide("no"); }, u: function () { decide("unsure"); },
-      arrowright: function () { go(1); }, arrowleft: function () { go(-1); } }[e.key.toLowerCase()];
-    if (act) { e.preventDefault(); act(); }
+    var key = e.key.toLowerCase(), step = { arrowright: 1, arrowleft: -1 }[key];
+    if (step) { e.preventDefault(); go(step); }
+    else if (data.keys.hasOwnProperty(key)) { e.preventDefault(); decide(data.keys[key]); }
   });
   $("export").addEventListener("click", function () {
     var lines = [data.fields.join(",")], n = 0;
@@ -372,7 +415,7 @@ __CARDS__
     });
     var a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/csv" }));
-    a.download = "const_decisions.csv"; document.body.appendChild(a); a.click();
+    a.download = data.export_name; document.body.appendChild(a); a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 0);
     $("message").textContent = "Exported " + n + " decision(s).";
   });
@@ -387,7 +430,7 @@ __CARDS__
         var o = {}; head.forEach(function (h, j) { o[h.trim()] = (r[j] || "").trim(); });
         var c = byId[o.object_id];
         if (!c) { skipped++; return; }
-        if (["yes", "no", "unsure"].indexOf(o.decision) >= 0) state.decisions[c.id] = { decision: o.decision, reviewer: o.reviewer, decided_at: o.decided_at };
+        if (decisions.indexOf(o.decision) >= 0) state.decisions[c.id] = { decision: o.decision, reviewer: o.reviewer, decided_at: o.decided_at };
         if (o.note) { state.notes[c.id] = o.note; notes[c.id].value = o.note; }
         used++;
       });

@@ -455,6 +455,39 @@ volume.
   `localStorage`, and an export to `const_decisions.csv` work as on the seam
   review page. Nothing in the work directory is written.
 
+**Reviewing how a length was measured.** `stitch_length_review --work W
+--object-ids FILE [--out DIR] [--overwrite]` writes a self-contained page
+(`<work>/length_review` by default: `index.html`, `crops/`, `objects.csv`) with
+one card per object in FILE (one `object_id` per line, `#` starts a comment,
+repeats are dropped).
+
+- **What it draws.** XY, XZ and YZ projections of the object's mask, assembled
+  again from its tiles, with the raw skeleton in blue and the corrected line in
+  green. An orange casing marks the stretches `cap_ends` added or replaced (the
+  whole line for `centre_curve` objects); magenta dots are the two ends of the
+  longest path, open circles the other ends. The black bar is 200 nm.
+- **The line is the measured one.** It comes from `morphology.trace_length`,
+  which `measure_morphology` takes its lengths from, with the run's TEASAR
+  const and the data-edge layers of the object's `edge_faces`. The sum of the
+  drawn segments must equal `length_smoothed_um` in `measurements.csv` (to
+  1e-9, relative), or the command stops.
+- **What each card shows:** raw and corrected length, end-to-end distance,
+  tortuosity, widths, branch points and `length_method` from
+  `measurements.csv`; and, from the mask, the number of disconnected pieces
+  with their voxel counts (pieces of 100 voxels or fewer have no skeleton) and
+  whether it has a through-hole. Through-holes are pieces + cavities - Euler
+  number, with voxels that share a corner connected, as for the skeleton. One
+  hole is a ring. Every hole counts, down to one voxel wide, so a rough mask can
+  have holes that are not a ring: look at the picture too.
+- **The question** is whether the green line runs once along the whole
+  mitochondrion: Looks right / Too long / Too short / Not one mitochondrion /
+  Unsure (keys 1-5), with a note. Progress is kept in the browser's
+  `localStorage`; **Export** writes `length_decisions.csv`.
+- **Refused:** an id that is not in `measurements.csv`, an object without a
+  measured length (`crop_limit`, or no skeleton), a tile changed since
+  `stitch_ids`, a mask whose voxel count differs, and `--out` set to the work
+  directory itself. Nothing outside the page's own folder is written.
+
 **Morphology.** The mask that gives the cable length also gives the shape
 columns (`annotation/morphology.py`, one skeletonisation per object). They are
 empty for `crop_limit` objects; the skeleton columns are also empty when there
@@ -1234,6 +1267,15 @@ python manage.py stitch_measure --work /scratch/stitch_p10 --voxel-size-zyx 30 8
 python manage.py stitch_const_review --work /scratch/stitch_p10 --out /scratch/stitch_p10/const_review
 ```
 
+To see how the length of chosen objects was measured (on the lab server, for the
+p10 `morphology/7` run; the page goes to a new folder outside the work
+directory):
+
+```bash
+python manage.py stitch_length_review --work /home/weidf/shenb/stitching/p10_proofread_m7 \
+    --object-ids suspicious_lengths.txt --out /home/weidf/shenb/stitching/p10_length_review
+```
+
 A region-only run passes `--regions` to phase 2 and `--region-only` to the
 later commands:
 
@@ -1575,6 +1617,11 @@ in it.
 - `backend/annotation/stitching_review.py` — image pairing, card geometry, PNG
   rendering (Pillow), and the review page (HTML, CSS and a small script inlined
   in one template).
+- `backend/annotation/stitching_length_review.py` — the page that shows how
+  chosen objects' lengths were measured; it shares mask assembly, projections
+  and the page template with `stitching_const_review.py`.
+- `scripts/analysis/length_ring_benchmark.py` — the ring and hook benchmark
+  under [Known limits](#known-limits); needs no database.
 - `backend/annotation/stitching_const_review.py` and
   `management/commands/stitch_const_review.py` — the page comparing two TEASAR
   const settings (core objects that differ, three projections, its own small
@@ -1582,8 +1629,8 @@ in it.
 - `backend/annotation/management/commands/stitch_inventory.py`,
   `stitch_ids.py`, `stitch_candidates.py`, `stitch_review.py`,
   `stitch_objects.py`, `stitch_auto_decisions.py`, `stitch_measure.py`,
-  `stitch_const_review.py`, `stitch_validate.py`, `stitch_deliver.py` — thin
-  CLI wrappers.
+  `stitch_length_review.py`, `stitch_const_review.py`, `stitch_validate.py`,
+  `stitch_deliver.py` — thin CLI wrappers.
 - `backend/annotation/test_stitching.py` — synthetic 2 x 2 x 2 grid built in a
   temporary directory, with matching uint8 raw image tiles; no data is
   committed.
@@ -1633,6 +1680,10 @@ in it.
   `measure_volume`; so must a body cut at a tile face with no neighbour
   (tiles at z 0-16 and 32-48, nothing between), whose crop must not touch an
   array face.
+- `backend/annotation/test_stitching_length_review.py` — a ring, a hook, a
+  two-piece object, a branched one, a short rod and one cut off at the data
+  edge: the drawn line is `length_smoothed_nm`, pieces and holes are counted
+  right, and the page, its export and every refusal are checked.
 - `backend/annotation/test_stitching_const_review.py` — a tube with a 450 nm
   side arm split across a seam: `--compare-teasar-const 300` must leave
   `measurements.csv` unchanged and write the same rows with the arm found;
@@ -1642,7 +1693,8 @@ in it.
 
 ```bash
 python manage.py test annotation.test_stitching annotation.test_stitching_export annotation.test_stitching_rerun \
-    annotation.test_morphology annotation.test_stitching_const_review
+    annotation.test_morphology annotation.test_stitching_const_review \
+    annotation.test_stitching_length_review
 ```
 
 ## Surface area and sphericity
@@ -1764,6 +1816,34 @@ above. Lengths, widths, paths and tortuosity are unchanged.
   `--max-crop-voxels` on smaller machines.
 - **Single-object skeletons.** Objects are skeletonised one at a time, single
   threaded (the per-volume code's `num_thread=1`).
+- **Rings and hooks.** Closed rings are measured wrongly, and almost-closed
+  ones can be. `scripts/analysis/length_ring_benchmark.py` builds round tubes
+  150, 200 and 300 nm wide at (30, 8, 8) nm, with centreline diameters of 400,
+  600 and 800 nm, in the XY and XZ planes, tilted 45 degrees and oblique (36
+  objects per shape). The true length is tip to tip along the centreline; for a
+  closed ring it is the full centreline circumference.
+
+  | Shape | Raw / true, median (range) | Corrected / true, median (range) | Corrected > raw |
+  |---|---|---|---|
+  | Straight tube | 1.27 (1.09-1.33) | 1.00 (1.00-1.00) | 0 |
+  | Closed ring | 0.80 (0.62-1.11) | 1.19 (0.91-1.63) | 36 |
+  | Almost closed, 40 nm gap | 1.17 (1.04-1.30) | 0.98 (0.95-1.11) | 1 |
+  | Almost closed, 100 nm gap | 1.16 (1.06-1.27) | 0.98 (0.95-0.99) | 0 |
+  | C, 240 degrees | 1.17 (1.00-1.27) | 0.98 (0.96-1.00) | 0 |
+  | U | 1.19 (1.09-1.30) | 0.98 (0.97-1.00) | 0 |
+  | Hook | 1.17 (1.08-1.31) | 0.99 (0.98-1.00) | 0 |
+
+  - *Closed ring.* A skeleton is a tree, so it cannot close the loop: the raw
+    one covers a median 53 % of the circumference. A ring has no tip either, so
+    `cap_ends` follows both ends on round it until its length limit. On 20 of
+    36 rings more than 50 nm of the centreline is covered twice (5 before the
+    end caps), and on 23 the main path enters voxels
+    twice.
+  - *Almost closed.* `_surface_along` takes the last exit of the ray within
+    reach, so with a 40 nm gap the ray can cross the gap and end in the other
+    tip (more than 10 nm of line outside the object on 13 of 36; none at 100
+    nm).
+  - Nothing is changed for this yet. `stitch_length_review` shows it per object.
 - **Phase 7 reads.** `stitch_validate` reads only the union of the boxes of
   each repeated-tile object's labels in that tile; `stitch_deliver` reads no
   tile. Over-limit objects in phase 6 cost one extra read of their window
