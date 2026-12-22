@@ -29,9 +29,9 @@ follows semantic versioning for tagged releases.
   enclosed by that same surface, so it can no longer exceed 1 (it read up to
   5.85 in the p10 delivery). `surface_area_um2` keeps its meaning, but small
   objects (under about 2,000 voxels) now read a median 5-13 % larger and
-  closer to the true area; larger objects change by 1-2 %. Lengths and widths
-  are unchanged. See "Surface area and sphericity" in
-  `docs/engineering/stitching.md`.
+  closer to the true area; larger objects change by 1-2 %. This change
+  left lengths and widths alone (for widths see `morphology/8` below). See
+  "Surface area and sphericity" in `docs/engineering/stitching.md`.
 - Delivery format 3: `mitochondria.csv` gains `surface_volume_um3` (before the
   raw lengths), the volume enclosed by the surface that `surface_area_um2`
   measures, so the delivered `sphericity` can be reproduced from delivered
@@ -50,6 +50,21 @@ follows semantic versioning for tagged releases.
   filtered on `length_status == "measured"` to mean every valid object now
   needs `length_status != "skipped_too_large"`; the README says so.
   `measurements.csv` and the measurements themselves are unchanged.
+- Fix `width_mean_nm`, `width_median_nm` and `width_min_nm` for short, round
+  objects (method version `morphology/8`, delivery format 5). Up to
+  `morphology/7` they were taken from skeleton points near the surface: a 300
+  nm sphere read a mean of about 140 nm. They are now measured along the
+  corrected centreline between the tips, and an object with nothing between
+  its tips has one width, its largest inscribed diameter. On one real tile
+  (1,030 objects of 500 to 250,000 voxels clear of its edge) `width_mean_nm`
+  rose by a median 126 % for objects shorter than 1.5 times their largest
+  width, 21 % at 1.5 to 2.5 times, 8 % at 2.5 to 4 times and 3 % for longer
+  ones. The website's Measurements use the same function, so their widths
+  change too. **Do not use these three columns from earlier results or
+  deliveries;** run `stitch_measure` (or the web measurement) again.
+  `stitch_deliver` refuses measurements made with an older method version.
+  `width_max_nm`, lengths and every other column are unchanged. See "Width
+  accuracy" in `docs/engineering/stitching.md`.
 
 ## 1.2.0 - 2026-12-15
 
