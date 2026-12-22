@@ -82,12 +82,18 @@ class DrawnLineTests(SimpleTestCase):
                 m = measure_morphology(mask, VOXEL, teasar_const_nm=const)
                 drawn = review.drawn_line(trace_length(mask, VOXEL, teasar_const_nm=const))
                 self.assertEqual(drawn.length_nm, m.length_smoothed_nm)
-                self.assertEqual(float(np.linalg.norm(drawn.ends[0] - drawn.ends[1])), m.end_to_end_nm)
+                apart = float(np.linalg.norm(drawn.ends[0] - drawn.ends[1]))
+                if m.end_to_end_nm is None:         # a closed ring: the two ends drawn are one place
+                    self.assertLess(apart, 1e-6)
+                else:
+                    self.assertEqual(apart, m.end_to_end_nm)
                 self.assertEqual(len(drawn.ends) + len(drawn.other_ends), m.endpoints)
                 self.assertTrue(drawn.placed.any())
-                self.assertEqual(bool(drawn.placed.all()), m.length_method == "centre_curve")
+                if m.length_method != "skeleton":
+                    self.assertTrue(drawn.placed.all())
                 seen.add((m.length_method, m.branch_points > 0))
-        self.assertEqual(seen, {("skeleton", False), ("skeleton", True), ("centre_curve", False)})
+        self.assertEqual(seen, {("skeleton", False), ("skeleton", True), ("centre_curve", False),
+                                ("wavefront", False)})
 
     def test_an_end_on_a_data_edge_is_not_marked_as_placed(self):
         mask = capsule_x(75.0, 800.0)[:, :, :90]

@@ -70,6 +70,14 @@ Results measured before corrected lengths show a single **Skeleton cable
 length** column: that is the raw length. Run measurements again to get the
 corrected length.
 
+**Lengths changed.** A label can consist of several disconnected pieces. Its volume
+counts all of them; its lengths, widths, surface area and sphericity now describe the
+largest piece only. The exported CSV says how many pieces there are (`n_pieces`), what
+share of the voxels is outside the largest (`outside_largest_frac`), and flags labels
+where that is 5 % or more (`fragmented`): these can be two mitochondria under one ID.
+Lengths of wide, flat and ring-shaped objects that counted a part twice are corrected.
+Volumes and voxel counts did not change. Run measurements again to get the new values.
+
 **Widths changed.** The mean, median and smallest width in results from before
 this correction are far too small for short, round objects. Run measurements
 again before using them. Largest widths and lengths did not change. A width is
@@ -91,7 +99,8 @@ For example, with Z/Y/X spacing of 30/16/16 nm, 100 voxels occupy
 This illustrates unit conversion; it is not a recommended spacing value.
 
 Measurements cover the whole label volume without ROI or task-range clipping.
-Disconnected regions sharing one ID are measured together. Components smaller
+Disconnected regions sharing one ID count together for volume; lengths, widths and
+surface are of the largest one. Components smaller
 than 100 voxels count toward volume but are excluded from skeletonization, so
 an object made only of them has a volume and no length.
 

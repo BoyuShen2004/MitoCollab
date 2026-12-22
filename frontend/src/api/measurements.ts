@@ -12,7 +12,7 @@ export interface MitoMeasurement {
   skipped_reason?: string | null;
   length_um?: number | null;
   length_raw_um?: number | null;
-  length_method?: "skeleton" | "centre_curve" | null;
+  length_method?: "skeleton" | "centre_curve" | "wavefront" | null;
   short_object?: boolean | null;
   width_mean_nm?: number | null;
   width_median_nm?: number | null;
@@ -26,6 +26,10 @@ export interface MitoMeasurement {
   tortuosity?: number | null;
   surface_area_um2?: number | null;
   sphericity?: number | null;
+  /** Connected pieces; lengths, widths and surface are of the largest one. */
+  n_pieces?: number | null;
+  outside_largest_frac?: number | null;
+  fragmented?: boolean | null;
 }
 /** Whether a row carries the corrected length (results measured after it was added). */
 export const hasCorrectedLength = (row: MitoMeasurement) => "length_um" in row;
@@ -59,7 +63,8 @@ export const MEASUREMENT_CSV_FIELDS = [
   "label_id", "voxel_count", "volume_um3", "length_um", "touches_edge", "skipped_reason",
   "width_mean_nm", "width_median_nm", "width_min_nm", "width_max_nm", "branch_points", "endpoints",
   "longest_path_um", "end_to_end_um", "tortuosity", "surface_area_um2", "sphericity",
-  "short_object", "length_method", "length_raw_um", "longest_path_raw_um",
+  "short_object", "length_method", "n_pieces", "outside_largest_frac", "fragmented",
+  "length_raw_um", "longest_path_raw_um",
 ] as const;
 
 const csvCell = (value: unknown) => (value == null ? "" : String(value));

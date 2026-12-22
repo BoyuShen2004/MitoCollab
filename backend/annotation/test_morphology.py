@@ -216,7 +216,7 @@ class SmoothedLengthTests(SimpleTestCase):
     def test_method_version_names_the_parameters(self):
         from annotation.morphology import METHOD_VERSION, SMOOTH_PASSES, SMOOTH_WINDOW_NM
 
-        self.assertTrue(METHOD_VERSION.startswith("morphology/8 "))
+        self.assertTrue(METHOD_VERSION.startswith("morphology/9 "))
         self.assertIn("surface: marching cubes, isotropic sigma 16 nm, cut at the voxel volume, sphericity from the "
                       "same surface's volume;", METHOD_VERSION)
         self.assertIn(f"{SMOOTH_WINDOW_NM:g} nm x {SMOOTH_PASSES}", METHOD_VERSION)
@@ -224,7 +224,9 @@ class SmoothedLengthTests(SimpleTestCase):
         self.assertIn("short_object: smoothed length < 1.5 x largest width", METHOD_VERSION)
         self.assertIn("ends carried to the surface along the local axis from 2 radii in by following "
                       "cross-section centres round bends, not at data edges, short unbranched objects along "
-                      "their centre curve;", METHOD_VERSION)
+                      "their centre curve, closed rings once round, kept inside the object,", METHOD_VERSION)
+        self.assertIn("TEASAR cable of the largest 26-connected piece", METHOD_VERSION)
+        self.assertIn("fragmented: 5% of the voxels or more outside it;", METHOD_VERSION)
         self.assertIn("objects on an array face skeletonised inside a 1-voxel margin", METHOD_VERSION)
         self.assertIn("width: largest inscribed sphere along the smoothed, end-capped centreline, tips (sphere x 1.2 "
                       "reaches the end) left out, moved to the largest inscribed diameter when the rest is shorter "
@@ -770,11 +772,9 @@ class TrueWidthTests(SimpleTestCase):
         # A ring has no tips and one width; one plane reads the distance between the planes beside it.
         self.assertAlmostEqual(widths(ring)[0], 180, delta=0.06 * 180)
         self.assertAlmostEqual(widths(sheet)[1], 2 * VOXEL[0], delta=2.0)
-        # Two balls have no body: each counts with its own diameter, by its radius.
-        mean, _, low, high = widths(balls)
-        self.assertAlmostEqual(low, 180, delta=0.06 * 180)
-        self.assertAlmostEqual(high, 300, delta=0.06 * 300)
-        self.assertAlmostEqual(mean, (300 * 150 + 180 * 90) / 240, delta=0.06 * 255)
+        # Two loose balls: only the larger is measured, and it has no body, so one width.
+        for value in widths(balls):
+            self.assertAlmostEqual(value, 300, delta=0.06 * 300)
 
     def test_cut_off_end_is_measured_up_to_the_cut(self):
         # Half a capsule, cut at the array's +X face: the width does not depend on whether the cut
@@ -1118,16 +1118,18 @@ class SeamSplitTests(StitchRunMixin, SimpleTestCase):
 
 
 class DeliveryColumnTests(SimpleTestCase):
-    def test_delivery_format_5_column_order(self):
+    def test_delivery_format_6_column_order(self):
         # Format 3 added surface_volume_um3 at the end of the morphology columns, before the raw lengths.
         # Format 4 changes no column, only what length_status and the lengths hold without a skeleton.
         # Format 5 changes no column either, only what the mean, median and minimum width mean.
-        self.assertEqual(stitching_deliver.DELIVERY_FORMAT_VERSION, 5)
+        # Format 6 adds the three columns about pieces, before the raw lengths.
+        self.assertEqual(stitching_deliver.DELIVERY_FORMAT_VERSION, 6)
         self.assertEqual(stitching_deliver.MITO_FIELDS, (
             *ORIGINAL_MITO_FIELDS,
             "width_mean_nm", "width_median_nm", "width_min_nm", "width_max_nm", "branch_points", "endpoints",
             "longest_path_um", "end_to_end_um", "tortuosity", "surface_area_um2", "sphericity", "short_object",
-            "length_method", "surface_volume_um3", "length_raw_um", "longest_path_raw_um"))
+            "length_method", "surface_volume_um3", "n_pieces", "outside_largest_frac", "fragmented",
+            "length_raw_um", "longest_path_raw_um"))
 
     MEASURED = {"object_id": "5", "volume_um3": "0.1", "skeleton_length_um": "1.5", "skipped_reason": "",
                 "touches_edge": "false", "crosses_region_boundary": "false", "unproofread_tiles": "0",
@@ -1148,12 +1150,14 @@ class DeliveryColumnTests(SimpleTestCase):
 
     def test_corrected_lengths_are_primary_and_raw_ones_last(self):
         measured = {**self.MEASURED, **dict.fromkeys(MORPHOLOGY_FIELDS, ""), "length_smoothed_um": "1.1",
-                    "longest_path_smoothed_um": "0.9", "longest_path_um": "1.2", "length_method": "skeleton"}
+                    "longest_path_smoothed_um": "0.9", "longest_path_um": "1.2", "length_method": "skeleton",
+                    "n_pieces": "3", "outside_largest_frac": "0.06", "fragmented": "true"}
         row, _ = stitching_deliver.mito_row(measured, 1920.0)
         self.assertEqual(tuple(row), stitching_deliver.MITO_FIELDS)
         self.assertEqual((row["length_um"], row["longest_path_um"], row["length_raw_um"], row["longest_path_raw_um"]),
                          ("1.1", "0.9", "1.5", "1.2"))
-        self.assertEqual(row["core"], "true")
+        self.assertEqual(row["core"], "true")        # being fragmented does not change core
+        self.assertEqual((row["n_pieces"], row["outside_largest_frac"], row["fragmented"]), ("3", "0.06", "true"))
         summary = stitching_deliver.summarise([row], [{n: False for n in stitching_deliver.NOT_CORE_REASONS}])
         self.assertEqual((summary["length_um_median"], summary["length_raw_um_median"]), ("1.1", "1.5"))
         # No skeleton (every piece under the dust size): measurements.csv has both lengths 0 and
@@ -1170,13 +1174,15 @@ class DeliveryColumnTests(SimpleTestCase):
         self.assertEqual((row["length_method"], summary["length_method_skeleton"],
                           summary["length_method_centre_curve"]), ("", 0, 0))
         counted = stitching_deliver.summarise(
-            [{**row, "length_method": "skeleton"}, {**row, "length_method": "centre_curve"}, row],
-            [{n: False for n in stitching_deliver.NOT_CORE_REASONS}] * 3)
-        self.assertEqual((counted["length_method_skeleton"], counted["length_method_centre_curve"]), (1, 1))
+            [{**row, "length_method": "skeleton"}, {**row, "length_method": "centre_curve"},
+             {**row, "length_method": "wavefront", "fragmented": "false"}, row],
+            [{n: False for n in stitching_deliver.NOT_CORE_REASONS}] * 4)
+        self.assertEqual((counted["length_method_skeleton"], counted["length_method_centre_curve"],
+                          counted["length_method_wavefront"], counted["fragmented"]), (1, 1, 1, 3))
 
     DUST = {**MEASURED, **dict.fromkeys(MORPHOLOGY_FIELDS, ""), "skeleton_length_um": "0.0",
             "length_smoothed_um": "0.0", "surface_area_um2": "0.05", "surface_volume_um3": "0.004",
-            "sphericity": "0.9"}
+            "sphericity": "0.9", "n_pieces": "2", "outside_largest_frac": "0.4", "fragmented": "true"}
 
     def test_object_without_a_skeleton_is_no_skeleton(self):
         dust, flags = stitching_deliver.mito_row(self.DUST, 1920.0)
@@ -1207,6 +1213,12 @@ class DeliveryColumnTests(SimpleTestCase):
         with self.assertRaisesMessage(stitching_deliver.StitchingError, "no length_method column"):
             stitching_deliver.mito_row(old, 1920.0)
 
+    def test_measurements_without_the_piece_columns_are_refused(self):
+        # A run that recorded no method version is told apart by the missing columns.
+        old = {k: v for k, v in self.DUST.items() if k not in ("n_pieces", "outside_largest_frac", "fragmented")}
+        with self.assertRaisesMessage(stitching_deliver.StitchingError, "has no n_pieces"):
+            stitching_deliver.mito_row(old, 1920.0)
+
     def test_raw_length_excess_comes_from_the_rows(self):
         def row(raw, corrected, status="measured"):
             return {"length_raw_um": raw, "length_um": corrected, "length_status": status}
@@ -1230,9 +1242,11 @@ class DeliveryColumnTests(SimpleTestCase):
             "volume_um3_p90", "volume_um3_max", "length_um_median", "length_um_p90", "length_um_max"))
         self.assertEqual(stitching_deliver.SUMMARY_METRICS[14:], (
             "length_raw_um_median", "length_raw_um_p90", "length_raw_um_max", "short_object",
-            "length_method_skeleton", "length_method_centre_curve", "length_no_skeleton"))
-        self.assertEqual(MORPHOLOGY_FIELDS[-5:], ("length_smoothed_um", "longest_path_smoothed_um", "short_object",
-                                                  "length_method", "surface_volume_um3"))
+            "length_method_skeleton", "length_method_centre_curve", "length_no_skeleton",
+            "length_method_wavefront", "fragmented"))
+        self.assertEqual(MORPHOLOGY_FIELDS[-8:], (
+            "length_smoothed_um", "longest_path_smoothed_um", "short_object", "length_method", "surface_volume_um3",
+            "n_pieces", "outside_largest_frac", "fragmented"))
 
     def test_readme_documents_every_morphology_column(self):
         docs = stitching_deliver._column_docs(VOXEL)
@@ -1251,12 +1265,18 @@ class DeliveryColumnTests(SimpleTestCase):
         self.assertNotIn("length_smoothed_um", text + "".join(docs.values()))
         changes = "\n".join(stitching_deliver.readme_changes_lines())
         self.assertIn("## Changes from the previous delivery", changes)
-        self.assertIn("This is delivery format 5 (measurement method `morphology/8`).", changes)
+        self.assertIn("This is delivery format 6 (measurement method `morphology/9`).", changes)
         self.assertIn("**Objects without a skeleton have `length_status` = `no_skeleton`.**", changes)
         self.assertIn("**If you filtered on `length_status` = `measured` to mean every valid object**", changes)
         self.assertIn("**`width_mean_nm`, `width_median_nm` and `width_min_nm` changed. Do not use their values from "
                       "earlier deliveries.**", changes)
-        self.assertIn("In format 4, the previous change:", changes)
+        self.assertIn("**Only the largest connected piece is measured.**", changes)
+        self.assertLess(changes.index("Do not mix `length_um`"), changes.index("In format 5:"))
+        self.assertLess(changes.index("In format 5:"), changes.index("Do not use their values"))
+        self.assertIn("**When another line is used (`wavefront`).**", text)
+        self.assertIn("describe the largest piece only", docs["n_pieces"])
+        self.assertIn("two mitochondria under one ID", docs["fragmented"])
+        self.assertIn("In format 4:", changes)
         self.assertIn("In format 3:", changes)
         # Format 3 did leave the widths alone; next to format 5 that has to say so.
         self.assertIn("volumes did not change. (That is about format 3 only: three of the width columns changed "
@@ -1288,10 +1308,10 @@ class DeliveryColumnTests(SimpleTestCase):
         self.assertIn("cut at the level that keeps the object's voxel count", text)
         self.assertNotIn(" voxel). Without smoothing", text)        # the morphology/6 wording
 
-    def test_measurements_with_the_old_widths_are_refused(self):
-        # Their columns look the same, so the recorded method version decides.
-        with self.assertRaisesMessage(stitching_deliver.StitchingError, "measured with morphology/7"):
-            stitching_deliver.check_method_version({"method_version": "morphology/7 (length: ...)"})
+    def test_measurements_with_an_older_method_are_refused(self):
+        for old in ("morphology/7", "morphology/8"):
+            with self.assertRaisesMessage(stitching_deliver.StitchingError, f"measured with {old}"):
+                stitching_deliver.check_method_version({"method_version": f"{old} (length: ...)"})
         stitching_deliver.check_method_version({"method_version": METHOD_VERSION})
         stitching_deliver.check_method_version({})
 
@@ -1299,7 +1319,7 @@ class DeliveryColumnTests(SimpleTestCase):
         # A measurements.csv written before surface_volume_um3 has an area whose sphericity the
         # delivery could not reproduce; like one without the corrected length, it must be rerun.
         measured = {**self.MEASURED, **dict.fromkeys(MORPHOLOGY_FIELDS, ""), "length_smoothed_um": "1.1",
-                    "surface_area_um2": "0.5", "sphericity": "0.8"}
+                    "surface_area_um2": "0.5", "sphericity": "0.8", "n_pieces": "1"}
         with self.assertRaisesMessage(stitching_deliver.StitchingError, "surface_volume_um3"):
             stitching_deliver.mito_row(measured, 1920.0)
         row, _ = stitching_deliver.mito_row({**measured, "surface_volume_um3": "0.03"}, 1920.0)
@@ -1362,11 +1382,11 @@ class MeasureVolumeMorphologyTests(SimpleTestCase):
         self.assertNotEqual(rows[4]["surface_area_um2"], "")
         self.assertIn("How width and shape are measured", (result.out / "README.md").read_text())
         self.assertIn(f"- Method version: `{METHOD_VERSION}`.", (result.out / "README.md").read_text())
-        self.assertIn("- Delivery format version: 5.", (result.out / "README.md").read_text())
+        self.assertIn("- Delivery format version: 6.", (result.out / "README.md").read_text())
         # Label 4 has no skeleton (delivery format 4: no_skeleton, no length).
         self.assertEqual((rows[4]["length_status"], rows[4]["length_um"], rows[4]["length_raw_um"]),
                          ("no_skeleton", "", ""))
-        self.assertTrue(METHOD_VERSION.startswith("morphology/8 "))
+        self.assertTrue(METHOD_VERSION.startswith("morphology/9 "))
         # The enclosed volume is delivered wherever there is a surface area, also without a skeleton.
         self.assertEqual(rows[9]["surface_volume_um3"], repr(expected.surface_volume_nm3 / 1e9))
         self.assertNotEqual(rows[4]["surface_volume_um3"], "")

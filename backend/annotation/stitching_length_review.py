@@ -30,7 +30,7 @@ from annotation.stitching_review import _prepare_out, _save_png
 
 COLOR_RAW = (31, 78, 156)                      # raw TEASAR skeleton
 COLOR_LINE = (26, 160, 60)                     # the corrected line, all of it
-COLOR_CAP = (255, 170, 60)                     # casing under the stretches cap_ends placed
+COLOR_CAP = (255, 170, 60)                     # casing under the stretches not on the skeleton
 COLOR_END = (200, 0, 140)                      # ends of the corrected line
 LENGTH_TOLERANCE = 1e-9                        # relative; the same code on the same mask gives 0
 QUESTION = "Does the green line run once along the whole mitochondrion, from tip to tip?"
@@ -42,7 +42,8 @@ DECISIONS = (("looks_right", "Looks right", "1", "#1a7f37"), ("too_long", "Too l
 MEASURED_FIELDS = ("skeleton_length_um", "length_smoothed_um", "end_to_end_um", "tortuosity", "width_mean_nm",
                    "width_median_nm", "width_min_nm", "width_max_nm", "branch_points", "endpoints", "length_method",
                    "touches_edge")
-# From the line and the mask: line placed by cap_ends (um), pieces, pieces with a skeleton, through-holes.
+# From the line and the mask: line that is not the smoothed skeleton (um), pieces, pieces over the dust
+# size, through-holes.
 CHECK_FIELDS = ("cap_ends_um", "pieces", "pieces_over_dust", "through_holes", "euler_number")
 EXPORT_FIELDS = ("object_id", "tiles", *MEASURED_FIELDS, *CHECK_FIELDS, "decision", "note", "reviewer", "decided_at")
 OBJECTS_FIELDS = EXPORT_FIELDS[:-4] + ("voxel_count", *BBOX_FIELDS)
@@ -101,9 +102,9 @@ class DrawnLine:
     """What the page draws, as nm positions in the mask: (n, 2, 3) segments and (n, 3) points."""
     raw: np.ndarray
     line: np.ndarray            # every segment of the corrected line
-    placed: np.ndarray          # per segment of ``line``: whether cap_ends added or replaced it
+    placed: np.ndarray          # per segment of ``line``: whether it is not the smoothed skeleton
     ends: np.ndarray            # the two ends of the longest path
-    other_ends: np.ndarray      # ends of side branches and other pieces
+    other_ends: np.ndarray      # ends of side branches
 
     @property
     def lengths_nm(self) -> np.ndarray:
@@ -115,11 +116,11 @@ class DrawnLine:
 
 
 def drawn_line(trace: LengthTrace) -> DrawnLine:
-    edges = unique_edges(trace.edges)
+    raw, edges = unique_edges(trace.edges), unique_edges(trace.final_edges)     # the line has edges of its own
     degree = np.bincount(edges.ravel(), minlength=len(trace.final))
     main = trace.main[:1] + trace.main[-1:]
     others = [int(i) for i in np.flatnonzero(degree == 1) if i not in main]
-    return DrawnLine(trace.vertices[edges], trace.final[edges], trace.moved[edges].any(axis=1),
+    return DrawnLine(trace.vertices[raw], trace.final[edges], trace.moved[edges].any(axis=1),
                      trace.final[main], trace.final[others])
 
 
@@ -211,10 +212,10 @@ def _facts(card: dict) -> list[tuple[str, str]]:
     pieces = str(len(sizes))
     if len(sizes) > 1:
         shown = ", ".join(f"{n:,}" for n in sizes[:5]) + (", ..." if len(sizes) > 5 else "")
-        pieces += f" (voxels: {shown}); {card['pieces_over_dust']} over {DUST_SIZE} voxels, any other has no line"
+        pieces += f" (voxels: {shown}); only the largest is measured and has a line"
     facts = [
-        ("Corrected length", f"{corrected:.3f} \u00b5m, {_number(card['cap_ends_um'], 3)} \u00b5m of it placed by the "
-                             "end caps"),
+        ("Corrected length", f"{corrected:.3f} \u00b5m, {_number(card['cap_ends_um'], 3)} \u00b5m of it not on the "
+                             "skeleton"),
         ("Raw length", f"{raw:.3f} \u00b5m"
                        + (" (shorter than corrected, which is unusual)" if corrected > raw else "")),
         ("End to end", f"{_number(card['end_to_end_um'], 3)} \u00b5m"),
@@ -261,11 +262,11 @@ def render_html(cards: list[dict], *, store: str) -> str:
 INTRO = '''<p>Each card is one stitched object. The <strong>green line</strong> is what its length is measured on.
 <strong>Looks right</strong>: it runs once along the whole mitochondrion (for a closed ring, once round).
 <strong>Too long</strong>: it covers a part twice, goes past the other end, or leaves the object.
-<strong>Too short</strong>: it misses a part. <strong>Not one mitochondrion</strong>: the object is several, or part of
+<strong>Too short</strong>: it misses a part (only the largest connected piece has a line). <strong>Not one mitochondrion</strong>: the object is several, or part of
 one. The views are projections, so the line can cross itself in one view without doing so in the object: check all
 three. Progress is saved in this browser; export to keep it.</p>
 <p><span class="sw" style="background:__LINE__"></span>corrected line &nbsp; <span class="sw" style="background:__CAP__;height:11px"></span>behind
-it: stretches the end caps added or replaced &nbsp; <span class="sw" style="background:__RAW__;height:2px"></span>raw skeleton
+it: stretches that do not follow the skeleton (ends carried to the tips, or a line that replaced it) &nbsp; <span class="sw" style="background:__RAW__;height:2px"></span>raw skeleton
 &nbsp; <span style="color:__END__">&#9679;</span> the two ends of the corrected line &nbsp; <span style="color:__END__">&#9675;</span> ends
-of side branches or other pieces &nbsp; grey = the object's footprint &nbsp; black bar = 200 nm. Every view uses the same nm per
+of side branches &nbsp; grey = the object's footprint &nbsp; black bar = 200 nm. Every view uses the same nm per
 pixel on both axes.</p>'''
