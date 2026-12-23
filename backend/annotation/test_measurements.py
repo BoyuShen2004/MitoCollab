@@ -153,8 +153,9 @@ class MeasureLabelVolumeTests(SimpleTestCase):
 MORPHOLOGY_ROW_FIELDS = ("length_um", "length_raw_um", "length_method", "short_object", "width_mean_nm",
                          "width_median_nm", "width_min_nm", "width_max_nm", "branch_points", "endpoints",
                          "longest_path_um", "longest_path_raw_um", "end_to_end_um", "tortuosity",
-                         "surface_area_um2", "sphericity")
-SKELETON_FIELDS = tuple(f for f in MORPHOLOGY_ROW_FIELDS if f not in ("surface_area_um2", "sphericity"))
+                         "surface_area_um2", "sphericity", "n_pieces", "outside_largest_frac", "fragmented")
+MASK_FIELDS = ("surface_area_um2", "sphericity", "n_pieces", "outside_largest_frac", "fragmented")
+SKELETON_FIELDS = tuple(f for f in MORPHOLOGY_ROW_FIELDS if f not in MASK_FIELDS)
 
 
 def near_sphere(labels, lid, corner):
@@ -285,7 +286,8 @@ class MeasureMitoCommandTests(SimpleTestCase):
                         length_method="skeleton", short_object=False, width_mean_nm=110.5, width_median_nm=111.0,
                         width_min_nm=96.0, width_max_nm=130.0, branch_points=0, endpoints=2, longest_path_um=1.5,
                         longest_path_raw_um=1.6, end_to_end_um=1.45, tortuosity=1.0344827586,
-                        surface_area_um2=0.78, sphericity=0.56),
+                        surface_area_um2=0.78, sphericity=0.56, n_pieces=2, outside_largest_frac=0.01,
+                        fragmented=False),
         MitoMeasurement(6, 40000000, 307.2, None, touches_edge=True, skipped_reason=SKIPPED_CROP_LIMIT),
         # Below the dust size: no skeleton, so only the mask-derived values.
         MitoMeasurement(7, 8, 6.144e-05, 0.0, touches_edge=True, surface_area_um2=0.0067, sphericity=1.13),
@@ -308,9 +310,10 @@ class MeasureMitoCommandTests(SimpleTestCase):
         self.assertEqual(out.getvalue().splitlines(), [
             "label_id,voxel_count,volume_um3,length_um,touches_edge,skipped_reason,width_mean_nm,width_median_nm,"
             "width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,"
-            "surface_area_um2,sphericity,short_object,length_method,length_raw_um,longest_path_raw_um",
-            "5,3600,0.027648,1.5,false,,110.5,111,96,130,0,2,1.5,1.45,1.03448,0.78,0.56,false,skeleton,1.6,1.6",
-            "6,40000000,307.2,,true,crop_limit,,,,,,,,,,,,,,,",
-            "7,8,6.144e-05,,true,,,,,,,,,,,0.0067,1.13,,,,",
+            "surface_area_um2,sphericity,short_object,length_method,n_pieces,outside_largest_frac,fragmented,"
+            "length_raw_um,longest_path_raw_um",
+            "5,3600,0.027648,1.5,false,,110.5,111,96,130,0,2,1.5,1.45,1.03448,0.78,0.56,false,skeleton,2,0.01,false,1.6,1.6",
+            "6,40000000,307.2,,true,crop_limit,,,,,,,,,,,,,,,,,,",
+            "7,8,6.144e-05,,true,,,,,,,,,,,0.0067,1.13,,,,,,,",
         ])
         self.assertIn("measured 3 label(s) in volume 38", err.getvalue())

@@ -24,6 +24,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from annotation.measurements import skeletonize_mask
+from annotation.morphology import largest_piece
 from annotation.stitching import (
     StitchingError,
     load_tile_ids,
@@ -202,8 +203,9 @@ def build_const_review(work, out=None, *, overwrite: bool = False, log=lambda me
     for index, (row, other) in enumerate(pairs):
         object_id = int(row["object_id"])
         mask, _ = masks.assemble(row)
-        own = _skeleton_edges(skeletonize_mask(mask, voxel, teasar_const_nm=const))
-        new = _skeleton_edges(skeletonize_mask(mask, voxel, teasar_const_nm=float(compare_const)))
+        measured = largest_piece(mask)[0]       # the piece stitch_measure skeletonises
+        own = _skeleton_edges(skeletonize_mask(measured, voxel, teasar_const_nm=const))
+        new = _skeleton_edges(skeletonize_mask(measured, voxel, teasar_const_nm=float(compare_const)))
         images = {}
         for name, projected, horizontal, vertical, _ in VIEWS:
             path = f"crops/object{object_id}_{name}.png"

@@ -36,27 +36,28 @@ const noMorphology = {
   length_um: null, length_raw_um: null, length_method: null, short_object: null, width_mean_nm: null,
   width_median_nm: null, width_min_nm: null, width_max_nm: null, branch_points: null, endpoints: null,
   longest_path_um: null, longest_path_raw_um: null, end_to_end_um: null, tortuosity: null,
-  surface_area_um2: null, sphericity: null,
+  surface_area_um2: null, sphericity: null, n_pieces: null, outside_largest_frac: null, fragmented: null,
 } as const;
 const corrected: MeasurementJob = {
   ...done,
   result: {
     ...doneResult,
-    method: "morphology/6 (...)",
+    method: "morphology/9 (...)",
     rows: [
       { label_id: 5, voxel_count: 3600, volume_um3: 0.027648, skeleton_length_um: 1.6, touches_edge: false, skipped_reason: null,
         length_um: 1.5, length_raw_um: 1.6, length_method: "skeleton", short_object: false, width_mean_nm: 110.5,
         width_median_nm: 111, width_min_nm: 96, width_max_nm: 130, branch_points: 0, endpoints: 2, longest_path_um: 1.5,
-        longest_path_raw_um: 1.6, end_to_end_um: 1.45, tortuosity: 1.03, surface_area_um2: 0.78, sphericity: 0.56 },
+        longest_path_raw_um: 1.6, end_to_end_um: 1.45, tortuosity: 1.03, surface_area_um2: 0.78, sphericity: 0.56,
+        n_pieces: 2, outside_largest_frac: 0.01, fragmented: false },
       { label_id: 6, voxel_count: 40000000, volume_um3: 307.2, skeleton_length_um: null, touches_edge: true,
         skipped_reason: "crop_limit", ...noMorphology },
       { label_id: 9, voxel_count: 8, volume_um3: 0.00006144, skeleton_length_um: 0, touches_edge: false, skipped_reason: null,
-        ...noMorphology, surface_area_um2: 0.0067, sphericity: 1.13 },
+        ...noMorphology, surface_area_um2: 0.0067, sphericity: 1.13, n_pieces: 1, outside_largest_frac: 0, fragmented: false },
     ],
   },
 };
 const PREFIX = "3,4,official,2026-10-02T00:01:00Z,30,16,16,100";
-const empty13 = Array(13).fill("");
+const empty16 = Array(16).fill("");
 beforeEach(() => {
   vi.mocked(getMeasurements).mockReset().mockResolvedValue({ job: null });
   vi.mocked(runMeasurements).mockReset();
@@ -168,12 +169,12 @@ describe("MitoMeasurements", () => {
       "volume_id,run_id,source,measured_at,voxel_size_z_nm,voxel_size_y_nm,voxel_size_x_nm,dust_size_voxels,"
       + "label_id,voxel_count,volume_um3,length_um,touches_edge,skipped_reason,width_mean_nm,width_median_nm,"
       + "width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,"
-      + "surface_area_um2,sphericity,short_object,length_method,length_raw_um,longest_path_raw_um");
+      + "surface_area_um2,sphericity,short_object,length_method,n_pieces,outside_largest_frac,fragmented,length_raw_um,longest_path_raw_um");
     expect(lines.slice(1)).toEqual([
-      `${PREFIX},5,3600,0.027648,1.5,false,,110.5,111,96,130,0,2,1.5,1.45,1.03,0.78,0.56,false,skeleton,1.6,1.6`,
-      `${PREFIX},6,40000000,307.2,,true,crop_limit,,,,,,,,,,,,,,,`,
+      `${PREFIX},5,3600,0.027648,1.5,false,,110.5,111,96,130,0,2,1.5,1.45,1.03,0.78,0.56,false,skeleton,2,0.01,false,1.6,1.6`,
+      `${PREFIX},6,40000000,307.2,,true,crop_limit,,,,,,,,,,,,,,,,,,`,
       // Below the dust size: no length (empty, not 0), but the mask-derived surface values.
-      `${PREFIX},9,8,0.00006144,,false,,,,,,,,,,,0.0067,1.13,,,,`,
+      `${PREFIX},9,8,0.00006144,,false,,,,,,,,,,,0.0067,1.13,,,1,0,false,,`,
     ]);
   });
 
@@ -182,15 +183,15 @@ describe("MitoMeasurements", () => {
     expect(csv).toContain("volume_um3,length_um");
     const lines = csv.trimEnd().split("\n");
     expect(lines[0].split(",").slice(8)).toEqual([...MEASUREMENT_CSV_FIELDS]);
-    expect(lines[1]).toBe([PREFIX, "5,3600,0.027648", "", "", "", ...empty13, "1.6", ""].join(","));
+    expect(lines[1]).toBe([PREFIX, "5,3600,0.027648", "", "", "", ...empty16, "1.6", ""].join(","));
   });
 
   it("exports skip and edge columns, leaving a skipped length empty", () => {
     const lines = measurementCSV(3, mixed).trimEnd().split("\n");
     expect(lines.slice(1)).toEqual([
-      [PREFIX, "5,3600,0.027648", "", "false", "", ...empty13, "1.6", ""].join(","),
-      [PREFIX, "6,40000000,307.2", "", "true", "crop_limit", ...empty13, "", ""].join(","),
-      [PREFIX, "7,5000,0.0384", "", "true", "", ...empty13, "2.25", ""].join(","),
+      [PREFIX, "5,3600,0.027648", "", "false", "", ...empty16, "1.6", ""].join(","),
+      [PREFIX, "6,40000000,307.2", "", "true", "crop_limit", ...empty16, "", ""].join(","),
+      [PREFIX, "7,5000,0.0384", "", "true", "", ...empty16, "2.25", ""].join(","),
     ]);
   });
 

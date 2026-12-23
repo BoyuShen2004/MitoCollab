@@ -31,13 +31,17 @@ from annotation.morphology import (
     END_CAP_FACTOR,
     END_DIRECTION_NM,
     END_TRIM_FACTOR,
-    METHOD_SKELETON,
+    FRAGMENTED_SHARE,
+    LONGEST_FACTOR,
     METHOD_CENTRE_CURVE,
+    METHOD_SKELETON,
+    METHOD_WAVEFRONT,
     MORPHOLOGY_FIELDS,
     SHORT_OBJECT_ASPECT,
     SMOOTH_PASSES,
     SMOOTH_WINDOW_NM,
     SURFACE_SIGMA_NM,
+    WAVEFRONT_TOLERANCE,
 )
 from annotation.stitching import (
     IN_REGION,
@@ -72,10 +76,14 @@ NOT_CORE_REASONS = ("cut_off_at_data_edge", "crosses_region_boundary", "touches_
 #   5: width_mean_nm, width_median_nm and width_min_nm changed meaning (morphology/8): measured along
 #      the corrected centreline between the tips, and equal to the largest inscribed diameter for
 #      objects without a stretch between their tips. No column added, removed or moved.
-DELIVERY_FORMAT_VERSION = 5
-# Measurements older than this method hold the wrong widths of short objects; nothing in their
-# columns shows it, so they are refused by the version recorded in measure_run.json.
-OLDEST_METHOD = 8
+#   6: n_pieces, outside_largest_frac and fragmented added (before the raw lengths); lengths, widths,
+#      skeleton counts, surface and sphericity are of the largest connected piece (morphology/9);
+#      length_method can be wavefront; closed rings have empty end_to_end_um and tortuosity; summary
+#      metrics length_method_wavefront and fragmented added at the end.
+DELIVERY_FORMAT_VERSION = 6
+# Measurements older than this method hold lengths that can double back or cover scraps; they are
+# refused by the version recorded in measure_run.json.
+OLDEST_METHOD = 9
 # measurements.csv columns that are delivered under another name (the delivery's primary length).
 CORRECTED_LENGTHS = {"length_um": "length_smoothed_um", "longest_path_um": "longest_path_smoothed_um"}
 RAW_LENGTHS = {"length_raw_um": "skeleton_length_um", "longest_path_raw_um": "longest_path_um"}
@@ -95,7 +103,7 @@ SUMMARY_METRICS = ("objects", "multi_tile", "length_measured", "length_skipped_t
                    # Added later: new metrics go at the end.
                    "length_raw_um_median", "length_raw_um_p90", "length_raw_um_max",
                    "short_object", "length_method_skeleton", "length_method_centre_curve",
-                   "length_no_skeleton")
+                   "length_no_skeleton", "length_method_wavefront", "fragmented")
 EXCLUDED_FIELDS = ("mito_id", "excluded_global_ids", "n_tiles", "tiles", "volume_um3", "reaches_region")
 DELIVERY_FILES = ("mitochondria.csv", "summary.csv", "excluded.csv", "README.md")
 MEASURED, SKIPPED_TOO_LARGE, NO_SKELETON = "measured", "skipped_too_large", "no_skeleton"
@@ -217,11 +225,11 @@ def carry_stats(work: Path, resolved: list[dict]) -> dict | None:
 
 def check_method_version(run: dict) -> None:
     """Refuse measurements made with a method older than ``OLDEST_METHOD``. A run that recorded no
-    version is older still and lacks columns that ``mito_row`` asks for."""
+    version is older still, or lacks columns that ``mito_row`` asks for."""
     version = re.match(r"morphology/(\d+)", str(run.get("method_version", "")))
     if version and int(version[1]) < OLDEST_METHOD:
-        raise StitchingError(f"measurements.csv was measured with {version[0]}, whose width_mean_nm, "
-                             "width_median_nm and width_min_nm are wrong for short objects (fixed in "
+        raise StitchingError(f"measurements.csv was measured with {version[0]}, whose lengths can turn "
+                             "back at the ends or include disconnected scraps (fixed in "
                              f"morphology/{OLDEST_METHOD}). Rerun stitch_measure (phase 6)")
 
 
@@ -259,6 +267,11 @@ def mito_row(r: dict, voxel_nm3: float) -> tuple[dict, dict[str, bool]]:
             raise StitchingError(f"measurements.csv: object {r['object_id']} has no length_method column, which "
                                  "tells objects without a skeleton apart; it was written by an older "
                                  "stitch_measure. Rerun stitch_measure (phase 6)")
+        # n_pieces and the two columns after it say what the length leaves out (morphology/9).
+        if not r.get("n_pieces"):
+            raise StitchingError(f"measurements.csv: object {r['object_id']} has no n_pieces, which says whether its "
+                                 "length covers all of it; it was written by an older stitch_measure. Rerun "
+                                 "stitch_measure (phase 6)")
         status = MEASURED if r["length_method"] else NO_SKELETON
     elif r["skipped_reason"] == SKIPPED_CROP_LIMIT:
         status = SKIPPED_TOO_LARGE
@@ -305,7 +318,8 @@ def summarise(rows: list[dict], flags: list[dict]) -> dict[str, object]:
     raw = [float(r["length_raw_um"]) for r in rows if r["length_status"] == MEASURED]
     out.update(zip(("length_raw_um_median", "length_raw_um_p90", "length_raw_um_max"), _stats(raw)))
     out["short_object"] = sum(r.get("short_object") == "true" for r in rows)
-    for method in (METHOD_SKELETON, METHOD_CENTRE_CURVE):
+    out["fragmented"] = sum(r.get("fragmented") == "true" for r in rows)
+    for method in (METHOD_SKELETON, METHOD_CENTRE_CURVE, METHOD_WAVEFRONT):
         out[f"length_method_{method}"] = sum(r.get("length_method") == method for r in rows)
     return out
 
@@ -320,7 +334,8 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
         "volume_um3": "Volume of the whole mitochondrion in µm³ (voxel count × voxel volume), including any part "
                       "outside the region.",
         "length_um": "Length in µm along the centreline, tip to tip, branches included: the corrected length "
-                     "(see *How length is measured*). Use this length. Empty when `length_status` is not "
+                     "(see *How length is measured*). Of the largest connected piece only (`n_pieces`). Use this "
+                     "length. Empty when `length_status` is not "
                      "`measured`: `skipped_too_large` or `no_skeleton`.",
         "volume_in_region_um3": "Volume of the part inside the region, in µm³.",
         "frac_in_region": "Fraction of the mitochondrion's voxels inside the region (0 to 1; 1 means entirely "
@@ -364,18 +379,19 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
                         "here, the narrowing at a rounded tip does not. The least certain of the four.",
         "width_max_nm": "Largest width in nm along the skeleton: the diameter of the largest sphere that fits "
                         "inside.",
-        "branch_points": "Number of skeleton points where three or more branches meet. 0 for an unbranched "
-                         "mitochondrion.",
-        "endpoints": "Number of skeleton ends. 2 for an unbranched mitochondrion.",
+        "branch_points": "Number of points of the measured line where three or more branches meet. 0 for an "
+                         "unbranched mitochondrion.",
+        "endpoints": "Number of ends of the measured line. 2 for an unbranched mitochondrion, 0 for a closed ring, 1 for a "
+                     "ring with one tail.",
         "longest_path_um": "Length in µm of the main path: the longest path through the skeleton, from one tip "
                            "to another, corrected in the same way as `length_um`. Equal to `length_um` when "
                            "there are no branches. The numerator of `tortuosity`.",
         "end_to_end_um": "Straight-line distance in µm between the two ends of the main path, tip to tip (an "
-                         "end at the data edge stays where the skeleton stops).",
+                         "end at the data edge stays where the skeleton stops). Empty for a closed ring, which has no ends.",
         "tortuosity": "`longest_path_um` ÷ `end_to_end_um`: 1 for a straight mitochondrion, larger the "
                       "more its main path curves. Side branches do not count. For `centre_curve` objects it is "
                       "the length of the curve ÷ the distance between its two tips (straight test objects "
-                      "that short read 1.00 to 1.01).",
+                      "that short read 1.00 to 1.01). Empty for a closed ring.",
         "surface_area_um2": "Surface area in µm² (see *How width and shape are measured*). Empty when "
                             "`length_status` is `skipped_too_large`.",
         "sphericity": "How close the shape is to a sphere: 1 for a sphere, about 0.6 for a rod five times longer "
@@ -388,8 +404,10 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
                         "and its `tortuosity` says little (see *How length is measured*). Prefer volume and "
                         "`width_max_nm` for these. Does not affect `core`. Empty when there is no skeleton.",
         "length_method": "How `length_um` was measured: `skeleton` (along the smoothed skeleton, ends "
-                         "carried to the tips) or `centre_curve` (a very short unbranched mitochondrion, measured "
-                         "along the curve through the centres of its cross-sections). The exact rule is under "
+                         "carried to the tips), `centre_curve` (a very short unbranched mitochondrion, measured "
+                         "along the curve through the centres of its cross-sections) or `wavefront` (a closed ring, "
+                         "or a mitochondrion whose skeleton line turned back, missed an end or left the object: "
+                         "measured along a line that advances from one far end to the other). The exact rule is under "
                          "*How length is measured*. Empty exactly when `length_status` is not `measured`: "
                          "`skipped_too_large`, or `no_skeleton` (see *Objects without a skeleton*). Does not "
                          "affect `core`.",
@@ -398,6 +416,15 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
                               "(within about 1 % from 10,000 voxels up; for objects of a few hundred voxels "
                               "up to about 17 % lower or 8 % higher). For the mitochondrion's volume use `volume_um3`, the voxel "
                               "count. Empty exactly when `surface_area_um2` is empty.",
+        "n_pieces": "Number of connected pieces (voxels that share a face, edge or corner). Above 1 the lengths, "
+                    "widths, `branch_points`, `endpoints`, `end_to_end_um`, `tortuosity`, `surface_area_um2`, "
+                    "`surface_volume_um3` and `sphericity` describe the largest piece only. `volume_um3`, "
+                    "`frac_in_region`, the box, the centroid and `core` are always of the whole object. Empty when "
+                    "`length_status` is `skipped_too_large`.",
+        "outside_largest_frac": "Share of the object's voxels outside its largest piece (0 to 1; 0 for one piece): "
+                                "how much of it those columns leave out.",
+        "fragmented": f"`true` when `outside_largest_frac` is {FRAGMENTED_SHARE:g} or more. Look at such an object before "
+                      "using its length: it can be two mitochondria under one ID. Does not affect `core`.",
         "length_raw_um": "Raw cable length in µm: the sum of the skeleton's edge lengths, with no smoothing and "
                          "no end correction. This is what `length_um` held in earlier deliveries. Kept only for "
                          "comparison with them; it reads long (how much on this dataset is under *How length is "
@@ -432,6 +459,8 @@ SUMMARY_DOCS = {
     "short_object": "how many are flagged `short_object` (about as wide as long)",
     "length_method_skeleton": "how many have `length_method` = `skeleton`",
     "length_method_centre_curve": "how many have `length_method` = `centre_curve`",
+    "length_method_wavefront": "how many have `length_method` = `wavefront`",
+    "fragmented": f"how many have {FRAGMENTED_SHARE:.0%} or more of their voxels outside their largest piece (`fragmented`)",
     "length_no_skeleton": "how many have no skeleton (`length_status` = `no_skeleton`): every piece under "
                           f"{DUST_SIZE} voxels, so no length",
 }
@@ -500,6 +529,25 @@ def readme_changes_lines(excess: tuple[float, float, float] | None = None) -> li
         "",
         f"This is delivery format {DELIVERY_FORMAT_VERSION} (measurement method `morphology/{OLDEST_METHOD}`).",
         "",
+        "- **Lengths changed for some mitochondria. Do not mix `length_um` with earlier deliveries.** In wide or "
+        "flat mitochondria the ends of the measured line could turn back and count a stretch twice, the line could "
+        "cross a gap outside the mitochondrion, and a closed ring could be counted up to 1.6 times round. The line "
+        "now stays inside, runs once from end to end, and goes once round a ring (see *How length is measured*). "
+        "On one real tile (1,010 objects of 2,000 to 400,000 voxels clear of its edge) 67 changed by more than "
+        "2 %, 53 of them shorter; the median length did not change by more than 0.2 % and the total fell by 1.6 %. "
+        "`longest_path_um`, `end_to_end_um`, `tortuosity`, `branch_points`, `endpoints` and the mean, median and "
+        "minimum widths of the same objects changed with the line.",
+        "- **Only the largest connected piece is measured.** Lengths (raw ones too), widths, skeleton counts, surface "
+        "area, `surface_volume_um3` and `sphericity` used to include disconnected scraps. The new columns "
+        "`n_pieces`, `outside_largest_frac` and `fragmented`, before the raw lengths, say what is left out. "
+        "`volume_um3`, `frac_in_region`, boxes, centroids, contacts and `core` are of the whole object, as before.",
+        "- `length_method` can now be `wavefront`. A closed ring has no `end_to_end_um` and no `tortuosity`.",
+        "- For an object in one piece, `surface_area_um2`, `surface_volume_um3`, `sphericity`, `width_max_nm` and "
+        "`length_raw_um` did not change.",
+        "- New `summary.csv` metrics, at the end: `length_method_wavefront` and `fragmented`.",
+        "",
+        "In format 5:",
+        "",
         "- **`width_mean_nm`, `width_median_nm` and `width_min_nm` changed. Do not use their values from earlier "
         "deliveries.** They were wrong for short, round objects: only points near the surface were left after "
         "the tips were taken off, so a 300 nm sphere read a mean of about 140 nm. They are now measured along "
@@ -510,9 +558,9 @@ def readme_changes_lines(excess: tuple[float, float, float] | None = None) -> li
         "at 2.5 to 4 times and 3 % for longer ones. "
         "Anything computed from these three columns has to be computed again.",
         "- `width_max_nm`, lengths, paths, `tortuosity`, counts, surface area, sphericity, flags, `core`, boxes, "
-        "centroids and volumes did not change. No column was added, removed or moved.",
+        "centroids and volumes did not change in format 5. No column was added, removed or moved.",
         "",
-        "In format 4, the previous change:",
+        "In format 4:",
         "",
         f"- **Objects without a skeleton have `length_status` = `no_skeleton`.** A mitochondrion all of whose "
         f"pieces are under {DUST_SIZE} voxels gets no skeleton (see *Objects without a skeleton*). Format 3 "
@@ -673,9 +721,27 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
         "in which the mitochondrion is longest, and follows the cross-section centres both ways to the "
         "surface, round any bend. `length_um` and `longest_path_um` are the length of that "
         "curve, `end_to_end_um` the distance between its two tips and `tortuosity` their ratio. Every other "
-        "mitochondrion has `length_method` = `skeleton`. "
-        "`summary.csv` counts both methods. On short bent test shapes (1.5 to 4 widths long, bent by 30 to 120 "
+        "mitochondrion starts from its skeleton. `summary.csv` counts the methods. On short bent test shapes (1.5 to 4 widths long, bent by 30 to 120 "
         "degrees) both methods together read 2 % short on average, and 6 % short at a sharp 90 degree corner.",
+        "",
+        "**When another line is used (`wavefront`).** In a wide or flat body the ends of the skeleton line can "
+        "turn back into the part they came from. Such a mitochondrion is measured differently: every voxel gets its "
+        "distance, inside the mitochondrion, from its two farthest ends, and the line runs through the centres of the "
+        "voxels at equal places between them, so it only advances. It is used when",
+        "",
+        f"1. the skeleton line, without side branches, is more than {WAVEFRONT_TOLERANCE:.0%} longer than it, or as "
+        "much shorter and missing one of the two far ends;",
+        "2. the skeleton line leaves the mitochondrion and cannot be led round the gap inside it; or",
+        "3. the mitochondrion is a closed ring: the line goes once round (and along one tail, if there is one).",
+        "",
+        f"A `centre_curve` is replaced only when it leaves the mitochondrion or is more than {LONGEST_FACTOR:g} times the "
+        "longest shortest path inside it. In a branched mitochondrion an end that runs into another part is drawn "
+        "again within its own part. Real hooks and C shapes keep their length: on test hooks bent by 90 to 270 "
+        "degrees the average length changed by under 0.5 %. The least certain are broad bodies with side lobes, where "
+        "no single line is the length.",
+        "",
+        "**Several pieces.** Only the largest connected piece is measured; `n_pieces`, `outside_largest_frac` and "
+        "`fragmented` say what that leaves out.",
         "",
         "**Short objects.** A skeleton length means little for an object that is about as wide as it is long. "
         f"`short_object` is `true` when `length_um` is below {SHORT_OBJECT_ASPECT:g} times "
@@ -698,7 +764,7 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
         "",
         "## How width and shape are measured",
         "",
-        "These columns come from the same skeleton as the length, and from the object's voxels. They are empty "
+        "These columns come from the same line as the length, and from the voxels of the largest piece. They are empty "
         "for objects that were too large to skeletonise.",
         "",
         "- **Width** at a point is the diameter of the largest sphere centred there that fits inside the "
@@ -715,15 +781,14 @@ def readme_length_lines(crop_sentence: str, max_crop_voxels: int,
         "`width_max_nm`, the three move gradually toward it, so nothing jumps between short and long objects.",
         "  - *Flattened objects.* The largest sphere touches the two flat sides, so every width is the thin "
         "dimension, not the broad one.",
-        "  - *Several pieces* are measured one by one and pooled by body length (each counts for at least half its "
-        "own largest width). Every branch counts; its free end is a tip.",
+        "  - *Branches* all count; the free end of each is a tip. Only the largest connected piece is measured.",
         "  - *Data edge.* Where the object is cut off, the cut limits the sphere as a tip does, so the last stretch "
         "before it (about 0.6 widths) is left out too.",
         "  - *Accuracy.* On test objects of one known width of 200 nm or more, at 30 × 8 × 8 nm, the mean and "
         "median are within 1 % on average and 5 % at worst, the minimum within 10 %; at 150 nm (5 Z planes) within "
         "10 % at worst. A slab lying flat in XY can read up to one plane (30 nm) thick or thin. On pointed ends the "
         "minimum is uncertain by 30 % or more.",
-        "- **Branch points and endpoints** are counted on the skeleton. Short side spurs made by the "
+        "- **Branch points and endpoints** are counted on the line `length_um` is measured on. Short side spurs made by the "
         "skeletoniser on bumpy surfaces count too, so treat small counts on thick objects with care.",
         "- **Tortuosity** is the corrected length of the main path (`longest_path_um`, the longest path "
         "through the skeleton) divided by the straight-line distance between its two ends. Side branches are "

@@ -463,8 +463,9 @@ repeats are dropped).
 
 - **What it draws.** XY, XZ and YZ projections of the object's mask, assembled
   again from its tiles, with the raw skeleton in blue and the corrected line in
-  green. An orange casing marks the stretches `cap_ends` added or replaced (the
-  whole line for `centre_curve` objects); magenta dots are the two ends of the
+  green. An orange casing marks the stretches that are not on the smoothed
+  skeleton: the ends `cap_ends` carried, and the whole line for `centre_curve`
+  and `wavefront` objects and where it was led round a gap; magenta dots are the two ends of the
   longest path, open circles the other ends. The black bar is 200 nm.
 - **The line is the measured one.** It comes from `morphology.trace_length`,
   which `measure_morphology` takes its lengths from, with the run's TEASAR
@@ -474,7 +475,7 @@ repeats are dropped).
 - **What each card shows:** raw and corrected length, end-to-end distance,
   tortuosity, widths, branch points and `length_method` from
   `measurements.csv`; and, from the mask, the number of disconnected pieces
-  with their voxel counts (pieces of 100 voxels or fewer have no skeleton) and
+  with their voxel counts (only the largest has a line) and
   whether it has a through-hole. Through-holes are pieces + cavities - Euler
   number, with voxels that share a corner connected, as for the skeleton. One
   hole is a ring. Every hole counts, down to one voxel wide, so a rough mask can
@@ -531,12 +532,8 @@ is no skeleton (below the dust size; the delivery calls these `no_skeleton`).
     is the **thin** dimension, never the broad one.
   - *Branches:* every branch counts by its length. A free end is a tip, a branch
     point is not. A spur too short to leave its own tip adds nothing.
-  - *Several pieces:* each piece with a skeleton is measured by itself, with its
-    own `R`, and they are pooled by body length, each counting for at least its
-    `R`. Pieces under the dust size have no skeleton and do not count.
-  - *Rings:* a TEASAR skeleton is a tree, so it runs round a ring and stops
-    where it would close. The two stops are treated as tips, which leaves out a
-    short stretch of an even ring and changes nothing.
+  - *Several pieces:* only the largest is measured (since `morphology/9`).
+  - *Rings:* the line goes once round and has no tips, so every point of it counts.
   - *One or two voxels thick:* the distance between background voxel centres is
     one voxel more than the thickness, so one 30 nm plane reads 60 nm and two
     read 90 nm, as `width_max_nm` does.
@@ -594,7 +591,7 @@ is no skeleton (below the dust size; the delivery calls these `no_skeleton`).
 - **Centre curve** (`length_method`). An object too short for two end
   stretches is measured without its skeleton, which at that size is mostly a
   diagonal from one side to the other. `length_method` is `centre_curve` when
-  all of this holds, and `skeleton` otherwise:
+  all of this holds, and starts as `skeleton` otherwise:
   1. the skeleton is one connected, unbranched path with two ends;
   2. with `cut` the first vertex at least 2 radii of path from each end (the
      radius being the largest inscribed radius on the path from that end to
@@ -620,6 +617,49 @@ is no skeleton (below the dust size; the delivery calls these `no_skeleton`).
   Before `morphology/5` these objects were a straight chord and the end
   stretches straight lines, which read bent objects short (*Short curved
   objects* under [Known limits](#known-limits)).
+- **One piece (since `morphology/9`).** An object's largest connected piece
+  (voxels that share a face, edge or corner, as for the skeleton) is measured:
+  both lengths, widths, counts, end-to-end distance, tortuosity, surface area,
+  enclosed volume and sphericity. `volume_um3`, voxel counts, region fraction,
+  contacts, box, centroid and `core` are of the whole object. `n_pieces` counts
+  the pieces, `outside_largest_frac` is the share of voxels outside the largest,
+  and `fragmented` is `true` from 5 % (`FRAGMENTED_SHARE`): scraps do not reach
+  it, two objects under one ID usually do.
+- **When the skeleton's line is wrong** (`morphology.correct_line`, since
+  `morphology/9`). `_follow` centres on cross-sections of 1.35 radii. In a wide
+  or flat body such a cut never reaches the sides, so nothing pulls the line to
+  the middle, small turns add up, and the end curls back through the part it came
+  from. A limit on the turning angle would cut real hooks, so the line is compared
+  with another one.
+  - *Wavefront line* (`annotation/wavefront.py`). Every voxel gets its distance
+    inside the object (dijkstra3d, a dependency of kimimaro) from the two voxels
+    farthest apart, `a` and `b`. Voxels with equal `(d_a - d_b) / 2`, in shells a
+    third of a radius thick, are averaged, the centres joined and smoothed over
+    100 nm (more only while the line is too long), and the last radius at each end
+    replaced by a straight run to the surface. The line only advances, and a mirrored
+    object gives the mirrored line. Its weakness is a side lobe, which pulls the
+    centres toward it, so it reads long there.
+  - *Unbranched skeleton lines* are replaced by it when they are more than 5 %
+    longer, or 5 % shorter and more than 1.5 radii away from `a` or `b`. When it is
+    the longer one it must not exceed `R`, the shortest path inside the object from
+    `a` to `b`. A skeleton whose only branches are under 3 radii counts as unbranched
+    if its main path is too long.
+  - *Centre curves* are right on short objects and stay, unless they leave the
+    object or exceed 1.10 `R`.
+  - *Branched skeletons:* an end that runs into another part is drawn again within
+    its own (the voxels nearest to the skeleton stretch it replaces).
+  - *Outside the object.* No line may leave it by more than one X/Y voxel in all.
+    Points up to one Z voxel out are moved in; longer stretches go round the gap by
+    the shortest way inside, smoothed; otherwise the wavefront line is used, or
+    the end stops at the gap.
+  - *Closed rings* (`ring_line`) are measured once round, with one tail if there is
+    one: the shells between `a` and `b` come in two pieces over at least 30 % of the
+    object without a break. A pinhole does not make a ring. A ring without a tail has
+    no ends, so `end_to_end_um` and `tortuosity` are empty. A ring with two tails is
+    measured as a branched skeleton.
+
+  `length_method` is `wavefront` for replaced lines and rings. "Lines that turn
+  back", below, has the accuracy.
 - **`tortuosity`:** `longest_path_smoothed_um / end_to_end_um`. Side branches
   do not count, and the smoothed length is used because the raw one runs long
   on a straight object. Both use the end-capped skeleton, so a straight
@@ -792,6 +832,11 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
   formats should not be used. The columns look the same, so `stitch_deliver`
   refuses a `measure_run.json` that records an older `method_version`; rerun
   `stitch_measure`.
+- **One piece, and lines that turn back (delivery format 6).** `n_pieces`,
+  `outside_largest_frac` and `fragmented` come before the raw lengths, and
+  `length_method` can be `wavefront`; see *Morphology*. A `measurements.csv` from
+  `morphology/8` or earlier, or without `n_pieces`, is refused: rerun
+  `stitch_measure`.
 - **Objects without a skeleton (delivery format 4).** kimimaro drops every
   connected piece under `DUST_SIZE` (100) voxels, so an object made only of
   such pieces has no skeleton: `measurements.csv` gives it
@@ -821,7 +866,7 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
   auto-accepted pair, and the README reports how many agreed. The real 50/50
   check is recorded only through this option.
 - **README provenance:** the delivery format version
-  (`DELIVERY_FORMAT_VERSION`, 5; raised whenever a column or metric is added,
+  (`DELIVERY_FORMAT_VERSION`, 6; raised whenever a column or metric is added,
   removed, renamed, moved or changes meaning, with a *Changes from the
   previous delivery* section in the README), the code revision of the delivery
   run and of the phase 6 run (`+modified` when the checkout had uncommitted changes), the
@@ -1604,7 +1649,7 @@ ranked_by,rank,object_id,member_count,tiles,length_um,volume_um3,bbox_z0,bbox_z1
 `delivery/mitochondria.csv` — from `stitch_deliver`, by `mito_id`:
 
 ```text
-mito_id,volume_um3,length_um,volume_in_region_um3,frac_in_region,n_tiles,tiles,cut_off_at_data_edge,crosses_region_boundary,touches_unproofread_tile,length_status,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,core,not_core_reasons,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,short_object,length_method,surface_volume_um3,length_raw_um,longest_path_raw_um
+mito_id,volume_um3,length_um,volume_in_region_um3,frac_in_region,n_tiles,tiles,cut_off_at_data_edge,crosses_region_boundary,touches_unproofread_tile,length_status,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,core,not_core_reasons,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,short_object,length_method,surface_volume_um3,n_pieces,outside_largest_frac,fragmented,length_raw_um,longest_path_raw_um
 ```
 
 The first 22 columns keep the names and order of
@@ -1619,7 +1664,8 @@ length_measured, length_skipped_too_large, cut_off_at_data_edge,
 crosses_region_boundary, touches_unproofread_tile, unresolved_contacts,
 volume_um3_{median,p90,max}, length_um_{median,p90,max} (corrected length),
 length_raw_um_{median,p90,max}, short_object, length_method_skeleton,
-length_method_centre_curve, length_no_skeleton` (counts). The length
+length_method_centre_curve, length_no_skeleton, length_method_wavefront,
+fragmented` (counts). The length
 statistics are over `measured` rows only. Statistics are empty when there are no
 values. New metrics are added at the end only.
 
@@ -1641,6 +1687,9 @@ in it.
 - `backend/annotation/morphology.py` — width, branch points, endpoints,
   tortuosity, surface area and sphericity of one mask; used by phase 6 and
   `measure_volume`.
+- `backend/annotation/wavefront.py` — distances inside a mask, the wavefront
+  line and closed rings, used by `morphology.correct_line`;
+  `test_length_ends.py` holds the shapes under "Lines that turn back".
 - `backend/annotation/stitching_validate.py` — phase 7a: consistency checks,
   repeated-tile classification (face contacts in Z blocks), largest objects.
 - `backend/annotation/stitching_deliver.py` — phase 7b: exclusions, decision
@@ -1914,8 +1963,58 @@ centreline crosses at a slant. Every other column is
 bit-identical on all 1,030, and on 467 generated objects (114 cut at a data
 edge). Measuring takes about 1.2 to 1.5 times the CPU time of `morphology/7`.
 
+## Lines that turn back
+
+Synthetic shapes on (30, 8, 8) nm voxels (`test_length_ends.py`), each in four
+directions and each direction also mirrored in Z, Y and X (16 masks per shape).
+Error of the corrected length against the known one, and the longest of the four
+mirror images over the shortest (worst direction):
+
+| Shape | True length (nm) | Error before: mean, worst | Error since `morphology/9`: mean, worst | Mirror ratio before, since |
+|---|---|---|---|---|
+| Wide flat disc | 800 | +9.7 %, +19.9 % | -0.9 %, -1.4 % | 1.10, 1.02 |
+| Flat oval | 900 | +13.8 %, +45.0 % | -0.8 %, -8.8 % | 1.02, 1.04 |
+| Thick blob | 500 | -0.8 %, -1.8 % | -0.8 %, -1.8 % | 1.00, 1.00 |
+| Capsule | 960 | -0.1 %, -1.3 % | -0.1 %, -1.3 % | 1.01, 1.01 |
+| Hook, 40 nm gap | 1577 | -4.2 %, -4.9 % | -4.2 %, -4.9 % | 1.00, 1.00 |
+| C shape | 1197 | -2.3 %, -3.1 % | -2.3 %, -3.1 % | 1.00, 1.00 |
+| Closed ring | 1885 | +0.6 %, +3.1 % | -1.4 %, -2.3 % | 1.04, 1.00 |
+| Ring with a tail | 2565 | -24.0 %, -25.7 % | -0.5 %, -0.8 % | 1.01, 1.00 |
+| Y shape | 2640 | +0.1 %, +0.2 % | +0.0 %, +0.1 % | 1.00, 1.00 |
+| Blob with three knobs | 1040 | +3.5 %, +7.5 % | +4.6 %, +11.6 % | 1.02, 1.11 |
+
+On 288 other solids turned at random (capsules 1.3 to 7 times as long as wide,
+discs, ovals, hooks of 90, 180 and 270 degrees, hooks with a 25-45 nm gap; a seed
+not used to choose the parameters) the mean error of discs went from +3.2 to
+-0.1 %, of ovals from +1.6 to -0.1 % (worst +63 to -12 %), of 90 degree hooks from
++0.3 to 0.0 %; the lines of the other families did not change.
+
+On one real tile (1,010 objects of 2,000 to 400,000 voxels clear of its faces) 116
+lengths changed, 67 by more than 2 % (53 shorter, 14 longer). The median length went
+from 497.5 to 497.8 nm, the total from 850.3 to 836.3 µm. More than 8 nm of line lay
+outside 59 objects and lies outside 2 (18 and 15 nm, on branched lines of 9.3 and
+6.2 µm). For the 1,004 objects in one piece, surface area, sphericity, largest
+width and raw length are identical, and every value is where the line did not change.
+
 ## Known limits
 
+- **Mirror images.** TEASAR's skeleton depends on the order of the voxels, so an
+  object and its mirror image can read different lengths. On the real tile, of the
+  objects that are never branched 17 differ by more than 5 % and 8 by more than 10 %
+  (31 and 19 before; the worst, 1.53, are bodies with a nub that the centre curve
+  misses in one orientation and the skeleton follows in the other). Five branched
+  ones differ by more than 5 % (up to 17 %), because the skeleton itself has other
+  branches.
+- **Broad bodies with lobes** have no single right length. The wavefront line can be
+  pulled toward a lobe, and up to 12 % off on the test shape with three knobs.
+- **`width_min_nm` near a groove.** A wavefront line can pass close to the surface
+  where a cross-section is crescent-shaped, and the minimum reads low there: on the
+  real tile it fell by more than 20 % on 17 objects. Mean and median are robust.
+- **A nub or ragged end slice** can still pull `width_mean_nm` down, as in
+  `morphology/8` (two objects read 225 and 209 nm with inscribed spheres of 333 and
+  334 nm).
+- **Missed side branches.** A side arm shorter than about const (500 nm) plus one
+  radius is not found; see `--compare-teasar-const`.
 - A Y or X face plane of a TIFF tile touches every Z page. With a memmap only
   one row per page is copied into memory, but the disk still reads each page;
   compressed TIFFs decode each page once. HDF5 reads only the chunks that
@@ -1942,34 +2041,28 @@ edge). Measuring takes about 1.2 to 1.5 times the CPU time of `morphology/7`.
   `--max-crop-voxels` on smaller machines.
 - **Single-object skeletons.** Objects are skeletonised one at a time, single
   threaded (the per-volume code's `num_thread=1`).
-- **Rings and hooks.** Closed rings are measured wrongly, and almost-closed
-  ones can be. `scripts/analysis/length_ring_benchmark.py` builds round tubes
-  150, 200 and 300 nm wide at (30, 8, 8) nm, with centreline diameters of 400,
-  600 and 800 nm, in the XY and XZ planes, tilted 45 degrees and oblique (36
+- **Rings and hooks.** `scripts/analysis/length_ring_benchmark.py` builds round
+  tubes 150, 200 and 300 nm wide at (30, 8, 8) nm, with centreline diameters of
+  400, 600 and 800 nm, in the XY and XZ planes, tilted 45 degrees and oblique (36
   objects per shape). The true length is tip to tip along the centreline; for a
   closed ring it is the full centreline circumference.
 
-  | Shape | Raw / true, median (range) | Corrected / true, median (range) | Corrected > raw |
+  | Shape | Raw / true, median (range) | Corrected / true, `morphology/8` | Corrected / true, `morphology/9` |
   |---|---|---|---|
-  | Straight tube | 1.27 (1.09-1.33) | 1.00 (1.00-1.00) | 0 |
-  | Closed ring | 0.80 (0.62-1.11) | 1.19 (0.91-1.63) | 36 |
-  | Almost closed, 40 nm gap | 1.17 (1.04-1.30) | 0.98 (0.95-1.11) | 1 |
-  | Almost closed, 100 nm gap | 1.16 (1.06-1.27) | 0.98 (0.95-0.99) | 0 |
-  | C, 240 degrees | 1.17 (1.00-1.27) | 0.98 (0.96-1.00) | 0 |
-  | U | 1.19 (1.09-1.30) | 0.98 (0.97-1.00) | 0 |
-  | Hook | 1.17 (1.08-1.31) | 0.99 (0.98-1.00) | 0 |
+  | Straight tube | 1.27 (1.09-1.33) | 1.00 (1.00-1.00) | 1.00 (1.00-1.00) |
+  | Closed ring | 0.80 (0.62-1.11) | 1.19 (0.91-1.63) | 0.97 (0.69-1.00) |
+  | Almost closed, 40 nm gap | 1.17 (1.04-1.30) | 0.98 (0.95-1.11) | 0.98 (0.89-1.01) |
+  | Almost closed, 100 nm gap | 1.16 (1.06-1.27) | 0.98 (0.95-0.99) | 0.98 (0.95-0.99) |
+  | C, 240 degrees | 1.17 (1.00-1.27) | 0.98 (0.96-1.00) | 0.98 (0.90-1.00) |
+  | U | 1.19 (1.09-1.30) | 0.98 (0.97-1.00) | 0.98 (0.97-1.00) |
+  | Hook | 1.17 (1.08-1.31) | 0.99 (0.98-1.00) | 0.99 (0.98-1.00) |
 
-  - *Closed ring.* A skeleton is a tree, so it cannot close the loop: the raw
-    one covers a median 53 % of the circumference. A ring has no tip either, so
-    `cap_ends` follows both ends on round it until its length limit. On 20 of
-    36 rings more than 50 nm of the centreline is covered twice (5 before the
-    end caps), and on 23 the main path enters voxels
-    twice.
-  - *Almost closed.* `_surface_along` takes the last exit of the ray within
-    reach, so with a 40 nm gap the ray can cross the gap and end in the other
-    tip (more than 10 nm of line outside the object on 13 of 36; none at 100
-    nm).
-  - Nothing is changed for this yet. `stitch_length_review` shows it per object.
+  - No line covers more than 50 nm of the centreline twice (20 of 36 closed rings
+    did) or has more than 10 nm outside the object (19 objects did).
+  - *What still reads short:* a 300 nm tube bent on a 400 nm circle, a body 700 nm
+    across with a 100 nm hole. Closed, it is measured across, not round (0.69-0.76);
+    open, the wavefront line cuts the bend (0.89-0.91 on 5 of the 8 open ones, which
+    were 0.96-0.98). Thinner or wider rings read 0.89-1.00.
 - **Phase 7 reads.** `stitch_validate` reads only the union of the boxes of
   each repeated-tile object's labels in that tile; `stitch_deliver` reads no
   tile. Over-limit objects in phase 6 cost one extra read of their window

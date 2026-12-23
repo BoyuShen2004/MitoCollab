@@ -30,7 +30,8 @@ The measurement boundary converts µm to nm exactly once. Voxel spacing comes fr
 registered values or supported source-file
 metadata in **Z, Y, X** order; missing, nonpositive or nonfinite spacing blocks
 a run. The method excludes connected components smaller than 100 voxels from the
-skeleton, but counts them in volume. Labels sharing an ID are measured together.
+skeleton, but counts them in volume. Volume counts every piece of a label; lengths, widths and surface are of its
+largest connected piece.
 
 ## Length: corrected and raw
 
@@ -47,7 +48,8 @@ share one definition, documented under "Morphology" in [stitching](stitching.md)
   rather than at it. The corrected length smooths each branch along its path,
   carries each end to the object's tip along its local axis (not at the volume
   edge, where the object is cut off), and measures short unbranched objects
-  along their centre curve.
+  along their centre curve. Since `morphology/9` the line also stays inside the
+  object, does not turn back on itself, and goes once round a closed ring.
 - **`length_raw_um`** is the raw cable length: the sum of the skeleton's edge
   lengths, unchanged. It is kept for comparison with earlier results. On the
   lab's (30, 8, 8) nm data it reads about a third (around 34 %) longer than
@@ -56,8 +58,16 @@ share one definition, documented under "Morphology" in [stitching](stitching.md)
 - **`skeleton_length_um`** is the same raw value under the name results have
   always used, so existing readers keep working. It is 0 for an object without a
   skeleton, as before; every new field is `null` there instead.
-- **`length_method`** is `skeleton` or `centre_curve` (how `length_um` was
-  measured) and **`short_object`** is true when the object's corrected length is
+- **One piece.** Since `morphology/9`, lengths (raw ones and `skeleton_length_um`
+  too), widths, counts, surface area and sphericity are of the label's largest
+  connected piece. `voxel_count`, `volume_um3` and `touches_edge` are of the whole
+  label and did not change. `n_pieces` counts the pieces, `outside_largest_frac` is
+  the share of voxels outside the largest, and `fragmented` is true from 5 %: look
+  at such a label before using its length. Rows are stored as JSON, so there is no
+  migration; results that say `morphology/8` or lower are not rewritten, lack these
+  fields and need a new run.
+- **`length_method`** is `skeleton`, `centre_curve` or `wavefront` (how `length_um`
+  was measured) and **`short_object`** is true when the object's corrected length is
   under 1.5 times its largest width, so its length is closer to a diameter.
 - **Morphology:** `width_mean_nm`, `width_median_nm`, `width_min_nm`,
   `width_max_nm`, `branch_points`, `endpoints`, `longest_path_um` (corrected) and
@@ -84,9 +94,8 @@ column as the raw cable length, and the browser export puts that value in
 `length_raw_um` with the corrected and morphology columns empty.
 
 `touches_edge` is true when a label's tight bounding box reaches any face of the
-volume, which means at least one of its voxels lies on the boundary. Because
-components sharing an ID are measured together, one boundary component flags the
-whole ID. Such objects are probably cut off by the volume edge, so their volume
+volume, which means at least one of its voxels lies on the boundary. One
+boundary component flags the whole ID. Such objects are probably cut off by the volume edge, so their volume
 and lengths describe only the visible part. The flag marks rows; it never
 removes them or changes their values.
 

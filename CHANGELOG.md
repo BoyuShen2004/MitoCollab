@@ -65,6 +65,21 @@ follows semantic versioning for tagged releases.
   `stitch_deliver` refuses measurements made with an older method version.
   `width_max_nm`, lengths and every other column are unchanged. See "Width
   accuracy" in `docs/engineering/stitching.md`.
+- Fix corrected lengths that counted a stretch twice, left the object or included
+  scraps (method version `morphology/9`, delivery format 6). In wide or flat
+  objects the measured line could turn back at its ends; it now runs once from end
+  to end, stays inside, and goes once round a closed ring (`length_method`
+  `wavefront` where another line replaced the skeleton's). Lengths, widths, counts,
+  surface area and sphericity are of the largest connected piece only; the new
+  columns `n_pieces`, `outside_largest_frac` and `fragmented` (5 % or more outside
+  it) say what that leaves out. On one real tile of 1,010 objects 67 lengths
+  changed by more than 2 % and the total fell by 1.6 %. Volumes, voxel counts,
+  region fractions, contacts, positions and `core` are unchanged, and so are surface
+  area, sphericity and `width_max_nm` of every object in one piece. The website's
+  Measurements use the same function and change the same way. **Do not mix lengths
+  from earlier results or deliveries with new ones;** run `stitch_measure` (or the
+  web measurement) again. `stitch_deliver` refuses older measurements. See "Lines
+  that turn back" in `docs/engineering/stitching.md`.
 
 ## 1.2.0 - 2026-12-15
 

@@ -56,6 +56,11 @@ class MitoMeasurement:
       nm, lengths in um, surface area in um^2. ``surface_area_um2`` and
       ``sphericity`` come from the mask, so an object below the dust size has
       them even though it has no skeleton.
+    - ``voxel_count``, ``volume_um3`` and ``touches_edge`` are of the whole label.
+      Everything from the skeleton and the surface (all lengths, ``skeleton_length_um``
+      included) is of its largest connected piece. ``n_pieces`` counts the pieces,
+      ``outside_largest_frac`` is the share of voxels outside the largest, and
+      ``fragmented`` is true when that share is 5 % or more.
     """
     label_id: int
     voxel_count: int
@@ -79,6 +84,9 @@ class MitoMeasurement:
     tortuosity: float | None = None
     surface_area_um2: float | None = None
     sphericity: float | None = None
+    n_pieces: int | None = None
+    outside_largest_frac: float | None = None
+    fragmented: bool | None = None
 
 
 # CSV columns of a ``MitoMeasurement`` (``measure_mito`` and the browser export), in the order of
@@ -87,7 +95,8 @@ class MitoMeasurement:
 CSV_FIELDS = ("label_id", "voxel_count", "volume_um3", "length_um", "touches_edge", "skipped_reason",
               "width_mean_nm", "width_median_nm", "width_min_nm", "width_max_nm", "branch_points", "endpoints",
               "longest_path_um", "end_to_end_um", "tortuosity", "surface_area_um2", "sphericity",
-              "short_object", "length_method", "length_raw_um", "longest_path_raw_um")
+              "short_object", "length_method", "n_pieces", "outside_largest_frac", "fragmented",
+              "length_raw_um", "longest_path_raw_um")
 
 
 def _scaled(value, scale):
@@ -116,6 +125,8 @@ def morphology_fields(morphology) -> dict:
         "tortuosity": morphology.tortuosity,
         "surface_area_um2": _scaled(morphology.surface_area_nm2, 1e6),
         "sphericity": morphology.sphericity,
+        "n_pieces": morphology.pieces, "outside_largest_frac": morphology.outside_largest_frac,
+        "fragmented": morphology.fragmented,
     }
 
 

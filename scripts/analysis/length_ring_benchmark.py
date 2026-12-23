@@ -146,9 +146,10 @@ def measure(case):
         true += float(np.linalg.norm(curve[0] - curve[-1])) if closed else width
         trace = trace_length(mask, VOXEL)
         edges = unique_edges(trace.edges)
-        raw, corrected = trace.length_nm, cable_nm(trace.final, trace.edges)
+        final_edges = trace.final_edges
+        raw, corrected = trace.length_nm, cable_nm(trace.final, final_edges)
         degree = np.bincount(edges.ravel())
-        covered, twice, outside = coverage(trace.final, edges, curve, closed, mask)
+        covered, twice, outside = coverage(trace.final, final_edges, curve, closed, mask)
         _, twice_before, _ = coverage(trace.smoothed, edges, curve, closed, mask)
         covered_raw, _, _ = coverage(trace.vertices, edges, curve, closed, mask)
         centreline = true if closed else true - width
@@ -157,7 +158,7 @@ def measure(case):
             "true_nm": true, "raw_nm": raw, "corrected_nm": corrected, "raw_ratio": raw / true,
             "corrected_ratio": corrected / true, "smoothed_ratio": cable_nm(trace.smoothed, trace.edges) / true,
             "end_to_end_nm": float(np.linalg.norm(trace.final[trace.main[0]] - trace.final[trace.main[-1]])),
-            "method": "centre_curve" if trace.centre_curve else "skeleton",
+            "method": trace.method,
             "branch_points": int((degree >= 3).sum()), "holes": mask_topology(mask).holes,
             "raw_covered": covered_raw / centreline, "covered": covered / centreline, "twice_nm": twice,
             "twice_before_caps_nm": twice_before, "outside_nm": outside,
@@ -169,7 +170,7 @@ def measure(case):
 def summary(rows):
     print("| Shape | n | Raw / true, median (min-max) | Corrected / true, median (min-max) | Corrected > raw | "
           "Centreline covered: raw, corrected (median) | > 50 nm covered twice (before caps) | "
-          "> 10 nm of line outside | Voxels entered twice | centre_curve |")
+          "> 10 nm of line outside | Voxels entered twice | centre_curve, wavefront |")
     print("|---|---|---|---|---|---|---|---|---|---|")
     for name in dict.fromkeys(r["shape"] for r in rows):
         group = [r for r in rows if r["shape"] == name]
@@ -181,7 +182,7 @@ def summary(rows):
               f"| {np.median([r['raw_covered'] for r in group]):.0%}, {np.median([r['covered'] for r in group]):.0%} "
               f"| {count(lambda r: r['twice_nm'] > 50)} ({count(lambda r: r['twice_before_caps_nm'] > 50)}) "
               f"| {count(lambda r: r['outside_nm'] > 10)} | {count(lambda r: r['repeated_voxels'] > 0)} "
-              f"| {count(lambda r: r['method'] == 'centre_curve')} |")
+              f"| {count(lambda r: r['method'] == 'centre_curve')}, {count(lambda r: r['method'] == 'wavefront')} |")
 
 
 if __name__ == "__main__":
