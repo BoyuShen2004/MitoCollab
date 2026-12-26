@@ -413,12 +413,18 @@ def volume_column_docs(voxel, name: str, *, has_region: bool) -> dict[str, str]:
         "crosses_region_boundary": ("`true` when it lies partly inside and partly outside the region." if has_region
                                     else "Always `false`: no region mask was given."),
         "touches_unproofread_tile": "Always `false` (see *Constant columns*).",
+        "stops_at_tile_border": "Always empty: a single volume has no tile borders, so nothing was checked (see "
+                                "*Constant columns*).",
+        "too_small": "Always `false` (see *Constant columns*).",
+        "length_note": "Always empty (see *Constant columns*).",
+        "length_note_reason": "Always empty (see *Constant columns*).",
         "core": "`true` when the measurement can be trusted as complete: not cut off at the data edge"
                 + (" and not crossing the region boundary." if has_region else ".")
                 + " Use core objects for statistics that need whole mitochondria.",
         "not_core_reasons": "Why `core` is `false`, separated by `;`: `cut_off_at_data_edge`"
                             + (", `crosses_region_boundary`" if has_region else "")
-                            + ". (`touches_unproofread_tile` and `unresolved_contacts` never occur here; see "
+                            + ". (`touches_unproofread_tile`, `unresolved_contacts`, `stops_at_tile_border` and "
+                            "`too_small` never occur here; see "
                             "*Constant columns*.) Empty for core objects.",
     })
     return docs
@@ -510,6 +516,10 @@ def build_volume_readme(ctx: dict) -> str:
         "- Unresolved seam contacts are 0 (the `unresolved_contacts` metric in `summary.csv`): seams were "
         "proofread upstream, and this command makes no seam decisions. So `core` depends only on "
         "`cut_off_at_data_edge` and `crosses_region_boundary`.",
+        "- `stops_at_tile_border` is empty, not `false`, and so is its metric in `summary.csv`: a single volume "
+        "has no tile borders to check, and `false` would say they were checked.",
+        "- `too_small` is `false` and `length_note` and `length_note_reason` are empty: this command takes no "
+        "minimum size and no length notes. So `length_noted` is 0 and `length_used` equals `length_measured`.",
         "",
         "## Known limits",
         "",
@@ -654,8 +664,8 @@ def run_measure_volume(labels, work, voxel_size_zyx, *, region=None, region_only
         rows.append(row)
         flags.append(f)
     core = [i for i, r in enumerate(rows) if r["core"] == "true"]
-    s_all = summarise(rows, flags)
-    s_core = summarise([rows[i] for i in core], [flags[i] for i in core])
+    s_all = summarise(rows, flags, borders_checked=False)      # one volume has no tile borders
+    s_core = summarise([rows[i] for i in core], [flags[i] for i in core], borders_checked=False)
     summary = [{"metric": m, "all": s_all[m], "core": s_core[m]} for m in SUMMARY_METRICS]
     voxel_nm3 = voxel[0] * voxel[1] * voxel[2]
     excluded_rows = [{"mito_id": lid, "excluded_global_ids": lid, "n_tiles": 1, "tiles": name,

@@ -307,6 +307,15 @@ class MeasureVolumeTests(SimpleTestCase):
             with self.subTest(text=text):
                 self.assertIn(text, readme)
         self.assertEqual({r["tiles"] for r in self.rows()}, {"p7"})
+        # Empty, not false or 0: a single volume has no tile borders to check.
+        self.assertIn("- `stops_at_tile_border` is empty, not `false`, and so is its metric in `summary.csv`: a "
+                      "single volume has no tile borders to check", readme)
+        summary = {r["metric"]: (r["all"], r["core"]) for r in self.rows("summary.csv")}
+        self.assertEqual(summary["stops_at_tile_border"], ("", ""))
+        self.assertEqual((summary["too_small"], summary["length_noted"]), (("0", "0"), ("0", "0")))
+        self.assertEqual(summary["length_used"], summary["length_measured"])
+        self.assertEqual({(r["stops_at_tile_border"], r["too_small"], r["length_note"], r["length_note_reason"])
+                          for r in self.rows()}, {("", "false", "", "")})
 
     # --- refusals -----------------------------------------------------------------
 

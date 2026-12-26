@@ -113,6 +113,7 @@ boundary.
 | 4 | Human yes/no proofreading | done | `review/` (offline HTML page) → `decisions.csv`; `image_pairing.csv`; optional `decisions_auto.csv`, `auto_sample_*.csv` |
 | 5 | Union-find global object IDs | done | `objects.csv`, `objects_summary.csv`, `decisions_resolved.csv` |
 | 6 | Measure stitched objects | done | `measurements.csv`, `unresolved_candidates.csv`, `label_boxes.csv`, `measure_run.json` |
+| 6b | Objects that stop at a tile border | done | `border_stops.csv`, `border_stops_run.json` |
 | 7 | Validation and delivery | done | `validate_repeated_tile.csv`, `validate_largest.csv`; `delivery/` (`mitochondria.csv`, `summary.csv`, `excluded.csv`, `README.md`) |
 
 ### 1. Inventory
@@ -440,7 +441,8 @@ volume.
   later run without the option leaves an earlier comparison file in place but
   no longer names it.
 - **Reviewing the difference:** `stitch_const_review --work W [--out DIR]
-  [--overwrite]` takes the core objects (no `not_core_reasons`, and not
+  [--overwrite]` takes the core objects (none of the not-core reasons that
+  `measurements.csv` gives, so without phase 6b's or `--min-voxels`; and not
   skipped for `crop_limit`) whose branch points or skeleton ends differ in the
   two files, assembles each one's mask again from its tiles (refusing if a
   tile changed since `stitch_ids` or the voxel count no longer matches),
@@ -749,6 +751,39 @@ so importing it into a page decides nothing.
 seconds) and per multi-tile object (members, tiles, crop size, length,
 seconds). Then come totals.
 
+### 6b. Objects that stop at a tile border
+
+Some objects end exactly on the face two tiles share, with nothing joined on
+the other side; most often the neighbouring tile has no label there. Their
+volume, area and length are of a cut piece, and nothing in `measurements.csv`
+says so: the face has a neighbour, so it is no volume edge, and without a label
+across it there is no candidate to leave unresolved.
+
+`stitch_border_stops --work W` lists them. Run it after `stitch_measure`;
+`stitch_deliver` needs it. It measures nothing and changes no other file.
+
+- **Objects:** every object in `measurements.csv`.
+- **Rule:** for each seam and each of its two sides, take each label of such an
+  object with at least one voxel on the shared face. Those voxels are its
+  footprint. The label is a stop when no voxel of the other tile's facing plane
+  inside the footprint belongs to the same object. Objects are compared (through
+  `objects.csv`), never label IDs, which restart in every tile.
+- **No minimum size:** one voxel on the face counts.
+- **Labels are judged one by one.** An object joined across a seam through one
+  label still stops there if another of its labels faces nothing of it. The same
+  holds for the two seams of a face that borders two tiles: each covers only its
+  own rectangle, so an object that crosses the edge between two neighbours can be
+  joined into one and stop at the other.
+- **Against `unresolved_contacts`:** a pair answered `no`, unsure or left
+  undecided also makes both labels stops, unless they are joined another way.
+  `other_label_voxels` tells these from the ones that face no label (0).
+- **Reads** only the two facing planes of each seam, and refuses a tile that
+  changed since `stitch_ids`.
+
+The command prints the number of stops, of objects, and of objects that would
+otherwise be core: those that reach into the region (when there is region data)
+and have no other not-core reason in `measurements.csv`.
+
 ### 7. Validation and delivery
 
 Both commands read only the work directory (and, for `stitch_validate`, small
@@ -814,7 +849,30 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
   unproofread tile and has no unresolved contacts. `not_core_reasons` lists
   the failing ones, in that order: `cut_off_at_data_edge`,
   `crosses_region_boundary`, `touches_unproofread_tile`,
-  `unresolved_contacts`.
+  `unresolved_contacts`, `stops_at_tile_border`, `too_small` (the last two are
+  described next).
+- **Tile borders (delivery format 7).** Objects in `border_stops.csv` (phase
+  6b) get `stops_at_tile_border` `true` and are not core. The run is refused
+  when `border_stops.csv` or `border_stops_run.json` is missing, or when
+  `measurements.csv`, `objects.csv` or `tile_ids.csv` no longer has the SHA-256
+  recorded there: run `stitch_border_stops` again.
+- **Minimum size (delivery format 7).** `--min-voxels N` (default 0: off) marks
+  objects with `voxel_count < N` `too_small` and not core. They stay in the
+  file.
+- **Doubtful lengths (delivery format 7).** `--length-notes FILE` takes a CSV
+  with columns `mito_id,length_um,length_note,reason`. `length_note` is
+  `too_short`, `too_long` or `uncertain`; `length_um` is the length the reviewer
+  saw. The note is refused when that differs from the object's
+  `length_smoothed_um` by more than 1e-6 relative, so a note never outlives the
+  length it was about. Unknown or repeated IDs, unknown notes, missing columns,
+  rows with too many cells and objects without a measured length are refused
+  too, all listed at once. The delivery gets `length_note` and
+  `length_note_reason`. A note changes neither `core`, the volume nor
+  `length_status`, but the object is left out of every `length_um_*` and
+  `length_raw_um_*` statistic: `length_measured` still counts it,
+  `length_noted` counts the noted ones and `length_used` the rest. A note on an
+  object the delivery does not list (excluded, or outside the region) is
+  accepted, and the command says so.
 - **Lengths (delivery format 2).** `length_um` is `measurements.csv`'s
   `length_smoothed_um` (smoothed, end-capped; see *Morphology*) and
   `longest_path_um` its `longest_path_smoothed_um`. The raw
@@ -853,8 +911,9 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
   phase 6.
 - **`summary.csv`:** counts for all and core objects, and the median, 90th
   percentile (numpy, linear interpolation) and maximum of volume, of measured
-  `length_um` and of measured `length_raw_um` (`measured` rows only, so
-  `no_skeleton` and `skipped_too_large` objects are not in them).
+  `length_um` and of measured `length_raw_um` (`measured` rows without a
+  `length_note` only, so `no_skeleton` and `skipped_too_large` objects are not
+  in them).
 - **Seam decisions in the README.** Counts come from
   `decisions_resolved.csv` (also restricted to `in_region` candidates when
   known). The auto rule and its count come from `decisions_auto.csv` in the
@@ -866,7 +925,7 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
   auto-accepted pair, and the README reports how many agreed. The real 50/50
   check is recorded only through this option.
 - **README provenance:** the delivery format version
-  (`DELIVERY_FORMAT_VERSION`, 6; raised whenever a column or metric is added,
+  (`DELIVERY_FORMAT_VERSION`, 7; raised whenever a column or metric is added,
   removed, renamed, moved or changes meaning, with a *Changes from the
   previous delivery* section in the README), the code revision of the delivery
   run and of the phase 6 run (`+modified` when the checkout had uncommitted changes), the
@@ -1068,7 +1127,11 @@ of [7b](#7b-stitch_deliver), and `core` follows the same rule.
   as a whole. There are no tiles with a recorded proofread status, and this
   command makes no seam decisions, so nothing can be unresolved. `core`
   therefore reduces to "not cut off and not crossing the region boundary".
-  The columns are kept so that the files line up with p10.
+  The columns are kept so that the files line up with p10. For the same
+  reason there are `too_small`, always `false` here, and `length_note` and
+  `length_note_reason`, always empty. `stops_at_tile_border` is empty too, and so
+  is its `summary.csv` metric (not `false` or 0): one volume has no tile borders,
+  so nothing was checked.
 - `--exclude-label-ids FILE` takes label IDs, in the same file format as
   `--exclude-global-ids` (an optional `label_id` header). Its syntax is
   checked before pass 1, and unknown IDs after it. Each excluded label goes
@@ -1373,6 +1436,7 @@ python manage.py stitch_review --work /scratch/stitch_p10 --images /data/nag_p10
 python manage.py stitch_objects --work /scratch/stitch_p10 --decisions decisions_auto.csv \
     --decisions decisions_region.csv
 python manage.py stitch_measure --work /scratch/stitch_p10 --voxel-size-zyx 30 8 8 --region-only
+python manage.py stitch_border_stops --work /scratch/stitch_p10
 python manage.py stitch_validate --work /scratch/stitch_p10
 python manage.py stitch_deliver --work /scratch/stitch_p10 --exclude-global-ids not_mito.txt \
     --spot-check /scratch/stitch_p10/decisions_auto_sample_50_seed1.csv
@@ -1390,7 +1454,8 @@ directory) and `--decisions FILE` (repeatable), plus `--auto-decisions FILE`
 `stitch_validate` takes `--top N` (default 20). `stitch_deliver` takes
 `--exclude-global-ids FILE`, `--out DIR` (default `<work>/delivery`),
 `--overwrite`, `--auto-decisions FILE` (default `<work>/decisions_auto.csv`
-if present) and `--spot-check FILE` (repeatable).
+if present), `--spot-check FILE` (repeatable), `--min-voxels N` (default 0:
+off) and `--length-notes FILE`. `stitch_border_stops` takes only `--work`.
 
 Do not pass `--require-complete` to `stitch_objects` in a region-only run:
 candidates outside the region are expected to stay undecided.
@@ -1598,6 +1663,22 @@ global_id,tile,local_id,z0,z1,y0,y1,x0,x1
 `--compare-teasar-const`), `command`. A run made before `teasar_const_nm`
 existed used 500.
 
+`border_stops.csv` — from `stitch_border_stops`, one row per stop, by seam,
+then tile A before tile B, then label; only the header when there are none:
+
+```text
+object_id,seam,axis,position,tile,label,other_tile,face_voxels,other_label_voxels
+```
+
+`tile` and `label` are the side that stops, `other_tile` the one across the
+seam. `face_voxels` is the size of the footprint, `other_label_voxels` how many
+of its voxels have any label across them.
+
+`border_stops_run.json` — from `stitch_border_stops`: `finished_at` (UTC),
+`code_revision`, `counts` (`seams`, `measured_objects`, `stops`, `objects`,
+`otherwise_core_objects`) and `sha256` of `measurements.csv`, `objects.csv` and
+`tile_ids.csv`.
+
 `decisions_carried.csv` — from `stitch_carry_decisions`, `decisions.csv`
 format, in the new `candidates.csv` order.
 
@@ -1649,7 +1730,7 @@ ranked_by,rank,object_id,member_count,tiles,length_um,volume_um3,bbox_z0,bbox_z1
 `delivery/mitochondria.csv` — from `stitch_deliver`, by `mito_id`:
 
 ```text
-mito_id,volume_um3,length_um,volume_in_region_um3,frac_in_region,n_tiles,tiles,cut_off_at_data_edge,crosses_region_boundary,touches_unproofread_tile,length_status,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,core,not_core_reasons,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,short_object,length_method,surface_volume_um3,n_pieces,outside_largest_frac,fragmented,length_raw_um,longest_path_raw_um
+mito_id,volume_um3,length_um,volume_in_region_um3,frac_in_region,n_tiles,tiles,cut_off_at_data_edge,crosses_region_boundary,touches_unproofread_tile,length_status,bbox_z0,bbox_z1,bbox_y0,bbox_y1,bbox_x0,bbox_x1,center_z_nm,center_y_nm,center_x_nm,core,not_core_reasons,width_mean_nm,width_median_nm,width_min_nm,width_max_nm,branch_points,endpoints,longest_path_um,end_to_end_um,tortuosity,surface_area_um2,sphericity,short_object,length_method,surface_volume_um3,n_pieces,outside_largest_frac,fragmented,stops_at_tile_border,too_small,length_note,length_note_reason,length_raw_um,longest_path_raw_um
 ```
 
 The first 22 columns keep the names and order of
@@ -1665,8 +1746,9 @@ crosses_region_boundary, touches_unproofread_tile, unresolved_contacts,
 volume_um3_{median,p90,max}, length_um_{median,p90,max} (corrected length),
 length_raw_um_{median,p90,max}, short_object, length_method_skeleton,
 length_method_centre_curve, length_no_skeleton, length_method_wavefront,
-fragmented` (counts). The length
-statistics are over `measured` rows only. Statistics are empty when there are no
+fragmented, stops_at_tile_border, too_small, length_noted, length_used`
+(counts; `length_used` is how many lengths the statistics are over). The length
+statistics are over `measured` rows without a `length_note` only. Statistics are empty when there are no
 values. New metrics are added at the end only.
 
 `delivery/excluded.csv`:
@@ -1690,6 +1772,10 @@ in it.
 - `backend/annotation/wavefront.py` — distances inside a mask, the wavefront
   line and closed rings, used by `morphology.correct_line`;
   `test_length_ends.py` holds the shapes under "Lines that turn back".
+- `backend/annotation/stitching_border_stops.py` and
+  `management/commands/stitch_border_stops.py` — phase 6b: labels on a shared
+  face that face nothing of their own object. `test_stitching_border_stops.py`
+  checks it on the 2 x 2 x 2 grid and on a tile facing two others.
 - `backend/annotation/stitching_validate.py` — phase 7a: consistency checks,
   repeated-tile classification (face contacts in Z blocks), largest objects.
 - `backend/annotation/stitching_deliver.py` — phase 7b: exclusions, decision
@@ -1784,7 +1870,8 @@ in it.
   rows, and the page script runs under `node` (skipped where it is missing).
 
 ```bash
-python manage.py test annotation.test_stitching annotation.test_stitching_export annotation.test_stitching_rerun \
+python manage.py test annotation.test_stitching annotation.test_stitching_border_stops \
+    annotation.test_stitching_export annotation.test_stitching_rerun \
     annotation.test_morphology annotation.test_stitching_const_review \
     annotation.test_stitching_length_review
 ```

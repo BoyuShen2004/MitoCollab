@@ -16,6 +16,7 @@ and the later phases are in ``docs/engineering/stitching.md``.
 from __future__ import annotations
 
 import csv
+import hashlib
 import itertools
 import os
 import random
@@ -835,6 +836,12 @@ def code_revision() -> str:
     except (OSError, subprocess.SubprocessError):
         return "unknown"
     return commit + ("+modified" if dirty else "")
+
+
+def file_sha256(path) -> str:
+    """Hex SHA-256 of a file's bytes."""
+    with open(path, "rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 # --- CSV I/O -----------------------------------------------------------------

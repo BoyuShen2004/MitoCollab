@@ -200,6 +200,7 @@ class MissingSlabTests(RerunMixin, SimpleTestCase):
         self.call("stitch_objects", "--work", str(new), "--decisions", str(new / "decisions_carried.csv"),
                   "--decisions", str(second))
         self.call("stitch_measure", "--work", str(new), *VOXEL_ARGS, "--region-only")
+        self.call("stitch_border_stops", "--work", str(new))
         self.call("stitch_deliver", "--work", str(new))
         readme = (new / "delivery" / "README.md").read_text()
         self.assertIn("**Carried over from an earlier run.** 2 of the reviewed decisions", readme)

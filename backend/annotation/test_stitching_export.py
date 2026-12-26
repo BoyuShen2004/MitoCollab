@@ -241,6 +241,7 @@ class ExportIdTests(StitchRunMixin, SimpleTestCase):
 
         # The delivery README points at the layer; mito_id is the segment ID.
         self.call("stitch_measure", "--work", str(work), *VOXEL_ARGS, "--region-only")
+        self.call("stitch_border_stops", "--work", str(work))
         self.call("stitch_deliver", "--work", str(work))
         readme = (work / "delivery" / "README.md").read_text()
         self.assertIn("## Viewing in Neuroglancer", readme)
