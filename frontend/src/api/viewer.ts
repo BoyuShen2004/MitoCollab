@@ -6,6 +6,7 @@
 // keeps those URLs in a bounded LRU; task View/Annotate share AnnotationCanvas.
 
 import { api, apiRequest, ApiError } from "./client";
+import { getLabelMeasurement, type LabelMeasurement } from "./measurements";
 import {
   authedChunkEndpoints,
   type ChunkEndpoints,
@@ -972,6 +973,14 @@ export interface ViewerReadApi {
     signal?: AbortSignal,
     detailIds?: number[],
   ) => Promise<Labels3DMesh>;
+  /** Measures one label of the saved working labels. Only the signed-in viewer
+   * has it: its presence is what offers "Details", so public shares, hard-case
+   * share links and submission snapshots must leave it out. */
+  getLabelMeasurement?: (
+    taskId: number,
+    labelId: number,
+    signal?: AbortSignal,
+  ) => Promise<LabelMeasurement>;
 }
 
 /** The normal authed viewer API — the default for `AnnotationCanvas`. */
@@ -987,6 +996,7 @@ export const authedViewerApi: ViewerReadApi = {
   getRegionIndex,
   getRegionLabelIds,
   fetchLabels3DMesh,
+  getLabelMeasurement,
 };
 
 /**
@@ -1008,6 +1018,8 @@ export function submissionSnapshotApi(
   return {
     ...authedViewerApi,
     snapshotSubmissionId: submissionId,
+    // Measurements read the working copy, not this snapshot.
+    getLabelMeasurement: undefined,
     getLabelState: (taskId) => api.get<LabelState>(`/tasks/${taskId}/label-state/?${q}`),
     getLabelsSummary: (taskId) =>
       api.get<LabelsSummaryResponse>(`/tasks/${taskId}/labels-summary/?${q}`),

@@ -104,6 +104,55 @@ surface are of the largest one. Components smaller
 than 100 voxels count toward volume but are excluded from skeletonization, so
 an object made only of them has a volume and no length.
 
+## Measure one mitochondrion in the viewer
+
+To check a single label without a full run, right-click it in the Labels list or
+on the image and choose **Details**. Anyone signed in who can open the task can
+do this; no manager run is needed. The numbers are the same as a full run on the
+saved working draft gives for that label.
+
+- **Saved labels only.** Numbers are from the last save. With unsaved edits the
+  panel says so; save, then press **Refresh**. A label you have drawn but not
+  saved cannot be measured yet.
+- **Out of date.** When the saved label changes after it was measured, its row
+  is marked **Out of date** and its numbers are struck through until you press
+  **Refresh**. If someone else saved, or it is unclear what changed, every row
+  is marked. Changes made by someone else are noticed when the viewer next
+  loads a layer or refreshes the Labels list, not the moment they happen.
+- **Remarks.** The panel says in words when an object reaches the edge of the
+  volume, is too large to measure here, is too small for a length, or is in
+  separate pieces that may be two mitochondria under one ID.
+- Most labels take about a second. A very large, solid one can take half a
+  minute or more.
+- **—** means the value is not available. It never means zero.
+- Without a voxel size only the voxel count is shown.
+
+**IDs belong to one volume.** The mito ID here is the label ID in this volume.
+The same number in another volume is a different object. For Nag, these IDs are
+also **not** the `mito_id` values of the stitched delivery, which were given to
+objects after joining tiles. Do not match the two tables by ID.
+
+### Copy into a spreadsheet
+
+Each mitochondrion you open is added to a list for the task, one row per ID.
+Remove a row with **✕** or empty the list with **Clear all**. The list is kept
+while you move between View and Annotate, and is lost when you reload or close
+the browser page.
+
+**Copy this row** and **Copy all rows** copy tab-separated text for Excel or
+Google Sheets: click a cell and paste. **Include headers** adds a first row with
+names and units. Columns are volume name, mito ID, volume (um3), length (um),
+mean and largest width (nm), surface area (um2), sphericity, tortuosity, branch
+points, voxel count, touches edge, and a note with the remarks above.
+
+- Values that are not available are empty cells.
+- Numbers use a decimal point and no thousands separators. If your spreadsheet
+  is set to decimal commas, change its locale before pasting.
+- A volume name starting with `=`, `+`, `-` or `@` gets a leading apostrophe so
+  that it is not run as a formula. Excel may show the apostrophe.
+- **Copied** appears only when the browser confirms it. If copying is blocked,
+  the text is shown selected: press Ctrl+C (⌘C on a Mac).
+
 ## Recover from failures or outdated results
 
 | Symptom | Check / recovery |
@@ -112,6 +161,9 @@ an object made only of them has a volume and no length.
 | No label available | Check that the chosen source exists and the working draft has been saved |
 | Stays queued or Measurement failed | Ask the maintainer to check dispatcher job types and kimimaro dependencies. Current Docker images omit kimimaro and Compose starts no dispatcher. Repeatedly queueing work will not fix this |
 | Skipped (too large) in the length column | Each padded object bounding box in the web path is limited to 8,000,000 voxels. Other objects are still measured; ask the maintainer to measure the skipped lengths offline |
+| Details says another label is being measured | The server measures one label at a time. Wait a moment and press **Try again** |
+| Details says the labels changed while measuring | A save landed during the measurement. Press **Try again** |
+| Details says measuring is not available on this server | Ask the maintainer to check the kimimaro installation or the temporary folder |
 | Outdated result | Labels or spacing changed. Verify the source and run again |
 
 For method limits, provenance and offline commands, see the

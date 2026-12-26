@@ -208,70 +208,83 @@ def skeleton_length_nm(mask: np.ndarray, voxel_size_zyx, *, dust_size: int = DUS
     return float(rows[0, 1])
 
 
-def measure_label_volume(path, voxel_size_zyx, *, dust_size: int = DUST_SIZE, max_crop_voxels: int | None = None) -> list[MitoMeasurement]:
-    """Measure every nonzero instance in the label volume at ``path``.
+@dataclass(frozen=True)
+class LabelCrop:
+    """One label cut out of its volume: all that measuring it needs, detached
+    from the file. ``box`` and ``window`` are ``(z1, z2, y1, y2, x1, x2)`` in
+    volume voxels, upper bounds exclusive; ``mask`` is the label inside
+    ``window``, or ``None`` when that window exceeds the crop limit."""
+    label_id: int
+    voxel_count: int
+    box: tuple[int, ...]
+    window: tuple[int, ...]
+    volume_box: tuple[int, ...]
+    mask: np.ndarray | None
 
-    Each label's padded crop goes through ``morphology.measure_morphology``
-    with the array faces the label touches as ``cut_boxes``, as
-    ``volume_measure.measure_label`` does: an end cut off by the edge of the
-    data is not carried to a tip it does not have.
+    @property
+    def touches_edge(self) -> bool:
+        return any(a == b for a, b in zip(self.box, self.volume_box))
+
+
+def read_label_crop(volume, label_id: int, voxel_count: int, box, *, max_crop_voxels: int | None = None) -> LabelCrop:
+    """Read one label's padded crop from a (Z, Y, X) ``volume``. ``box`` and
+    ``voxel_count`` come from ``label_summary``."""
+    shape = volume.shape
+    volume_box = tuple(v for n in shape for v in (0, n))
+    bounds = [(max(0, box[2 * i] - CROP_PAD), min(n, box[2 * i + 1] + CROP_PAD)) for i, n in enumerate(shape)]
+    mask = None
+    if max_crop_voxels is None or math.prod(b - a for a, b in bounds) <= max_crop_voxels:
+        mask = np.asarray(volume[tuple(slice(a, b) for a, b in bounds)]) == label_id
+    return LabelCrop(label_id, voxel_count, tuple(box), tuple(v for bound in bounds for v in bound), volume_box, mask)
+
+
+def measure_label_crop(crop: LabelCrop, voxel_size_zyx, *, dust_size: int = DUST_SIZE) -> MitoMeasurement:
+    """Measure one label. The full run and the viewer's single-label endpoint
+    both come through here, so they report the same numbers.
+
+    The crop goes through ``morphology.measure_morphology`` with the array
+    faces the label touches as ``cut_boxes``, as ``volume_measure.measure_label``
+    does: an end cut off by the edge of the data is not carried to a tip it
+    does not have. A label over the crop limit (no mask) keeps its volume and
+    is reported with ``skipped_reason`` and no length or morphology."""
+    # Imported here: morphology and volume_measure import this module.
+    from annotation.morphology import measure_morphology
+    from annotation.volume_measure import outer_face_layers
+
+    voxel = validate_voxel_size(voxel_size_zyx)
+    whole_label = {
+        "label_id": crop.label_id, "voxel_count": crop.voxel_count,
+        "volume_um3": crop.voxel_count * (voxel[0] * voxel[1] * voxel[2]) / 1e9,
+        "touches_edge": crop.touches_edge,
+    }
+    if crop.mask is None:
+        return MitoMeasurement(**whole_label, skeleton_length_um=None, skipped_reason=SKIPPED_CROP_LIMIT)
+    morphology = measure_morphology(crop.mask, voxel, dust_size=dust_size,
+                                    cut_boxes=outer_face_layers(crop.box, crop.volume_box, crop.window))
+    return MitoMeasurement(**whole_label, **morphology_fields(morphology))
+
+
+def measure_label_volume(path, voxel_size_zyx, *, dust_size: int = DUST_SIZE, max_crop_voxels: int | None = None) -> list[MitoMeasurement]:
+    """Measure every nonzero instance in the label volume at ``path``, one
+    ``measure_label_crop`` per label.
 
     Labels whose padded crop exceeds ``max_crop_voxels`` are reported with
     ``skipped_reason`` set and no length or morphology, instead of failing the
     run.
     """
-    # Imported here: morphology and volume_measure import this module.
-    from annotation.morphology import measure_morphology
-    from annotation.volume_measure import outer_face_layers
-
     path = Path(path)
     if not path.exists():
         raise MeasurementError(f"label file not found: {path}")
-    vz, vy, vx = validate_voxel_size(voxel_size_zyx)
-    voxel_nm3 = vz * vy * vx
+    voxel = validate_voxel_size(voxel_size_zyx)
 
     summary = label_summary(path)
     volume = open_label_volume_readonly(path)
-    nz, ny, nx = volume.shape
-    volume_box = (0, nz, 0, ny, 0, nx)
-
     results = []
     for entry in summary["labels"]:
         lid = int(entry["id"])
         if lid == 0:
             continue
-        count = int(entry["voxel_count"])
-        volume_um3 = count * voxel_nm3 / 1e9
-        z1, z2, y1, y2, x1, x2 = summary["bboxes"][lid]
-        touches_edge = bool(z1 == 0 or y1 == 0 or x1 == 0 or z2 == nz or y2 == ny or x2 == nx)
-        bounds = [(max(0, a - CROP_PAD), min(n, b + CROP_PAD))
-                  for a, b, n in ((z1, z2, nz), (y1, y2, ny), (x1, x2, nx))]
-
-        if max_crop_voxels is not None and math.prod(b - a for a, b in bounds) > max_crop_voxels:
-            results.append(
-                MitoMeasurement(
-                    label_id=lid,
-                    voxel_count=count,
-                    volume_um3=volume_um3,
-                    skeleton_length_um=None,
-                    touches_edge=touches_edge,
-                    skipped_reason=SKIPPED_CROP_LIMIT,
-                )
-            )
-            continue
-
-        crop = np.asarray(volume[tuple(slice(a, b) for a, b in bounds)])
-        box = (z1, z2, y1, y2, x1, x2)
-        window = tuple(v for bound in bounds for v in bound)
-        morphology = measure_morphology(crop == lid, (vz, vy, vx), dust_size=dust_size,
-                                        cut_boxes=outer_face_layers(box, volume_box, window))
-        results.append(
-            MitoMeasurement(
-                label_id=lid,
-                voxel_count=count,
-                volume_um3=volume_um3,
-                touches_edge=touches_edge,
-                **morphology_fields(morphology),
-            )
-        )
+        crop = read_label_crop(volume, lid, int(entry["voxel_count"]), summary["bboxes"][lid],
+                               max_crop_voxels=max_crop_voxels)
+        results.append(measure_label_crop(crop, voxel, dust_size=dust_size))
     return results

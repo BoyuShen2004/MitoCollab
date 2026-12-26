@@ -11,9 +11,12 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.roles import is_manager
+from annotation.label_measurement import LabelMeasurementError, measure_saved_label
 from annotation.measurement_jobs import input_is_current, measurement_input
 from annotation.measurements import MeasurementError
-from annotation.services import can_view_volume
+from annotation.models import AnnotationTask
+from annotation.services import can_view_task, can_view_volume
+from annotation.submission_snapshot import SNAPSHOT_PARAM
 from core.choices import ACTIVE_JOB_STATUSES, ProcessingJobType
 from processing.models import ProcessingJob
 from processing.services import create_processing_job
@@ -93,3 +96,23 @@ class VolumeMeasurementSpacingView(VolumeMeasurementsView):
         from annotation.measurement_spacing import measurement_spacing
 
         return Response(measurement_spacing(self.volume(request, pk)))
+
+
+class TaskLabelMeasurementsView(APIView):
+    """``GET /api/tasks/<id>/labels/<label_id>/measurements/``: one label's
+    measurements in the saved labels, for the viewer's Details panel. Read-only;
+    any role that can view the task, as for the Labels summary."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk, label_id):
+        task = get_object_or_404(
+            AnnotationTask.objects.select_related("volume__project", "volume__dataset"), pk=pk)
+        if not can_view_task(request.user, task):
+            return Response({"detail": "You do not have access to this task."}, status=403)
+        if request.query_params.get(SNAPSHOT_PARAM):
+            return Response({"detail": "Measurements are not available for submission snapshots."}, status=400)
+        try:
+            return Response(measure_saved_label(task.volume, label_id))
+        except LabelMeasurementError as exc:
+            return Response({"detail": exc.detail}, status=exc.status)

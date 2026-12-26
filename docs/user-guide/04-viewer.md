@@ -45,6 +45,25 @@ label in dense areas. The active ID is the target used by painting and several
 other tools. **Select** (shortcut shown in the UI, default `V`) picks the label
 under the cursor. **New** chooses an unused positive instance ID.
 
+## Details of one mitochondrion
+
+Right-click a label, either its row in the Labels list (**This layer** or
+**All**) or on the image, and choose **Details**. A small panel opens beside the
+list with that mitochondrion's size, length, widths and shape. It works in
+**View** and **Annotate** for signed-in users with access to the task. Public
+links, hard-case share links and submission snapshots do not have it.
+
+Opening Details does not change the active label, tool, layer or zoom, and never
+saves or changes labels. If the right-hand panels were hidden, they are shown.
+Close the panel with **✕** or **Escape**. While a menu is open, or a proposal or
+box is in progress on the image, Escape cancels that first; press it again to
+close Details.
+
+The panel keeps a list of every mitochondrion you open, which you can paste into
+a spreadsheet. See
+[Measure one mitochondrion in the viewer](09-measurements.md#measure-one-mitochondrion-in-the-viewer)
+for the values, what is saved and what is not, and copying.
+
 ## 3-D label inspection
 
 The 3-D panel renders selected label surfaces for spatial context. Use it to

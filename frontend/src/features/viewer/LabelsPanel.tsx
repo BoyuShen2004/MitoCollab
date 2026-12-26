@@ -58,6 +58,7 @@ export default function LabelsPanel({
   onHideOutsideRegionChange,
   regionMemberIds = null,
   onLifecycleAction,
+  onDetails,
   lifecycleBusy = null,
   keepListedVerified = null,
   focus3DId = null,
@@ -96,6 +97,8 @@ export default function LabelsPanel({
    * landed), and nothing is filtered. */
   regionMemberIds?: ReadonlySet<number> | null;
   onLifecycleAction: (labelId: number, action: LabelLifecycleAction) => void;
+  /** Open a label's measurements. Absent where they are not available. */
+  onDetails?: (labelId: number) => void;
   /** The label the 3D view is focused on (its 3D button is highlighted). */
   focus3DId?: number | null;
   /** Verify/Unverify request in flight: both buttons disabled, label shows progress. */
@@ -203,8 +206,19 @@ export default function LabelsPanel({
     const close = (event: PointerEvent) => {
       if (!rowMenuRef.current?.contains(event.target as Node)) setRowMenu(null);
     };
+    // Escape closes this menu before it reaches anything behind it.
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      setRowMenu(null);
+    };
     window.addEventListener("pointerdown", close);
-    return () => window.removeEventListener("pointerdown", close);
+    window.addEventListener("keydown", closeOnEscape, true);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("keydown", closeOnEscape, true);
+    };
   }, [rowMenu]);
 
   const openRowMenu = (
@@ -213,7 +227,7 @@ export default function LabelsPanel({
     state: LabelLifecycleState = rowsById.get(id)?.state ?? "proposed",
   ) => {
     event.preventDefault();
-    if (readOnly) return;
+    if (readOnly && !onDetails) return;
     setRowMenu({
       id,
       state,
@@ -632,7 +646,7 @@ export default function LabelsPanel({
         </>
       )}
       </div>
-      {rowMenu && !readOnly && (
+      {rowMenu && (!readOnly || onDetails) && (
         <div
           ref={rowMenuRef}
           className="canvas-context-menu labels-row-context-menu"
@@ -640,28 +654,44 @@ export default function LabelsPanel({
           aria-label={`Label ${rowMenu.id} actions`}
           style={{ position: "fixed", left: rowMenu.x, top: rowMenu.y }}
         >
-          <button
-            type="button"
-            className="secondary"
-            disabled={lifecycleBusy != null || rowMenu.state === "verified"}
-            onClick={() => {
-              onLifecycleAction(rowMenu.id, "verify");
-              setRowMenu(null);
-            }}
-          >
-            Verify
-          </button>
-          <button
-            type="button"
-            className="secondary"
-            disabled={lifecycleBusy != null || rowMenu.state !== "verified"}
-            onClick={() => {
-              onLifecycleAction(rowMenu.id, "unverify");
-              setRowMenu(null);
-            }}
-          >
-            Unverify
-          </button>
+          {onDetails && (
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                onDetails(rowMenu.id);
+                setRowMenu(null);
+              }}
+            >
+              Details
+            </button>
+          )}
+          {!readOnly && (
+            <>
+              <button
+                type="button"
+                className="secondary"
+                disabled={lifecycleBusy != null || rowMenu.state === "verified"}
+                onClick={() => {
+                  onLifecycleAction(rowMenu.id, "verify");
+                  setRowMenu(null);
+                }}
+              >
+                Verify
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={lifecycleBusy != null || rowMenu.state !== "verified"}
+                onClick={() => {
+                  onLifecycleAction(rowMenu.id, "unverify");
+                  setRowMenu(null);
+                }}
+              >
+                Unverify
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>

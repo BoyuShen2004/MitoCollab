@@ -5,6 +5,14 @@ follows semantic versioning for tagged releases.
 
 ## Unreleased
 
+- New **Details** in the viewer: right-click a label in the Labels list or on
+  the image to see that mitochondrion's measurements, in View and Annotate, and
+  copy them into Excel or Google Sheets. It measures the saved labels, marks
+  numbers out of date when the label changes, and is not offered on public
+  shares, hard-case share links or submission snapshots. IDs belong to one
+  volume; for Nag they are not the IDs in the stitched delivery. New read-only
+  endpoint `GET /api/tasks/<id>/labels/<label_id>/measurements/`; full-run
+  results are unchanged.
 - New command `stitch_length_review` writes an offline page that shows, for
   chosen stitched objects, the raw skeleton and the exact line `length_um` is
   measured on, with the number of disconnected pieces and through-holes, and

@@ -2285,6 +2285,59 @@ button.dev-reset-btn:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
 }
+/* Labels list and, when open, Details: side by side where the dock is wide
+   enough, otherwise Details below the list. Neither changes the dock's size,
+   so the image beside it never moves. Not a container query: that would make
+   this the containing block of the list's position:fixed row menu. */
+.labels-panel-split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+.labels-panel-split > * { min-width: 0; }
+.labels-panel-split[data-wide="true"] { flex-direction: row; }
+.label-details {
+  flex: 1.2;
+  min-height: 0;
+  margin: 0;
+  padding: 0.35rem 0.48rem;
+  display: flex;
+  flex-direction: column;
+  font-size: 0.78rem;
+}
+.label-details h3 { margin: 0; font-size: 0.82rem; }
+.label-details p { margin: 0.2rem 0; }
+.label-details button { padding: 1px 6px; font-size: 0.75rem; line-height: 1.4; }
+.label-details-head { flex: 0 0 auto; }
+.label-details-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.label-details-values { margin: 0.2rem 0; }
+.label-details-values > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+.label-details-values dt { color: var(--muted); }
+.label-details-values dd { margin: 0; font-variant-numeric: tabular-nums; }
+.label-details-stale dd { color: var(--muted); text-decoration: line-through; }
+.label-details-note, .label-details-warning { color: var(--warn); }
+.label-details-actions { flex-wrap: wrap; gap: 0.3rem; margin: 0.35rem 0; }
+.label-details-actions label { gap: 0.25rem; }
+.label-details-copied { color: var(--ok); }
+.label-details textarea { width: 100%; font-family: var(--font-mono); font-size: 0.7rem; }
+.label-details-list { list-style: none; margin: 0.2rem 0 0; padding: 0; }
+.label-details-list li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  padding: 0.15rem 0;
+}
+.label-details-list li > .muted { flex: 1; white-space: nowrap; }
+.label-details-current { background: var(--accent-soft); }
+.label-details button.label-details-outdated { color: var(--warn); }
 .labels-panel-chrome {
   flex: 0 0 auto;
   min-width: 0;
