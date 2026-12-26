@@ -80,6 +80,19 @@ follows semantic versioning for tagged releases.
   from earlier results or deliveries with new ones;** run `stitch_measure` (or the
   web measurement) again. `stitch_deliver` refuses older measurements. See "Lines
   that turn back" in `docs/engineering/stitching.md`.
+- Delivery format 7: mitochondria that stop at a tile border, very small ones and
+  doubtful lengths are marked. The new command `stitch_border_stops` lists the
+  objects that end exactly on the border between two tiles with nothing of them on
+  the other side (`border_stops.csv`); `stitch_deliver` now needs its result for the
+  current files, and such objects are no longer `core` (`stops_at_tile_border`).
+  `stitch_deliver --min-voxels N` does the same for objects under N voxels
+  (`too_small`; off by default). `--length-notes FILE` adds a reviewer's doubts about
+  single lengths as `length_note` and `length_note_reason`; noted objects are left out
+  of the length statistics in `summary.csv`, which counts them (`length_noted`) and the
+  lengths it uses (`length_used`). All of them stay in `mitochondria.csv`.
+  No measurement changed and `stitch_measure` need not be rerun. `measure_volume`
+  gains the same columns: `too_small` is `false` and the others are empty
+  (`stops_at_tile_border` too, since one volume has no tile borders to check).
 
 ## 1.2.0 - 2026-12-15
 

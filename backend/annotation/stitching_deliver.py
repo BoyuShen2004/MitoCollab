@@ -12,13 +12,15 @@ region data):
 - ``README.md``: what every column means, how the numbers were made, the
   known limits and provenance, in plain language.
 
-No tile is read: everything comes from the phase 2-6 outputs. The design is in
+No tile is read: everything comes from the phase 2-6 outputs, ``stitch_border_stops`` included. The design is in
 ``docs/engineering/stitching.md``.
 """
 
 from __future__ import annotations
 
+import csv
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -51,6 +53,7 @@ from annotation.stitching import (
     _pair_key,
     code_revision,
     csv_fields,
+    file_sha256,
     load_tiles_csv,
     read_csv,
     read_decisions,
@@ -59,8 +62,19 @@ from annotation.stitching import (
 from annotation.stitching_measure import BBOX_FIELDS, CENTER_FIELDS, load_measure_run
 from annotation.stitching_validate import check_consistency
 
-NOT_CORE_REASONS = ("cut_off_at_data_edge", "crosses_region_boundary", "touches_unproofread_tile",
+# The reasons a measurements.csv row gives by itself, and the ones only a delivery knows.
+MEASURED_REASONS = ("cut_off_at_data_edge", "crosses_region_boundary", "touches_unproofread_tile",
                     "unresolved_contacts")
+STOPS_AT_TILE_BORDER, TOO_SMALL = "stops_at_tile_border", "too_small"
+NOT_CORE_REASONS = (*MEASURED_REASONS, STOPS_AT_TILE_BORDER, TOO_SMALL)
+# Written by stitch_border_stops, with the SHA-256 of the files it was made from.
+BORDER_STOPS = "border_stops.csv"
+BORDER_STOPS_RUN = "border_stops_run.json"
+BORDER_STOPS_INPUTS = ("measurements.csv", "objects.csv", "tile_ids.csv")
+# --length-notes: a reviewer's doubts about single lengths.
+LENGTH_NOTE_FIELDS = ("mito_id", "length_um", "length_note", "reason")
+LENGTH_NOTES = ("too_short", "too_long", "uncertain")
+LENGTH_NOTE_TOLERANCE = 1e-6        # relative, between the length a reviewer saw and the measured one
 # The layout of the delivery files. Raise it whenever a column or metric is added, removed,
 # renamed, moved or changes meaning, and say what changed in ``readme_changes_lines``.
 #   1: the first deliveries, with the morphology columns appended (raw cable length in length_um).
@@ -80,7 +94,11 @@ NOT_CORE_REASONS = ("cut_off_at_data_edge", "crosses_region_boundary", "touches_
 #      skeleton counts, surface and sphericity are of the largest connected piece (morphology/9);
 #      length_method can be wavefront; closed rings have empty end_to_end_um and tortuosity; summary
 #      metrics length_method_wavefront and fragmented added at the end.
-DELIVERY_FORMAT_VERSION = 6
+#   7: stops_at_tile_border and too_small added as columns, not-core reasons and summary metrics, and
+#      length_note and length_note_reason as columns (before the raw lengths); objects with a length_note
+#      are left out of the summary length_um_* and length_raw_um_* statistics; summary metrics
+#      length_noted and length_used count those left out and those used.
+DELIVERY_FORMAT_VERSION = 7
 # Measurements older than this method hold lengths that can double back or cover scraps; they are
 # refused by the version recorded in measure_run.json.
 OLDEST_METHOD = 9
@@ -93,6 +111,7 @@ MITO_FIELDS = ("mito_id", "volume_um3", "length_um", "volume_in_region_um3", "fr
                *BBOX_FIELDS, *CENTER_FIELDS, "core", "not_core_reasons",
                # Added after the first deliveries. New columns go at the end, before the raw lengths.
                *DELIVERED_MORPHOLOGY,
+               STOPS_AT_TILE_BORDER, TOO_SMALL, "length_note", "length_note_reason",
                # Kept only for comparison with format 1 deliveries; always last.
                *RAW_LENGTHS)
 SUMMARY_FIELDS = ("metric", "all", "core")
@@ -103,7 +122,8 @@ SUMMARY_METRICS = ("objects", "multi_tile", "length_measured", "length_skipped_t
                    # Added later: new metrics go at the end.
                    "length_raw_um_median", "length_raw_um_p90", "length_raw_um_max",
                    "short_object", "length_method_skeleton", "length_method_centre_curve",
-                   "length_no_skeleton", "length_method_wavefront", "fragmented")
+                   "length_no_skeleton", "length_method_wavefront", "fragmented",
+                   STOPS_AT_TILE_BORDER, TOO_SMALL, "length_noted", "length_used")
 EXCLUDED_FIELDS = ("mito_id", "excluded_global_ids", "n_tiles", "tiles", "volume_um3", "reaches_region")
 DELIVERY_FILES = ("mitochondria.csv", "summary.csv", "excluded.csv", "README.md")
 MEASURED, SKIPPED_TOO_LARGE, NO_SKELETON = "measured", "skipped_too_large", "no_skeleton"
@@ -223,6 +243,89 @@ def carry_stats(work: Path, resolved: list[dict]) -> dict | None:
             "invalidated": int(run.get("counts", {}).get("invalidated", 0)), "finished_at": run.get("finished_at", "")}
 
 
+def read_border_stops(work) -> tuple[set[int], dict]:
+    """The objects in ``border_stops.csv``, and ``border_stops_run.json``. Refused unless
+    ``stitch_border_stops`` ran on the current measurements.csv, objects.csv and tile_ids.csv."""
+    work = Path(work)
+    rerun = "run stitch_border_stops (after stitch_measure)"
+    missing = [name for name in (BORDER_STOPS, BORDER_STOPS_RUN) if not (work / name).exists()]
+    if missing:
+        raise StitchingError(f"{' and '.join(missing)} not found in {work}; {rerun}")
+    try:
+        run = json.loads((work / BORDER_STOPS_RUN).read_text())
+        recorded, stops = dict(run["sha256"]), int(run["counts"]["stops"])
+    except (ValueError, KeyError, TypeError):
+        raise StitchingError(f"{BORDER_STOPS_RUN} cannot be read; {rerun} again") from None
+    changed = [name for name in BORDER_STOPS_INPUTS if recorded.get(name) != file_sha256(work / name)]
+    if changed:
+        raise StitchingError(f"{BORDER_STOPS} is out of date: {', '.join(changed)} changed since it was made; "
+                             f"{rerun} again")
+    rows = read_csv(work / BORDER_STOPS)
+    if len(rows) != stops:
+        raise StitchingError(f"{BORDER_STOPS} has {len(rows)} row(s) but its run wrote {stops}; {rerun} again")
+    return {int(r["object_id"]) for r in rows}, run
+
+
+def read_length_notes(path, measured: dict[int, dict]) -> dict[int, dict]:
+    """``{object_id: {"length_note", "reason"}}`` from a reviewer's CSV (``LENGTH_NOTE_FIELDS``; other
+    columns are ignored). ``measured`` is measurements.csv by object. Refuses, listing every problem,
+    unless each note names one measured object once, holds one of ``LENGTH_NOTES``, and was made on the
+    length the object has now."""
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as fh:       # spreadsheets write a BOM
+            reader = csv.DictReader(fh)
+            rows = [(reader.line_num, r) for r in reader]
+            fields = reader.fieldnames or []
+    except (OSError, UnicodeDecodeError) as exc:
+        raise StitchingError(f"{path}: cannot be read ({exc})") from None
+    problems: dict[str, list[str]] = {}
+
+    def report(title, line, text):
+        problems.setdefault(title, []).append(f"{path}:{line}: {text}")
+
+    absent = [f for f in LENGTH_NOTE_FIELDS if f not in fields]
+    if absent:
+        report("missing columns", 1, ", ".join(absent))
+    notes, first_line = {}, {}
+    for line, r in rows:
+        if None in r:
+            report("rows with more cells than columns", line, "quote a reason that contains a comma")
+        cell = {f: (r.get(f) or "").strip() for f in LENGTH_NOTE_FIELDS}
+        if "length_note" in fields and cell["length_note"] not in LENGTH_NOTES:
+            report("unknown length_note values", line,
+                   f"{cell['length_note']!r} is not one of {', '.join(LENGTH_NOTES)}")
+        if "mito_id" not in fields:
+            continue
+        text = cell["mito_id"]
+        o = int(text) if text.isascii() and text.isdigit() else None
+        if o not in measured:
+            report("unknown mito_ids", line, f"{text!r} is not in measurements.csv")
+            continue
+        if o in first_line:
+            report("mito_ids listed more than once", line, f"{o} is already on line {first_line[o]}")
+        first_line.setdefault(o, line)
+        notes[o] = {"length_note": cell["length_note"], "reason": cell["reason"]}
+        if "length_um" not in fields:
+            continue
+        m = measured[o]
+        if not m["skeleton_length_um"] or not m.get("length_method"):
+            report("notes on objects without a measured length", line, f"{o} has no length_um")
+            continue
+        length = float(m["length_smoothed_um"])
+        try:
+            seen = float(cell["length_um"])
+        except ValueError:
+            seen = math.nan
+        if not abs(seen - length) <= LENGTH_NOTE_TOLERANCE * length:       # also refuses nan
+            report("lengths that differ from the measurement (the note was made on another length)", line,
+                   f"{o} has length_um {length!r}, the note says {cell['length_um']!r}")
+    if problems:
+        # Every line, not _listing's first 50: the reviewer fixes the file in one go.
+        raise StitchingError("\n".join("\n  ".join([f"{title} ({len(lines)}):", *lines])
+                                       for title, lines in problems.items()))
+    return notes
+
+
 def check_method_version(run: dict) -> None:
     """Refuse measurements made with a method older than ``OLDEST_METHOD``. A run that recorded no
     version is older still, or lacks columns that ``mito_row`` asks for."""
@@ -236,7 +339,8 @@ def check_method_version(run: dict) -> None:
 # --- tables ------------------------------------------------------------------
 
 def core_flags(r: dict) -> dict[str, bool]:
-    """The ``NOT_CORE_REASONS`` of a measurements.csv row (an object is core when none holds).
+    """The ``MEASURED_REASONS`` of a measurements.csv row. An object is core when none holds and,
+    in a delivery, it neither stops at a tile border nor is too small (``mito_row``).
     ``crosses_region_boundary`` is false for a run without region data."""
     return {
         "cut_off_at_data_edge": r["touches_edge"] == "true",
@@ -246,8 +350,13 @@ def core_flags(r: dict) -> dict[str, bool]:
     }
 
 
-def mito_row(r: dict, voxel_nm3: float) -> tuple[dict, dict[str, bool]]:
-    flags = core_flags(r)
+def mito_row(r: dict, voxel_nm3: float, *, stops_at_border: bool | None = None, min_voxels: int = 0,
+             note: dict | None = None) -> tuple[dict, dict[str, bool]]:
+    """One mitochondria.csv row from a measurements.csv row, and its ``NOT_CORE_REASONS``.
+    ``stops_at_border`` is ``None`` when tile borders were not checked: the column is then empty,
+    since "false" would say they were. ``note`` is the object's entry of ``read_length_notes``."""
+    flags = {**core_flags(r), STOPS_AT_TILE_BORDER: stops_at_border,
+             TOO_SMALL: min_voxels > 0 and int(r["voxel_count"]) < min_voxels}
     if r["skeleton_length_um"]:
         # Every object that was not skipped has a corrected length (0.0 when it has no skeleton); only a
         # measurements.csv written before the corrected length existed lacks it.
@@ -290,6 +399,9 @@ def mito_row(r: dict, voxel_nm3: float) -> tuple[dict, dict[str, bool]]:
         **{f: r[f] for f in (*BBOX_FIELDS, *CENTER_FIELDS)},
         "core": _bool(not reasons), "not_core_reasons": ";".join(reasons),
         **{f: r.get(CORRECTED_LENGTHS.get(f, f), "") for f in DELIVERED_MORPHOLOGY},
+        STOPS_AT_TILE_BORDER: "" if stops_at_border is None else _bool(stops_at_border),
+        TOO_SMALL: _bool(flags[TOO_SMALL]),
+        "length_note": note["length_note"] if note else "", "length_note_reason": note["reason"] if note else "",
         **{f: r.get(source, "") for f, source in RAW_LENGTHS.items()},
     }
     if status == NO_SKELETON:       # no length was measured: empty, not 0
@@ -303,19 +415,26 @@ def _stats(values: list[float]) -> tuple[str, str, str]:
     return (repr(float(np.median(values))), repr(float(np.percentile(values, 90))), repr(float(max(values))))
 
 
-def summarise(rows: list[dict], flags: list[dict]) -> dict[str, object]:
+def summarise(rows: list[dict], flags: list[dict], *, borders_checked: bool = True) -> dict[str, object]:
+    """The ``SUMMARY_METRICS`` of ``rows``. Without ``borders_checked`` the tile-border count is
+    empty, not 0, however many rows there are."""
     volumes = [float(r["volume_um3"]) for r in rows]
-    lengths = [float(r["length_um"]) for r in rows if r["length_status"] == MEASURED]
+    measured = [r for r in rows if r["length_status"] == MEASURED]
+    trusted = [r for r in measured if not r.get("length_note")]     # a doubtful length is in no statistic
     out: dict[str, object] = {
         "objects": len(rows), "multi_tile": sum(r["n_tiles"] > 1 for r in rows),
-        "length_measured": len(lengths),
+        "length_measured": len(measured),
         "length_skipped_too_large": sum(r["length_status"] == SKIPPED_TOO_LARGE for r in rows),
         "length_no_skeleton": sum(r["length_status"] == NO_SKELETON for r in rows),
-        **{name: sum(f[name] for f in flags) for name in NOT_CORE_REASONS},
+        **{name: sum(bool(f[name]) for f in flags) for name in NOT_CORE_REASONS},
+        "length_noted": sum(bool(r.get("length_note")) for r in rows), "length_used": len(trusted),
     }
+    if not borders_checked:
+        out[STOPS_AT_TILE_BORDER] = ""
     out.update(zip(("volume_um3_median", "volume_um3_p90", "volume_um3_max"), _stats(volumes)))
+    lengths = [float(r["length_um"]) for r in trusted]
     out.update(zip(("length_um_median", "length_um_p90", "length_um_max"), _stats(lengths)))
-    raw = [float(r["length_raw_um"]) for r in rows if r["length_status"] == MEASURED]
+    raw = [float(r["length_raw_um"]) for r in trusted]
     out.update(zip(("length_raw_um_median", "length_raw_um_p90", "length_raw_um_max"), _stats(raw)))
     out["short_object"] = sum(r.get("short_object") == "true" for r in rows)
     out["fragmented"] = sum(r.get("fragmented") == "true" for r in rows)
@@ -326,7 +445,9 @@ def summarise(rows: list[dict], flags: list[dict]) -> dict[str, object]:
 
 # --- README ------------------------------------------------------------------
 
-def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
+def _column_docs(voxel: tuple[float, float, float], *, tiled: bool = True) -> dict[str, str]:
+    """``tiled=False`` (``measure_volume``) leaves out which rows to use for a length: that
+    names ``length_note``, and no length notes exist there."""
     vz, vy, vx = (f"{v:g}" for v in voxel)
     docs = {
         "mito_id": "Identifier of the mitochondrion. It is the smallest global label ID among its pieces, so it "
@@ -336,7 +457,9 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
         "length_um": "Length in µm along the centreline, tip to tip, branches included: the corrected length "
                      "(see *How length is measured*). Of the largest connected piece only (`n_pieces`). Use this "
                      "length. Empty when `length_status` is not "
-                     "`measured`: `skipped_too_large` or `no_skeleton`.",
+                     "`measured`: `skipped_too_large` or `no_skeleton`."
+                     + (" For length statistics use rows with `core` = `true`, `length_status` = `measured` and an "
+                        "empty `length_note`." if tiled else ""),
         "volume_in_region_um3": "Volume of the part inside the region, in µm³.",
         "frac_in_region": "Fraction of the mitochondrion's voxels inside the region (0 to 1; 1 means entirely "
                           "inside).",
@@ -363,12 +486,16 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
         "center_y_nm": f"Centroid, y in nm. Voxel y is at y × {vy} nm.",
         "center_x_nm": f"Centroid, x in nm. Voxel x is at x × {vx} nm.",
         "core": "`true` when the measurement can be trusted as complete: not cut off at the data edge, not "
-                "crossing the region boundary, not touching an unproofread tile, and no unresolved seam contacts. "
-                "Use core objects for statistics that need whole mitochondria.",
+                "crossing the region boundary, not touching an unproofread tile, no unresolved seam contacts, not "
+                "stopping at a tile border, and not too small. "
+                "Use core objects for statistics that need whole mitochondria: rows with `core` = `true` for "
+                "volume, surface area and shape; for length, also `length_status` = `measured` and an empty "
+                "`length_note`.",
         "not_core_reasons": "Why `core` is `false`, separated by `;`: `cut_off_at_data_edge`, "
                             "`crosses_region_boundary`, `touches_unproofread_tile`, `unresolved_contacts` (a seam "
                             "contact with a neighbouring piece was answered unsure or never reviewed, so the "
-                            "mitochondrion may continue into it). Empty for core objects.",
+                            "mitochondrion may continue into it), `stops_at_tile_border`, `too_small`. Empty for core "
+                            "objects.",
         "width_mean_nm": "Mean width (diameter) in nm along the centreline, tips left out: at each point, the "
                          "diameter of the largest sphere centred there that fits inside (see *How width and shape "
                          "are measured*). For an object about as long as wide it equals `width_max_nm`. On a "
@@ -425,6 +552,17 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
                                 "how much of it those columns leave out.",
         "fragmented": f"`true` when `outside_largest_frac` is {FRAGMENTED_SHARE:g} or more. Look at such an object before "
                       "using its length: it can be two mitochondria under one ID. Does not affect `core`.",
+        "stops_at_tile_border": "`true` when the mitochondrion ends exactly on the border between two tiles, with "
+                                "nothing of it on the other side, over at least one of its labels there. It was "
+                                "probably cut by the tile border, so its volume, area and length are those of a "
+                                "piece. In most cases the neighbouring tile has no label at that place.",
+        "too_small": "`true` when it has fewer voxels than the minimum set for this delivery (see *Known limits*). "
+                     "Always `false` when no minimum was set.",
+        "length_note": "A reviewer's doubt about `length_um`: `too_short`, `too_long` or `uncertain`. Empty when "
+                       "there is none. The value itself is unchanged; objects with a note are left out of the "
+                       "length statistics in `summary.csv`. Does not affect `core`, the volume or "
+                       "`length_status`.",
+        "length_note_reason": "The reviewer's reason for `length_note`, in their words.",
         "length_raw_um": "Raw cable length in µm: the sum of the skeleton's edge lengths, with no smoothing and "
                          "no end correction. This is what `length_um` held in earlier deliveries. Kept only for "
                          "comparison with them; it reads long (how much on this dataset is under *How length is "
@@ -440,7 +578,7 @@ SUMMARY_DOCS = {
     "objects": "number of mitochondria",
     "multi_tile": "how many span two or more tiles",
     "length_measured": "how many have a measured length (`length_status` = `measured`); the length "
-                       "statistics are over these",
+                       "statistics are over these, without the ones that have a `length_note`",
     "length_skipped_too_large": "how many were too large to skeletonise",
     "cut_off_at_data_edge": "how many are cut off at the data edge",
     "crosses_region_boundary": "how many cross the region boundary",
@@ -449,10 +587,10 @@ SUMMARY_DOCS = {
     "volume_um3_median": "median volume (µm³)",
     "volume_um3_p90": "90th percentile of volume (µm³; linear interpolation)",
     "volume_um3_max": "largest volume (µm³)",
-    "length_um_median": "median `length_um` (µm), over measured lengths",
-    "length_um_p90": "90th percentile of `length_um` (µm), over measured lengths",
-    "length_um_max": "largest `length_um` (µm)",
-    "length_raw_um_median": "median `length_raw_um` (µm), over measured lengths; for comparison with earlier "
+    "length_um_median": "median `length_um` (µm), over measured lengths without a `length_note`",
+    "length_um_p90": "90th percentile of `length_um` (µm), over the same lengths",
+    "length_um_max": "largest `length_um` (µm), over the same lengths",
+    "length_raw_um_median": "median `length_raw_um` (µm), over the same lengths; for comparison with earlier "
                             "deliveries only",
     "length_raw_um_p90": "90th percentile of `length_raw_um` (µm)",
     "length_raw_um_max": "largest `length_raw_um` (µm)",
@@ -463,6 +601,12 @@ SUMMARY_DOCS = {
     "fragmented": f"how many have {FRAGMENTED_SHARE:.0%} or more of their voxels outside their largest piece (`fragmented`)",
     "length_no_skeleton": "how many have no skeleton (`length_status` = `no_skeleton`): every piece under "
                           f"{DUST_SIZE} voxels, so no length",
+    "stops_at_tile_border": "how many stop at a tile border (empty, not 0, when the input is one volume and "
+                            "there were no borders to check)",
+    "too_small": "how many are under the minimum size set for this delivery (0 when none was set)",
+    "length_noted": "how many have a `length_note`",
+    "length_used": "how many lengths the `length_um_*` and `length_raw_um_*` statistics are over: "
+                   "`length_measured` without the ones that have a `length_note`",
 }
 EXCLUDED_DOCS = {
     "mito_id": "the excluded object",
@@ -521,13 +665,37 @@ def raw_length_sentence(excess: tuple[float, float, float] | None) -> str:
             "to 90th percentile over objects with a measured length above 0).")
 
 
-def readme_changes_lines(excess: tuple[float, float, float] | None = None) -> list[str]:
+def readme_changes_lines(excess: tuple[float, float, float] | None = None, *, tiled: bool = True) -> list[str]:
+    """``tiled=False`` (``measure_volume``) says that format 7's additions do not apply there."""
     how_long = ("which reads long" if excess is None else
                 f"which on this dataset reads a median {excess[0]:.0f} % longer than the corrected length")
+    format_7 = [
+        "- **Fewer objects can be `core`.** There are two new reasons not to be, each also a `true`/`false` column "
+        "and a `summary.csv` metric: `stops_at_tile_border` (the mitochondrion ends exactly on the border between "
+        "two tiles, so it was probably cut there) and `too_small` (under the minimum size, when one was set). "
+        "These objects are still listed. Statistics over core objects can differ from format 6 for this reason "
+        "alone.",
+        "- **New columns `length_note` and `length_note_reason`**: a reviewer's doubt about a length. Objects "
+        "with a note keep their `length_um` but are left out of the `length_um_*` and `length_raw_um_*` "
+        "statistics in `summary.csv`.",
+        "- `summary.csv` also counts the noted lengths (`length_noted`) and the lengths its statistics are over "
+        "(`length_used`). The four new columns come before the raw lengths, the four new metrics at the end.",
+    ] if tiled else [
+        "- **New columns that do not apply here:** `stops_at_tile_border`, `too_small`, `length_note` and "
+        "`length_note_reason`, before the raw lengths. They only keep the files in line with deliveries stitched "
+        "from tiles (see *Constant columns*). `core` did not change.",
+        "- New `summary.csv` metrics, at the end: `stops_at_tile_border`, `too_small`, `length_noted` and "
+        "`length_used`.",
+    ]
     return [
         "## Changes from the previous delivery",
         "",
         f"This is delivery format {DELIVERY_FORMAT_VERSION} (measurement method `morphology/{OLDEST_METHOD}`).",
+        "",
+        "- **No measurement changed.** Every volume, length, width and area is as in format 6.",
+        *format_7,
+        "",
+        "In format 6:",
         "",
         "- **Lengths changed for some mitochondria. Do not mix `length_um` with earlier deliveries.** In wide or "
         "flat mitochondria the ends of the measured line could turn back and count a stretch twice, the line could "
@@ -861,6 +1029,11 @@ def build_readme(ctx: dict) -> str:
         f"(complete and fully proofread; see `core`). {s_all['multi_tile']:,} span more than one tile. "
         f"{ctx['excluded_count']:,} object(s) were excluded.",
         "",
+        "**Which rows to use:**",
+        "",
+        "- **Volume, surface area and shape:** rows with `core` = `true`.",
+        "- **Length:** rows with `core` = `true`, `length_status` = `measured` and an empty `length_note`.",
+        "",
         *readme_changes_lines(ctx["raw_excess"]),
         "## Scope: region only",
         "",
@@ -945,6 +1118,20 @@ def build_readme(ctx: dict) -> str:
         + (": " + ", ".join(f"`{t}`" for t in ctx["unproofread"]) if ctx["unproofread"] else "")
         + ". Mitochondria touching them are flagged `touches_unproofread_tile`.",
         "- **Outside the region** labels are unverified; see *Scope*.",
+        f"- **Tile borders.** {s_all[STOPS_AT_TILE_BORDER]:,} listed mitochondria stop exactly at the border between "
+        "two tiles, on at least one voxel, with nothing joined on the other side (`stops_at_tile_border`). They "
+        "are not core. Most often the neighbouring tile has no label there. We do not know why those labels are "
+        "absent, and some of these mitochondria may really end at the border. Labels may also be missing near "
+        "these borders in general, so counts and densities there may be too low: do not treat them as final.",
+        (f"- **Minimum size.** {s_all[TOO_SMALL]:,} listed mitochondria have fewer than {ctx['min_voxels']:,} voxels, "
+         "the minimum set for this delivery (`too_small`). They are not core."
+         if ctx["min_voxels"] else "- **Minimum size.** None was set for this delivery, so `too_small` is always "
+         "`false`."),
+        (f"- **Doubtful lengths.** {s_all['length_noted']:,} listed mitochondria have a `length_note` from a reviewer; "
+         "their lengths are left out of the length statistics. The notes come from a review of core mitochondria "
+         "only: an empty `length_note` on a row that is not core does not mean its length was checked."
+         if ctx["lengths_reviewed"] else "- **Doubtful lengths.** No lengths were reviewed for this delivery, so "
+         "`length_note` is always empty."),
         *readme_length_status_lines(s_all),
         "- Seam decisions are human or rule judgements and can be wrong; a wrong yes joins two mitochondria, a "
         "wrong no splits one.",
@@ -956,6 +1143,8 @@ def build_readme(ctx: dict) -> str:
         f"- Measurements (`stitch_measure`) finished {ctx['run'].get('finished_at', 'unknown')}, code revision "
         f"`{ctx['run'].get('code_revision', 'unknown')}`"
         + (f", command `{ctx['run']['command']}`" if ctx["run"].get("command") else "") + ".",
+        f"- Tile borders (`stitch_border_stops`) checked {ctx['border_run'].get('finished_at', 'unknown')}, code "
+        f"revision `{ctx['border_run'].get('code_revision', 'unknown')}`.",
         f"- Method version of the measurements: `{ctx['run'].get('method_version', 'not recorded')}`.",
         f"- Input tiles ({len(ctx['tiles'])}), with the file each was read from:",
         "",
@@ -979,11 +1168,15 @@ class DeliverResult:
     excluded: list[dict]
     summary: list[dict]
     decisions: DecisionStats
+    notes_not_listed: list[int]     # objects with a length note that mitochondria.csv does not list
 
 
 def run_deliver(work, *, out=None, exclude_global_ids=None, overwrite: bool = False, auto_decisions=None,
-                spot_checks=(), generated_at: str | None = None) -> DeliverResult:
+                spot_checks=(), min_voxels: int = 0, length_notes=None,
+                generated_at: str | None = None) -> DeliverResult:
     work = Path(work)
+    if min_voxels < 0:
+        raise StitchingError("--min-voxels must be 0 (off) or more")
     data = check_consistency(work)
     fields = data.measurement_fields
     if data.measurements and REGION_VOXELS not in fields:
@@ -997,6 +1190,9 @@ def run_deliver(work, *, out=None, exclude_global_ids=None, overwrite: bool = Fa
     voxel_nm3 = voxel[0] * voxel[1] * voxel[2]
     excluded = read_exclusions(exclude_global_ids, data.objects) if exclude_global_ids else {}
     stats = decision_stats(work, data.resolved, auto_decisions, spot_checks)
+    border_stops, border_run = read_border_stops(work)
+    notes = (read_length_notes(length_notes, {int(r["object_id"]): r for r in data.measurements})
+             if length_notes else {})
 
     out = Path(out) if out else work / "delivery"
     if out.exists() and any(out.iterdir()) and not overwrite:
@@ -1006,7 +1202,8 @@ def run_deliver(work, *, out=None, exclude_global_ids=None, overwrite: bool = Fa
     for r in sorted(data.measurements, key=lambda r: int(r["object_id"])):
         if int(r[REGION_VOXELS]) == 0 or int(r["object_id"]) in excluded:
             continue
-        row, f = mito_row(r, voxel_nm3)
+        o = int(r["object_id"])
+        row, f = mito_row(r, voxel_nm3, stops_at_border=o in border_stops, min_voxels=min_voxels, note=notes.get(o))
         rows.append(row)
         flags.append(f)
     core = [i for i, r in enumerate(rows) if r["core"] == "true"]
@@ -1037,6 +1234,7 @@ def run_deliver(work, *, out=None, exclude_global_ids=None, overwrite: bool = Fa
         "excluded_count": len(excluded_rows), "max_crop_voxels": int(run["max_crop_voxels"]),
         "unproofread": list(run.get("unproofread_tiles", [])), "run": run, "tiles": tiles, "no_region": no_region,
         "revision": code_revision(), "raw_excess": raw_length_excess(rows),
+        "min_voxels": min_voxels, "lengths_reviewed": bool(length_notes), "border_run": border_run,
         "generated_at": generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }
     out.mkdir(parents=True, exist_ok=True)
@@ -1044,4 +1242,5 @@ def run_deliver(work, *, out=None, exclude_global_ids=None, overwrite: bool = Fa
     write_csv(out / "summary.csv", SUMMARY_FIELDS, summary)
     write_csv(out / "excluded.csv", EXCLUDED_FIELDS, excluded_rows)
     (out / "README.md").write_text(build_readme(ctx))
-    return DeliverResult(out, rows, excluded_rows, summary, stats)
+    listed = {int(r["mito_id"]) for r in rows}
+    return DeliverResult(out, rows, excluded_rows, summary, stats, sorted(set(notes) - listed))

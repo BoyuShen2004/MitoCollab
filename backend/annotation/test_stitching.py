@@ -1971,7 +1971,8 @@ class ValidateTests(StitchRunMixin, SimpleTestCase):
 # T4 unproofread):
 #   A (1)      crosses the region (T0 y < 6) and touches the unproofread T4
 #   C (3)      crosses the region (only T1 inside)
-#   G (6)      entirely inside, but G-H2 is undecided
+#   G (6)      entirely inside, but G-H2 is undecided; it also stops at the Z seam T2 -> T6 (H1 and H2
+#              across it are other objects)
 #   D (7)      entirely inside (all of T3), on the outer boundary
 #   E (70011)  entirely inside (a box in T6), nothing wrong: core
 DELIVERY_REGIONS = {
@@ -1981,7 +1982,7 @@ DELIVERY_REGIONS = {
 EXPECTED_CORE = {
     1: ("false", "crosses_region_boundary;touches_unproofread_tile"),
     3: ("false", "crosses_region_boundary"),
-    6: ("false", "unresolved_contacts"),
+    6: ("false", "unresolved_contacts;stops_at_tile_border"),
     7: ("false", "cut_off_at_data_edge"),
     70011: ("true", ""),
 }
@@ -2006,6 +2007,7 @@ class DeliverTests(StitchedGridMixin, SimpleTestCase):
     def measure(self, *extra):
         self.call("stitch_measure", "--work", str(self.work), "--voxel-size-zyx", "30", "8", "8", "--region-only",
                   "--unproofread-tiles", str(self.unproofread), *extra)
+        self.call("stitch_border_stops", "--work", str(self.work))
 
     def deliver(self, *extra):
         return self.call("stitch_deliver", "--work", str(self.work), *extra)
@@ -2128,7 +2130,7 @@ class DeliverTests(StitchedGridMixin, SimpleTestCase):
                      "1 tile(s) still hold automatic predictions: `8-16_0-32_0-32_im`",
                      f"Tiles without a region file (counted as entirely outside the region): `{T4}`",
                      "command `stitch_measure --work ", "--voxel-size-zyx 30 8 8", "--region-only`",
-                     "code revision `", "- Delivery format version: 6.",
+                     "code revision `", "- Delivery format version: 7.",
                      "## Changes from the previous delivery", "**Use `length_um`.** On test shapes of known "
                      "length it is within about 3 %, up to 5-6 % short on tight bends or rough shapes. "
                      "`length_raw_um` is kept only for comparison with earlier deliveries; on this dataset it reads "
@@ -2155,6 +2157,173 @@ class DeliverTests(StitchedGridMixin, SimpleTestCase):
                       readme)
         for t in GRID_TILES:
             self.assertIn(f"| `{t}` |", readme)
+
+    def test_border_stops_are_flagged(self):
+        err = self.deliver()
+        self.assertIn("0 with a length note", err)
+        self.assertEqual({r["mito_id"]: r["stops_at_tile_border"] for r in self.rows()},
+                         {"1": "false", "3": "false", "6": "true", "7": "false", "70011": "false"})
+        summary = {r["metric"]: (r["all"], r["core"]) for r in self.rows("summary.csv")}
+        self.assertEqual((summary["stops_at_tile_border"], summary["too_small"]), (("1", "0"), ("0", "0")))
+        readme = (self.work / "delivery" / "README.md").read_text()
+        self.assertIn("- **Tile borders.** 1 listed mitochondria stop exactly at the border", readme)
+        self.assertIn("None was set for this delivery", readme)
+
+    def test_prints_one_line_per_not_core_reason(self):
+        lines = self.deliver("--min-voxels", "73").splitlines()
+        # A and C cross the region; A touches T4; D is cut off and too small, E too small; G has two reasons.
+        self.assertEqual([line for line in lines if line.startswith("not core, ")], [
+            "not core, cut_off_at_data_edge: 1", "not core, crosses_region_boundary: 2",
+            "not core, touches_unproofread_tile: 1", "not core, unresolved_contacts: 1",
+            "not core, stops_at_tile_border: 1", "not core, too_small: 2"])
+
+    ROWS_FOR_VOLUME = "- **Volume, surface area and shape:** rows with `core` = `true`."
+    ROWS_FOR_LENGTH = ("- **Length:** rows with `core` = `true`, `length_status` = `measured` and an empty "
+                       "`length_note`.")
+    NOT_REVIEWED = "No lengths were reviewed for this delivery"
+    REVIEWED = ("The notes come from a review of core mitochondria only: an empty `length_note` on a row that is not "
+                "core does not mean its length was checked.")
+
+    def test_readme_says_which_rows_to_use_and_what_is_not_known(self):
+        notes = self.write_notes(f"3,{self.measured_length(3)},too_short,")
+        header_only = self.work / "none.csv"
+        header_only.write_text("mito_id,length_um,length_note,reason\n")
+        for options, reviewed, noted in (((), False, 0), (("--length-notes", str(notes)), True, 1),
+                                         (("--length-notes", str(header_only)), True, 0)):
+            with self.subTest(options=options):
+                self.deliver("--overwrite", *options)
+                readme = (self.work / "delivery" / "README.md").read_text()
+                top = readme[:readme.index("## Changes from the previous delivery")]
+                self.assertLess(top.index("In short:"), top.index("**Which rows to use:**"))
+                self.assertIn(self.ROWS_FOR_VOLUME, top)
+                self.assertIn(self.ROWS_FOR_LENGTH, top)
+                rows = {line.split("`")[1]: line for line in readme.splitlines() if line.startswith("| `")}
+                self.assertIn("rows with `core` = `true` for volume, surface area and shape; for length, also "
+                              "`length_status` = `measured` and an empty `length_note`.", rows["core"])
+                self.assertIn("For length statistics use rows with `core` = `true`, `length_status` = `measured` and "
+                              "an empty `length_note`.", rows["length_um"])
+                limits = readme[readme.index("## Known limits"):]
+                borders = next(line for line in limits.splitlines() if line.startswith("- **Tile borders.**"))
+                for text in ("We do not know why those labels are absent",
+                             "some of these mitochondria may really end at the border",
+                             "Labels may also be missing near these borders in general, so counts and densities there "
+                             "may be too low: do not treat them as final."):
+                    self.assertIn(text, borders)
+                lengths = next(line for line in limits.splitlines() if line.startswith("- **Doubtful lengths.**"))
+                self.assertEqual((self.REVIEWED in lengths, self.NOT_REVIEWED in lengths), (reviewed, not reviewed))
+                self.assertEqual(f"{noted} listed mitochondria have a `length_note`" in lengths, reviewed)
+
+    def test_border_stops_must_be_present_and_current(self):
+        for name in ("border_stops.csv", "border_stops_run.json"):
+            with self.subTest(missing=name):
+                text = (self.work / name).read_bytes()
+                (self.work / name).unlink()
+                with self.assertRaisesMessage(CommandError,
+                                              f"{name} not found in {self.work}; run stitch_border_stops"):
+                    self.deliver()
+                (self.work / name).write_bytes(text)
+        for name in ("measurements.csv", "objects.csv", "tile_ids.csv"):
+            with self.subTest(changed=name):
+                text = (self.work / name).read_bytes()
+                (self.work / name).write_bytes(text + b"\r\n")      # a blank line: same rows, other bytes
+                with self.assertRaisesMessage(CommandError, f"border_stops.csv is out of date: {name} changed since "
+                                                            "it was made; run stitch_border_stops"):
+                    self.deliver()
+                (self.work / name).write_bytes(text)
+        path = self.work / "border_stops.csv"
+        path.write_text(path.read_text().splitlines(keepends=True)[0])
+        with self.assertRaisesMessage(CommandError, "border_stops.csv has 0 row(s) but its run wrote 1"):
+            self.deliver()
+        (self.work / "border_stops_run.json").write_text("{}")
+        with self.assertRaisesMessage(CommandError, "border_stops_run.json cannot be read; run stitch_border_stops"):
+            self.deliver()
+        self.assertFalse((self.work / "delivery").exists())
+
+    def test_min_voxels(self):
+        # A has 96 voxels, C 296, G 256, D 48 and E 72: E was the one core object.
+        self.assertIn("5 mitochondria (0 core)", self.deliver("--min-voxels", "73"))
+        rows = {int(r["mito_id"]): r for r in self.rows()}
+        self.assertEqual({o: r["too_small"] for o, r in rows.items()},
+                         {1: "false", 3: "false", 6: "false", 7: "true", 70011: "true"})
+        self.assertEqual((rows[7]["not_core_reasons"], rows[70011]["not_core_reasons"]),
+                         ("cut_off_at_data_edge;too_small", "too_small"))
+        summary = {r["metric"]: (r["all"], r["core"]) for r in self.rows("summary.csv")}
+        self.assertEqual((summary["objects"], summary["too_small"]), (("5", "0"), ("2", "0")))
+        self.assertIn("2 listed mitochondria have fewer than 73 voxels",
+                      (self.work / "delivery" / "README.md").read_text())
+        self.assertIn("(1 core)", self.deliver("--min-voxels", "72", "--overwrite"))      # 72 is not fewer than 72
+        with self.assertRaisesMessage(CommandError, "--min-voxels must be 0 (off) or more"):
+            self.deliver("--min-voxels", "-1", "--overwrite")
+
+    def measured_length(self, object_id):
+        return next(r["length_smoothed_um"] for r in read_rows(self.work / "measurements.csv")
+                    if r["object_id"] == str(object_id))
+
+    def write_notes(self, *rows, header="mito_id,length_um,length_note,reason", encoding="utf-8"):
+        path = self.work / "notes.csv"
+        path.write_text("\n".join([header, *rows]) + "\n", encoding=encoding)
+        return path
+
+    def test_length_notes(self):
+        self.deliver()
+        before = {r["mito_id"]: r for r in self.rows()}
+        plain = {r["metric"]: (r["all"], r["core"]) for r in self.rows("summary.csv")}
+        self.assertEqual({o for o, r in before.items() if r["length_status"] == "measured"}, {"3", "6"})
+        # A spreadsheet's BOM, and a length that lost its last digits, are accepted.
+        notes = self.write_notes(f'3,{float(self.measured_length(3)):.9g},too_short,"misses a tip, see slice 5"',
+                                 encoding="utf-8-sig")
+        self.assertIn("1 with a length note", self.deliver("--length-notes", str(notes), "--overwrite"))
+        after = {r["mito_id"]: r for r in self.rows()}
+        self.assertEqual(after["3"], {**before["3"], "length_note": "too_short",
+                                      "length_note_reason": "misses a tip, see slice 5"})
+        self.assertEqual({o: r for o, r in after.items() if o != "3"}, {o: r for o, r in before.items() if o != "3"})
+        summary = {r["metric"]: (r["all"], r["core"]) for r in self.rows("summary.csv")}
+        for name in ("length_um", "length_raw_um"):
+            for stat in ("median", "p90", "max"):
+                self.assertEqual(float(summary[f"{name}_{stat}"][0]), float(before["6"][name]))
+        self.assertEqual({m: (plain[m][0], summary[m][0]) for m in
+                          ("length_measured", "length_noted", "length_used")},
+                         {"length_measured": ("2", "2"), "length_noted": ("0", "1"), "length_used": ("2", "1")})
+        self.assertEqual({m for m in summary if summary[m] != plain[m]} - {
+            f"{name}_{stat}" for name in ("length_um", "length_raw_um") for stat in ("median", "p90", "max")},
+            {"length_noted", "length_used"})
+        self.assertIn("1 listed mitochondria have a `length_note`",
+                      (self.work / "delivery" / "README.md").read_text())
+        # A note on an object that is excluded is valid, and said to have no effect.
+        listing = self.work / "not_mito.txt"
+        listing.write_text("3\n")
+        err = self.deliver("--length-notes", str(notes), "--exclude-global-ids", str(listing), "--overwrite")
+        self.assertIn("1 length note(s) are for objects this delivery does not list (excluded or outside the "
+                      "region): 3", err)
+
+    def test_bad_length_notes_are_refused_all_at_once(self):
+        c, g = self.measured_length(3), self.measured_length(6)
+        notes = self.write_notes(f"3,{float(c) * (1 + 2e-6)!r},too_short,", f"6,{g},wrong,", f"6,{g},too_long,",
+                                 "999,1.0,uncertain,", "abc,1.0,uncertain,", "7,0.0,uncertain,", "3,nan,uncertain,a,b")
+        with self.assertRaises(CommandError) as ctx:
+            self.deliver("--length-notes", str(notes))
+        message = str(ctx.exception)
+        for text in (f"{notes}:2: 3 has length_um {float(c)!r}, the note says", f"{notes}:3: 'wrong' is not one of "
+                     "too_short, too_long, uncertain", f"{notes}:4: 6 is already on line 3",
+                     f"{notes}:5: '999' is not in measurements.csv", f"{notes}:6: 'abc' is not in measurements.csv",
+                     f"{notes}:7: 7 has no length_um", f"{notes}:8: 3 has length_um {float(c)!r}, the note says 'nan'",
+                     f"{notes}:8: 3 is already on line 2", f"{notes}:8: quote a reason that contains a comma"):
+            with self.subTest(text=text):
+                self.assertIn(text, message)
+        self.assertFalse((self.work / "delivery").exists())
+        # Within the tolerance; and missing columns do not hide the problems of the others.
+        self.deliver("--length-notes", str(self.write_notes(f"3,{float(c) * (1 + 5e-7)!r},uncertain,")))
+        notes = self.write_notes("999,maybe", header="mito_id,length_note")
+        with self.assertRaises(CommandError) as ctx:
+            self.deliver("--length-notes", str(notes), "--overwrite")
+        for text in (f"missing columns (1):\n  {notes}:1: length_um, reason", "'999' is not in", "'maybe' is not one"):
+            self.assertIn(text, str(ctx.exception))
+        # More than the usual 50 are all listed.
+        notes = self.write_notes(*[f"{o},1.0,uncertain," for o in range(1000, 1060)])
+        with self.assertRaisesMessage(CommandError, f"{notes}:61: '1059' is not in measurements.csv"):
+            self.deliver("--length-notes", str(notes), "--overwrite")
+        with self.assertRaisesMessage(CommandError, "cannot be read"):
+            self.deliver("--length-notes", str(self.work / "absent.csv"), "--overwrite")
 
     def test_spot_check_rows_must_be_auto_accepted(self):
         sample = write_decisions(self.work / "s.csv", self.candidates, {4: "no"})
