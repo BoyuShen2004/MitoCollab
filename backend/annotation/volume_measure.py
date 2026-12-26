@@ -397,7 +397,7 @@ class _AnyLabel(dict):
 
 
 def volume_column_docs(voxel, name: str, *, has_region: bool) -> dict[str, str]:
-    docs = _column_docs(voxel)
+    docs = _column_docs(voxel, tiled=False)
     no_region = "Empty: no region mask was given."
     docs.update({
         "mito_id": "Identifier of the mitochondrion: its label ID in the input volume, so it can be found there "
@@ -481,7 +481,7 @@ def build_volume_readme(ctx: dict) -> str:
         f"In short: **{s_all['objects']:,} mitochondria**, of which **{s_core['objects']:,} are core** "
         f"(complete; see `core`). {ctx['excluded_count']:,} object(s) were excluded.",
         "",
-        *readme_changes_lines(ctx["raw_excess"]),
+        *readme_changes_lines(ctx["raw_excess"], tiled=False),
         "## The input volume",
         "",
         f"`{name}` is one volume of {sx:,} × {sy:,} × {sz:,} voxels (x, y, z), read from `{labels.path}` "

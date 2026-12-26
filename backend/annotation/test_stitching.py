@@ -2160,7 +2160,7 @@ class DeliverTests(StitchedGridMixin, SimpleTestCase):
 
     def test_border_stops_are_flagged(self):
         err = self.deliver()
-        self.assertIn("1 stop at a tile border, 0 too small, 0 with a length note", err)
+        self.assertIn("0 with a length note", err)
         self.assertEqual({r["mito_id"]: r["stops_at_tile_border"] for r in self.rows()},
                          {"1": "false", "3": "false", "6": "true", "7": "false", "70011": "false"})
         summary = {r["metric"]: (r["all"], r["core"]) for r in self.rows("summary.csv")}
@@ -2168,6 +2168,50 @@ class DeliverTests(StitchedGridMixin, SimpleTestCase):
         readme = (self.work / "delivery" / "README.md").read_text()
         self.assertIn("- **Tile borders.** 1 listed mitochondria stop exactly at the border", readme)
         self.assertIn("None was set for this delivery", readme)
+
+    def test_prints_one_line_per_not_core_reason(self):
+        lines = self.deliver("--min-voxels", "73").splitlines()
+        # A and C cross the region; A touches T4; D is cut off and too small, E too small; G has two reasons.
+        self.assertEqual([line for line in lines if line.startswith("not core, ")], [
+            "not core, cut_off_at_data_edge: 1", "not core, crosses_region_boundary: 2",
+            "not core, touches_unproofread_tile: 1", "not core, unresolved_contacts: 1",
+            "not core, stops_at_tile_border: 1", "not core, too_small: 2"])
+
+    ROWS_FOR_VOLUME = "- **Volume, surface area and shape:** rows with `core` = `true`."
+    ROWS_FOR_LENGTH = ("- **Length:** rows with `core` = `true`, `length_status` = `measured` and an empty "
+                       "`length_note`.")
+    NOT_REVIEWED = "No lengths were reviewed for this delivery"
+    REVIEWED = ("The notes come from a review of core mitochondria only: an empty `length_note` on a row that is not "
+                "core does not mean its length was checked.")
+
+    def test_readme_says_which_rows_to_use_and_what_is_not_known(self):
+        notes = self.write_notes(f"3,{self.measured_length(3)},too_short,")
+        header_only = self.work / "none.csv"
+        header_only.write_text("mito_id,length_um,length_note,reason\n")
+        for options, reviewed, noted in (((), False, 0), (("--length-notes", str(notes)), True, 1),
+                                         (("--length-notes", str(header_only)), True, 0)):
+            with self.subTest(options=options):
+                self.deliver("--overwrite", *options)
+                readme = (self.work / "delivery" / "README.md").read_text()
+                top = readme[:readme.index("## Changes from the previous delivery")]
+                self.assertLess(top.index("In short:"), top.index("**Which rows to use:**"))
+                self.assertIn(self.ROWS_FOR_VOLUME, top)
+                self.assertIn(self.ROWS_FOR_LENGTH, top)
+                rows = {line.split("`")[1]: line for line in readme.splitlines() if line.startswith("| `")}
+                self.assertIn("rows with `core` = `true` for volume, surface area and shape; for length, also "
+                              "`length_status` = `measured` and an empty `length_note`.", rows["core"])
+                self.assertIn("For length statistics use rows with `core` = `true`, `length_status` = `measured` and "
+                              "an empty `length_note`.", rows["length_um"])
+                limits = readme[readme.index("## Known limits"):]
+                borders = next(line for line in limits.splitlines() if line.startswith("- **Tile borders.**"))
+                for text in ("We do not know why those labels are absent",
+                             "some of these mitochondria may really end at the border",
+                             "Labels may also be missing near these borders in general, so counts and densities there "
+                             "may be too low: do not treat them as final."):
+                    self.assertIn(text, borders)
+                lengths = next(line for line in limits.splitlines() if line.startswith("- **Doubtful lengths.**"))
+                self.assertEqual((self.REVIEWED in lengths, self.NOT_REVIEWED in lengths), (reviewed, not reviewed))
+                self.assertEqual(f"{noted} listed mitochondria have a `length_note`" in lengths, reviewed)
 
     def test_border_stops_must_be_present_and_current(self):
         for name in ("border_stops.csv", "border_stops_run.json"):

@@ -873,6 +873,8 @@ Writes a delivery folder (default `<work>/delivery`; a non-empty folder needs
   `length_noted` counts the noted ones and `length_used` the rest. A note on an
   object the delivery does not list (excluded, or outside the region) is
   accepted, and the command says so.
+- **Printed counts.** The command prints, one line per not-core reason, how many
+  listed objects have it. An object can have several.
 - **Lengths (delivery format 2).** `length_um` is `measurements.csv`'s
   `length_smoothed_um` (smoothed, end-capped; see *Morphology*) and
   `longest_path_um` its `longest_path_smoothed_um`. The raw

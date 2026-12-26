@@ -307,6 +307,13 @@ class MeasureVolumeTests(SimpleTestCase):
             with self.subTest(text=text):
                 self.assertIn(text, readme)
         self.assertEqual({r["tiles"] for r in self.rows()}, {"p7"})
+        # Nothing is said about cut tile borders or a review of lengths, which only stitch_deliver has.
+        for text in ("Tile borders.", "probably cut", "end at the border", "near these borders", "Doubtful lengths",
+                     "lengths were reviewed", "a reviewer's doubt", "A reviewer's doubt", "review of core",
+                     "an empty `length_note`", "Which rows to use", "Fewer objects can be"):
+            with self.subTest(absent=text):
+                self.assertNotIn(text, readme)
+        self.assertIn("**New columns that do not apply here:** `stops_at_tile_border`", readme)
         # Empty, not false or 0: a single volume has no tile borders to check.
         self.assertIn("- `stops_at_tile_border` is empty, not `false`, and so is its metric in `summary.csv`: a "
                       "single volume has no tile borders to check", readme)

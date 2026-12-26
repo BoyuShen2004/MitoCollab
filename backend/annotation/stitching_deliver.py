@@ -445,7 +445,9 @@ def summarise(rows: list[dict], flags: list[dict], *, borders_checked: bool = Tr
 
 # --- README ------------------------------------------------------------------
 
-def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
+def _column_docs(voxel: tuple[float, float, float], *, tiled: bool = True) -> dict[str, str]:
+    """``tiled=False`` (``measure_volume``) leaves out which rows to use for a length: that
+    names ``length_note``, and no length notes exist there."""
     vz, vy, vx = (f"{v:g}" for v in voxel)
     docs = {
         "mito_id": "Identifier of the mitochondrion. It is the smallest global label ID among its pieces, so it "
@@ -455,7 +457,9 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
         "length_um": "Length in µm along the centreline, tip to tip, branches included: the corrected length "
                      "(see *How length is measured*). Of the largest connected piece only (`n_pieces`). Use this "
                      "length. Empty when `length_status` is not "
-                     "`measured`: `skipped_too_large` or `no_skeleton`.",
+                     "`measured`: `skipped_too_large` or `no_skeleton`."
+                     + (" For length statistics use rows with `core` = `true`, `length_status` = `measured` and an "
+                        "empty `length_note`." if tiled else ""),
         "volume_in_region_um3": "Volume of the part inside the region, in µm³.",
         "frac_in_region": "Fraction of the mitochondrion's voxels inside the region (0 to 1; 1 means entirely "
                           "inside).",
@@ -484,7 +488,9 @@ def _column_docs(voxel: tuple[float, float, float]) -> dict[str, str]:
         "core": "`true` when the measurement can be trusted as complete: not cut off at the data edge, not "
                 "crossing the region boundary, not touching an unproofread tile, no unresolved seam contacts, not "
                 "stopping at a tile border, and not too small. "
-                "Use core objects for statistics that need whole mitochondria.",
+                "Use core objects for statistics that need whole mitochondria: rows with `core` = `true` for "
+                "volume, surface area and shape; for length, also `length_status` = `measured` and an empty "
+                "`length_note`.",
         "not_core_reasons": "Why `core` is `false`, separated by `;`: `cut_off_at_data_edge`, "
                             "`crosses_region_boundary`, `touches_unproofread_tile`, `unresolved_contacts` (a seam "
                             "contact with a neighbouring piece was answered unsure or never reviewed, so the "
@@ -659,15 +665,11 @@ def raw_length_sentence(excess: tuple[float, float, float] | None) -> str:
             "to 90th percentile over objects with a measured length above 0).")
 
 
-def readme_changes_lines(excess: tuple[float, float, float] | None = None) -> list[str]:
+def readme_changes_lines(excess: tuple[float, float, float] | None = None, *, tiled: bool = True) -> list[str]:
+    """``tiled=False`` (``measure_volume``) says that format 7's additions do not apply there."""
     how_long = ("which reads long" if excess is None else
                 f"which on this dataset reads a median {excess[0]:.0f} % longer than the corrected length")
-    return [
-        "## Changes from the previous delivery",
-        "",
-        f"This is delivery format {DELIVERY_FORMAT_VERSION} (measurement method `morphology/{OLDEST_METHOD}`).",
-        "",
-        "- **No measurement changed.** Every volume, length, width and area is as in format 6.",
+    format_7 = [
         "- **Fewer objects can be `core`.** There are two new reasons not to be, each also a `true`/`false` column "
         "and a `summary.csv` metric: `stops_at_tile_border` (the mitochondrion ends exactly on the border between "
         "two tiles, so it was probably cut there) and `too_small` (under the minimum size, when one was set). "
@@ -678,6 +680,20 @@ def readme_changes_lines(excess: tuple[float, float, float] | None = None) -> li
         "statistics in `summary.csv`.",
         "- `summary.csv` also counts the noted lengths (`length_noted`) and the lengths its statistics are over "
         "(`length_used`). The four new columns come before the raw lengths, the four new metrics at the end.",
+    ] if tiled else [
+        "- **New columns that do not apply here:** `stops_at_tile_border`, `too_small`, `length_note` and "
+        "`length_note_reason`, before the raw lengths. They only keep the files in line with deliveries stitched "
+        "from tiles (see *Constant columns*). `core` did not change.",
+        "- New `summary.csv` metrics, at the end: `stops_at_tile_border`, `too_small`, `length_noted` and "
+        "`length_used`.",
+    ]
+    return [
+        "## Changes from the previous delivery",
+        "",
+        f"This is delivery format {DELIVERY_FORMAT_VERSION} (measurement method `morphology/{OLDEST_METHOD}`).",
+        "",
+        "- **No measurement changed.** Every volume, length, width and area is as in format 6.",
+        *format_7,
         "",
         "In format 6:",
         "",
@@ -1013,6 +1029,11 @@ def build_readme(ctx: dict) -> str:
         f"(complete and fully proofread; see `core`). {s_all['multi_tile']:,} span more than one tile. "
         f"{ctx['excluded_count']:,} object(s) were excluded.",
         "",
+        "**Which rows to use:**",
+        "",
+        "- **Volume, surface area and shape:** rows with `core` = `true`.",
+        "- **Length:** rows with `core` = `true`, `length_status` = `measured` and an empty `length_note`.",
+        "",
         *readme_changes_lines(ctx["raw_excess"]),
         "## Scope: region only",
         "",
@@ -1099,14 +1120,18 @@ def build_readme(ctx: dict) -> str:
         "- **Outside the region** labels are unverified; see *Scope*.",
         f"- **Tile borders.** {s_all[STOPS_AT_TILE_BORDER]:,} listed mitochondria stop exactly at the border between "
         "two tiles, on at least one voxel, with nothing joined on the other side (`stops_at_tile_border`). They "
-        "are not core. Most often the neighbouring tile has no label there; the stitching cannot tell whether one "
-        "is missing or the mitochondrion really ends at the border.",
+        "are not core. Most often the neighbouring tile has no label there. We do not know why those labels are "
+        "absent, and some of these mitochondria may really end at the border. Labels may also be missing near "
+        "these borders in general, so counts and densities there may be too low: do not treat them as final.",
         (f"- **Minimum size.** {s_all[TOO_SMALL]:,} listed mitochondria have fewer than {ctx['min_voxels']:,} voxels, "
          "the minimum set for this delivery (`too_small`). They are not core."
          if ctx["min_voxels"] else "- **Minimum size.** None was set for this delivery, so `too_small` is always "
          "`false`."),
-        f"- **Doubtful lengths.** {s_all['length_noted']:,} listed mitochondria have a `length_note` from a reviewer; "
-        "their lengths are left out of the length statistics.",
+        (f"- **Doubtful lengths.** {s_all['length_noted']:,} listed mitochondria have a `length_note` from a reviewer; "
+         "their lengths are left out of the length statistics. The notes come from a review of core mitochondria "
+         "only: an empty `length_note` on a row that is not core does not mean its length was checked."
+         if ctx["lengths_reviewed"] else "- **Doubtful lengths.** No lengths were reviewed for this delivery, so "
+         "`length_note` is always empty."),
         *readme_length_status_lines(s_all),
         "- Seam decisions are human or rule judgements and can be wrong; a wrong yes joins two mitochondria, a "
         "wrong no splits one.",
@@ -1209,7 +1234,7 @@ def run_deliver(work, *, out=None, exclude_global_ids=None, overwrite: bool = Fa
         "excluded_count": len(excluded_rows), "max_crop_voxels": int(run["max_crop_voxels"]),
         "unproofread": list(run.get("unproofread_tiles", [])), "run": run, "tiles": tiles, "no_region": no_region,
         "revision": code_revision(), "raw_excess": raw_length_excess(rows),
-        "min_voxels": min_voxels, "border_run": border_run,
+        "min_voxels": min_voxels, "lengths_reviewed": bool(length_notes), "border_run": border_run,
         "generated_at": generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }
     out.mkdir(parents=True, exist_ok=True)

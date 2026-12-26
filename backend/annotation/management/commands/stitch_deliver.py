@@ -15,7 +15,7 @@ stitch_border_stops run after them. No tile is read. See docs/engineering/stitch
 from django.core.management.base import BaseCommand, CommandError
 
 from annotation.stitching import StitchingError
-from annotation.stitching_deliver import DELIVERY_FILES, LENGTH_NOTES, run_deliver
+from annotation.stitching_deliver import DELIVERY_FILES, LENGTH_NOTES, NOT_CORE_REASONS, run_deliver
 
 
 class Command(BaseCommand):
@@ -72,10 +72,9 @@ class Command(BaseCommand):
             f"{metrics['objects']['all']} mitochondria ({metrics['objects']['core']} core), "
             f"{len(result.excluded)} excluded -> {result.out}"
         )
-        self.stderr.write(
-            f"{metrics['stops_at_tile_border']['all']} stop at a tile border, {metrics['too_small']['all']} too small, "
-            f"{metrics['length_noted']['all']} with a length note"
-        )
+        for reason in NOT_CORE_REASONS:     # an object can have several
+            self.stderr.write(f"not core, {reason}: {metrics[reason]['all']}")
+        self.stderr.write(f"{metrics['length_noted']['all']} with a length note")
         if result.notes_not_listed:
             self.stderr.write(self.style.WARNING(
                 f"{len(result.notes_not_listed)} length note(s) are for objects this delivery does not list "
