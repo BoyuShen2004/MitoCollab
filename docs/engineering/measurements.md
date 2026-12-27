@@ -99,6 +99,38 @@ boundary component flags the whole ID. Such objects are probably cut off by the 
 and lengths describe only the visible part. The flag marks rows; it never
 removes them or changes their values.
 
+## One label, for the viewer
+
+`GET /api/tasks/<id>/labels/<label_id>/measurements/`
+(`annotation/label_measurement.py`) measures one label for the viewer's
+**Details** panel. It and the full run both call `measurements.measure_label_crop`,
+so their rows are identical. Access is `can_view_task`, as for `labels-summary`,
+and it reads the same file (`_visible_label_path`: the working copy, or the
+official label before a working copy exists). It never seeds or writes.
+
+- The response has `row` (every `MitoMeasurement` field), `reason`,
+  `voxel_size_nm_zyx`, `method`, `volume_id`, `volume_name` and `revision`, the
+  token `label-ids` and Save responses carry. `row.skipped_reason` can also be
+  `no_voxel_size` (count only, all physical values null) or `no_voxels`.
+- Errors carry `detail`: 400 for `?submission=` and unreadable files, 404 for an
+  unknown label, 409 when the file or voxel size changed while measuring, 503
+  when busy or when kimimaro or the temporary folder is unavailable.
+- Saves wait only while the crop is copied, not while it is measured.
+- One measurement runs at a time **per web process**; a second request waits 3 s
+  and then gets the 503. At most 256 rows are cached in memory, keyed by file
+  version, label, voxel size and `METHOD_VERSION`.
+- The first request in a process may scan the whole volume for its label index,
+  as `labels-summary` does.
+
+The browser keeps the list per task in memory (`features/viewer/labelDetails.ts`)
+and decides from `revision` and each Save's `changed_label_ids` which rows are
+out of date. **Measure selected** uses the same endpoint, one request at a time
+with a 250 ms pause; a 503 or 409 is asked again up to five times over 30 s. The
+limit of 200 per run is in the browser only. `ViewerReadApi.getLabelMeasurement` exists only on the signed-in
+API; its absence is what hides Details on shares and snapshots.
+
+## Scope and execution
+
 Measurements cover the **whole label volume**, without task-range or ROI
 clipping. They neither change labels nor save/submit/approve annotations.
 Unsaved browser edits and submission snapshots are not measurement inputs.

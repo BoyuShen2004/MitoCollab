@@ -81,6 +81,8 @@ import { labelColor, labelColorCss } from "./labelColor";
 import { BoundaryRepairReview, type RepairInput } from "./BoundaryRepairReview";
 import { cropLabels, type RepairBox, type RepairCandidate } from "./boundaryRepair";
 import BinarySplitReview from "./BinarySplitReview";
+import LabelDetailsPanel from "./LabelDetailsPanel";
+import { labelDetailsStore, useLabelDetails } from "./labelDetails";
 import LabelsPanel, { type KeptVerifiedRow, type LabelsScope } from "./LabelsPanel";
 import Labels3DPanel from "./Labels3DPanel";
 import AnnotateToolChrome from "./annotate/AnnotateToolChrome";
@@ -790,6 +792,18 @@ export default function AnnotationCanvas({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [authUser?.id, volumeId],
   );
+  // Measurements of single labels (the "Details" panel beside the Labels list).
+  const detailsStore = labelDetailsStore(`${authUser?.id ?? ""}:${taskId}`);
+  const details = useLabelDetails(detailsStore, taskId, api.getLabelMeasurement);
+  const canShowDetails = Boolean(api.getLabelMeasurement);
+  const { show: showLabelDetails, close: closeLabelDetails, measureMany: measureManyLabels } = details;
+  const [selectedLabelIds, setSelectedLabelIds] = useState<ReadonlySet<number>>(() => new Set());
+  useEffect(() => setSelectedLabelIds(new Set()), [taskId]);
+  const detailsOpen = details.open != null;
+  const openLabelDetails = useCallback((labelId: number) => {
+    setRightPanelOpen(true); // the panel lives in the right dock
+    showLabelDetails(labelId);
+  }, [showLabelDetails]);
   const chunkRendererRef = useRef<ChunkRenderedImageSource | null>(null);
   const chunkGenerationRef = useRef(0);
   const lastChunkNavigationRef = useRef<{ axis: Axis; index: number; at: number } | null>(null);
@@ -1272,6 +1286,20 @@ export default function AnnotationCanvas({
   }, [labelState.data, taskId]);
 
   const axisLen = axisLength(meta.data?.shape, axis);
+
+  useEffect(() => detailsStore.observeCounts(labelsSummaryRows), [detailsStore, labelsSummaryRows]);
+  // A label that was deleted or merged away cannot stay selected for measuring.
+  const listedLabelIdsRef = useRef<ReadonlySet<number>>(new Set());
+  useEffect(() => {
+    if (labelsSummaryRows.length === 0) return; // not loaded yet
+    const listed = new Set(labelsSummaryRows.map((row) => row.id));
+    const before = listedLabelIdsRef.current;
+    listedLabelIdsRef.current = listed;
+    setSelectedLabelIds((selected) => {
+      const kept = [...selected].filter((id) => listed.has(id) || !before.has(id));
+      return kept.length === selected.size ? selected : new Set(kept);
+    });
+  }, [labelsSummaryRows]);
 
   const labelsSummaryRequestRef = useRef(0);
   const refreshLabelsSummary = useCallback(() => {
@@ -2235,6 +2263,7 @@ export default function AnnotationCanvas({
         if (signal?.aborted) return;
         if (i !== indexRef.current || loadAxis !== axisRef.current) return;
         if (resp.revision) workingLabelRevisionRef.current = resp.revision;
+        detailsStore.observeRevision(resp.revision);
         // A stroke that finished after this fetch started owns the plane —
         // do not replace it with a pre-stroke server/cache response.
         if (
@@ -2519,6 +2548,7 @@ export default function AnnotationCanvas({
     }
 
     workingLabelRevisionRef.current = loaded[0].response.revision!;
+    detailsStore.observeRevision(loaded[0].response.revision);
     let reapplied = 0;
     let conflicts = 0;
     for (const { index: sliceIndex, response } of loaded) {
@@ -2568,6 +2598,7 @@ export default function AnnotationCanvas({
     const [height, width] = response.shape;
     const serverIds = decodeRuns(response.runs, height * width);
     if (response.revision) workingLabelRevisionRef.current = response.revision;
+    detailsStore.observeRevision(response.revision);
     const protectedIds = new Set(
       (summary.labels ?? [])
         .filter((row) => row.state === "verified")
@@ -2702,6 +2733,7 @@ export default function AnnotationCanvas({
             for (const plane of batch) {
               for (const id of Object.keys(plane.new_label_origins ?? {})) sentOriginIds.add(Number(id));
             }
+            detailsStore.recordSave(revision, res.revision, res.changed_label_ids);
             if (res.revision) {
               revision = res.revision;
               workingLabelRevisionRef.current = revision;
@@ -2750,6 +2782,7 @@ export default function AnnotationCanvas({
           // may have changed disk, so do not trust the collected ids alone.
           if (!(error instanceof ApiError && PRE_WRITE_REFUSALS.has(error.status))) {
             changeUnknown = true;
+            detailsStore.invalidate();
           }
           const reason = error instanceof ApiError && error.data && typeof error.data === "object"
             ? (error.data as { reason?: unknown }).reason
@@ -4626,7 +4659,7 @@ export default function AnnotationCanvas({
   // small: a handful of items, not a full command palette.
   const onContextMenu = useCallback(
     (e: React.MouseEvent) => {
-      if ((!editable && !onCommentLabel) || swapped) return;
+      if ((!editable && !onCommentLabel && !canShowDetails) || swapped) return;
       e.preventDefault();
       const pt = pixelFromEvent(e);
       const ids = idsRef.current;
@@ -4636,16 +4669,17 @@ export default function AnnotationCanvas({
         const v = ids[pt[0] * w + pt[1]];
         if (v > 0) labelId = v;
       }
-      // Review View comments attach to a concrete instance only. Background
-      // right-clicks do nothing rather than opening an empty editor.
+      // View offers only actions on a concrete instance (Details, review
+      // comments). Background right-clicks do nothing rather than opening an
+      // empty menu.
       if (!editable && labelId == null) return;
       setContextMenu({
         x: Math.max(8, Math.min(e.clientX, window.innerWidth - 176)),
-        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 480)),
+        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 510)),
         labelId,
       });
     },
-    [editable, onCommentLabel, swapped, pixelFromEvent],
+    [editable, onCommentLabel, canShowDetails, swapped, pixelFromEvent],
   );
 
   // Close the context menu on any click outside it (or Escape, handled in
@@ -5048,6 +5082,7 @@ export default function AnnotationCanvas({
     setResetRunning(true);
     try {
       await resetWorkingLabels(taskId);
+      detailsStore.invalidate();
       // Order matters: drop local state *before* reloading, so nothing can
       // re-stash a pending plane over the freshly restored mask.
       pendingSlicesRef.current.clear();
@@ -5721,6 +5756,7 @@ export default function AnnotationCanvas({
         return;
       }
       const reviewed = await reviewTrackingPreview(taskId, action);
+      detailsStore.invalidate();
       setTrackingPrompts(reviewed.items);
       setTrackingPendingReview(resolveTrackingPendingReview({ version: 1, items: reviewed.items }));
       trackPromptDraftRef.current = null;
@@ -6199,6 +6235,25 @@ export default function AnnotationCanvas({
         }
         return;
       }
+      if (e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // View has no other use for Escape, so the menu closes here; in
+        // Annotate the branches below own it.
+        if (contextMenu && !editable) {
+          setContextMenu(null);
+          return;
+        }
+        // Escape cancels what is in progress on the image first; only when
+        // there is nothing to cancel does it close Details. It then still
+        // falls through, so a prediction not drawn yet is cancelled as before.
+        const cancelsSomething = contextMenu != null
+          || (editable && !swapped && (trackPromptTool != null
+            ? trackPromptProposalRef.current != null || trackPromptBoxRef.current != null
+              || trackPromptPointsRef.current.points.length > 0
+            : AI_PREVIEW_TOOLS.includes(paintTool)
+              && (hasAiPreview || aiPointCount > 0 || boxDragRef.current != null)))
+          || document.querySelector('dialog[open], [role="dialog"]') != null;
+        if (detailsOpen && !cancelsSomething) closeLabelDetails();
+      }
       // Per-user tool shortcuts: Cmd+letter on macOS, Ctrl+letter elsewhere,
       // from the profile map (`accounts/shortcuts.py`). Checked before the
       // pass-through below, which is what otherwise handed every modified key
@@ -6328,6 +6383,9 @@ export default function AnnotationCanvas({
     undoTrackingPrompt,
     redoTrackingPrompt,
     annotateShortcuts,
+    aiPointCount,
+    detailsOpen,
+    closeLabelDetails,
   ]);
 
   // While Cmd/Ctrl is held: lock scroll so trackpad cannot pan mid-zoom.
@@ -7704,6 +7762,11 @@ export default function AnnotationCanvas({
         />
 
         <div className="labels-panel-slot">
+          <div
+            className="labels-panel-split"
+            data-wide={canvasGrid.dockLayout === "stacked" && gridRightW >= 400}
+            data-narrow={gridRightW < 260}
+          >
           <LabelsPanel
             scope={labelsScope}
             onScopeChange={setLabelsScope}
@@ -7729,6 +7792,11 @@ export default function AnnotationCanvas({
             onHideOutsideRegionChange={setHideOutsideRegion}
             regionMemberIds={roiVolumeIds}
             onLifecycleAction={handleLifecycleAction}
+            onDetails={canShowDetails ? openLabelDetails : undefined}
+            selectedIds={selectedLabelIds}
+            onSelectedIdsChange={setSelectedLabelIds}
+            onMeasureSelected={measureManyLabels}
+            measuring={details.run?.status === "running" ? details.run : null}
             lifecycleBusy={lifecycleBusy}
             keepListedVerified={keepListedVerified}
             onRefresh={() => {
@@ -7739,6 +7807,21 @@ export default function AnnotationCanvas({
             focusId={initialActiveId ?? null}
             pinActiveToTopToken={pinActiveToTopToken}
           />
+          {details.open && (
+            <LabelDetailsPanel
+              open={details.open}
+              entries={details.entries}
+              unsaved={dirty}
+              onShow={showLabelDetails}
+              onRemove={details.remove}
+              onClear={details.clear}
+              run={details.run}
+              onStop={details.stop}
+              onMeasureMany={measureManyLabels}
+              onClose={closeLabelDetails}
+            />
+          )}
+          </div>
         </div>
       </div>
 
@@ -7978,26 +8061,53 @@ export default function AnnotationCanvas({
                 >
                   {soloId === contextMenu.labelId ? "Unsolo" : "Solo"}
                 </button>
+                {canShowDetails && (
+                  <button
+                    className="secondary"
+                    aria-label={`Details of label ${contextMenu.labelId}`}
+                    onClick={() => {
+                      openLabelDetails(contextMenu.labelId as number);
+                      setContextMenu(null);
+                    }}
+                  >
+                    Details
+                  </button>
+                )}
               </div>
             </>
           )}
         </div>
       )}
-      {!editable && onCommentLabel && contextMenu?.labelId != null && (
+      {!editable && (onCommentLabel || canShowDetails) && contextMenu?.labelId != null && (
         <div
           ref={contextMenuRef}
           className="canvas-context-menu canvas-review-comment-menu"
           style={{ position: "fixed", left: contextMenu.x, top: contextMenu.y }}
         >
-          <button
-            type="button"
-            onClick={() => {
-              onCommentLabel(contextMenu.labelId as number);
-              setContextMenu(null);
-            }}
-          >
-            Comment on label #{contextMenu.labelId}
-          </button>
+          {onCommentLabel && (
+            <button
+              type="button"
+              onClick={() => {
+                onCommentLabel(contextMenu.labelId as number);
+                setContextMenu(null);
+              }}
+            >
+              Comment on label #{contextMenu.labelId}
+            </button>
+          )}
+          {canShowDetails && (
+            <button
+              type="button"
+              className="secondary"
+              aria-label={`Details of label ${contextMenu.labelId}`}
+              onClick={() => {
+                openLabelDetails(contextMenu.labelId as number);
+                setContextMenu(null);
+              }}
+            >
+              Details
+            </button>
+          )}
         </div>
       )}
     </div>

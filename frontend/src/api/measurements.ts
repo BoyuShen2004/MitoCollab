@@ -86,6 +86,22 @@ export function measurementCSV(volume: number, job: MeasurementJob): string {
 }
 
 
+/** One label measured on its own, for the viewer's Details panel. */
+export interface LabelMeasurement {
+  /** `volume_um3` is null without a voxel size; `skipped_reason` can also be
+   * `no_voxel_size` or `no_voxels`, explained in `reason`. */
+  row: Omit<MitoMeasurement, "volume_um3"> & { volume_um3: number | null };
+  reason: string;
+  voxel_size_nm_zyx: [number, number, number] | null;
+  method: string;
+  volume_id: number;
+  volume_name: string;
+  /** Revision of the saved labels measured, as in `LabelIdsResponse.revision`. */
+  revision: string;
+}
+export const getLabelMeasurement = (taskId: number, labelId: number, signal?: AbortSignal) =>
+  api.get<LabelMeasurement>(`/tasks/${taskId}/labels/${labelId}/measurements/`, signal);
+
 export interface MeasurementSpacing {
   voxel_size_um_zyx: [number | null, number | null, number | null];
   origins: Array<"registered" | "source_file" | "unknown">;

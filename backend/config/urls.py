@@ -11,7 +11,11 @@ from django.contrib import admin
 from django.urls import include, path, re_path
 from rest_framework.routers import DefaultRouter
 
-from annotation.measurement_api import VolumeMeasurementsView, VolumeMeasurementSpacingView
+from annotation.measurement_api import (
+    TaskLabelMeasurementsView,
+    VolumeMeasurementsView,
+    VolumeMeasurementSpacingView,
+)
 from .views import index, spa_index
 from accounts.api import (
     AnnotatorListView,
@@ -484,6 +488,11 @@ urlpatterns = [
         "api/tasks/<int:pk>/labels/<int:label_id>/lifecycle/",
         TaskLabelLifecycleView.as_view(),
         name="api-task-label-lifecycle",
+    ),
+    path(
+        "api/tasks/<int:pk>/labels/<int:label_id>/measurements/",
+        TaskLabelMeasurementsView.as_view(),
+        name="api-task-label-measurements",
     ),
     # --- Hard cases: project-scoped (auth) + public read-only (token) ------
     path(
