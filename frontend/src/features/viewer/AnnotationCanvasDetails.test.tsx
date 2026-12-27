@@ -142,6 +142,46 @@ describe("Details in the viewer", () => {
     expect(within(menu).getAllByRole("button").map((b) => b.textContent)).toEqual(["Comment on label #6", "Details"]);
   });
 
+  it.each(["view", "annotate"] as const)("measures the ticked labels in %s mode and leaves the viewer alone", async (mode) => {
+    await mount(mode);
+    const state = () => [(document.querySelector('input[title^="Go to z layer"]') as HTMLInputElement).value,
+      (screen.getByTitle(/^Zoom percent/) as HTMLInputElement).value,
+      document.querySelectorAll(".labels-row-active").length,
+      [...document.querySelectorAll(".tool-active")].map((e) => e.textContent).join()];
+    const before = state();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select label 6" }));
+    expect(state()).toEqual(before);
+    fireEvent.click(screen.getByRole("button", { name: "Measure selected (1)" }));
+    expect(await screen.findByText("Done. 1 of 1 measured.")).toBeTruthy();
+    expect(within(panel()!).getByRole("button", { name: "Copy All Mito (1)" })).toBeTruthy();
+    expect(state()).toEqual(before);
+    expect(hoisted.putLabelIds).not.toHaveBeenCalled();
+  });
+
+  it("offers no selecting or Details button where measurements are not offered", async () => {
+    await mount("view", { ...api, getLabelMeasurement: undefined });
+    expect(screen.queryByRole("checkbox", { name: /^Select label/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /[Dd]etails|Measure|Select all shown/ })).toBeNull();
+  });
+
+  it("stops the run and clears the selection when the task changes", async () => {
+    let signal: AbortSignal | undefined;
+    measure.mockImplementation((_task: number, _id: number, s: AbortSignal) => { signal = s; return new Promise(() => {}); });
+    const view = await mount("annotate");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select label 6" }));
+    fireEvent.click(screen.getByRole("button", { name: "Measure selected (1)" }));
+    expect(screen.getByText("0 of 1")).toBeTruthy();
+    task += 1;
+    view.rerender(
+      <MemoryRouter>
+        <AnnotationCanvas taskId={task} volumeId={3} zStart={0} zEnd={7} mode="annotate" editable api={api as never} />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(signal?.aborted).toBe(true));
+    expect(panel()).toBeNull();
+    expect(await screen.findByRole("button", { name: "Measure selected (0)" })).toBeTruthy();
+  });
+
   it("has no menu at all where measurements are not offered", async () => {
     await mount("view", { ...api, getLabelMeasurement: undefined });
     rightClickRow();

@@ -124,7 +124,9 @@ official label before a working copy exists). It never seeds or writes.
 
 The browser keeps the list per task in memory (`features/viewer/labelDetails.ts`)
 and decides from `revision` and each Save's `changed_label_ids` which rows are
-out of date. `ViewerReadApi.getLabelMeasurement` exists only on the signed-in
+out of date. **Measure selected** uses the same endpoint, one request at a time
+with a 250 ms pause; a 503 or 409 is asked again up to five times over 30 s. The
+limit of 200 per run is in the browser only. `ViewerReadApi.getLabelMeasurement` exists only on the signed-in
 API; its absence is what hides Details on shares and snapshots.
 
 ## Scope and execution

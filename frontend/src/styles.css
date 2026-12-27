@@ -2323,6 +2323,7 @@ button.dev-reset-btn:hover:not(:disabled) {
   contain: size;
 }
 .label-details-manual + .label-details-body { min-height: 0; }
+.labels-panel-split[data-narrow="true"] .label-details-run ~ .label-details-body { min-height: 1rem; }
 .label-details-values { margin: 0.2rem 0; }
 .label-details-values > div {
   display: flex;
@@ -2334,14 +2335,23 @@ button.dev-reset-btn:hover:not(:disabled) {
 .label-details-values dd { margin: 0; font-variant-numeric: tabular-nums; }
 .label-details-stale dd { color: var(--muted); text-decoration: line-through; }
 .label-details-note, .label-details-warning { color: var(--warn); }
-.label-details-actions, .label-details-manual { flex: 0 0 auto; }
+.label-details-actions, .label-details-manual, .label-details-run { flex: 0 0 auto; }
+.label-details-run {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.2rem 0.4rem;
+  padding: 0.2rem 0;
+  border-bottom: 1px solid var(--border);
+}
+.label-details-run progress { flex: 1 1 40px; min-width: 40px; max-width: 160px; height: 8px; }
 .label-details-actions {
   flex-wrap: wrap;
   gap: 0.2rem 0.3rem;
   padding: 0.2rem 0;
   border-bottom: 1px solid var(--border);
 }
-.label-details.card :is(.label-details-head, .label-details-actions) button {
+.label-details.card :is(.label-details-head, .label-details-actions, .label-details-run) button {
   min-height: 24px; /* over the editor's 32px: the bar must leave room for the values */
   padding: 1px 5px;
   white-space: nowrap;
@@ -2447,6 +2457,45 @@ button.dev-reset-btn:hover:not(:disabled) {
   box-shadow: inset 2px 0 0 var(--accent);
   border-radius: 3px;
   padding-left: 0.3rem;
+}
+/* Rows with a tick box and Details (signed-in viewers). Side by side in a wide
+   column; in a narrow one the buttons take a second line, so that nothing is
+   cut off. Every row has the same height, which the windowed list relies on. */
+.labels-panel:has(.labels-list-details) .labels-list-scroll { container-type: inline-size; }
+.labels-list-details li[data-row], .labels-list-details li.row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  gap: 2px 6px;
+}
+.labels-list-details .labels-row-tick { margin: 0; }
+.labels-list-details .labels-row-main { flex-wrap: nowrap; min-width: 0; overflow: hidden; white-space: nowrap; }
+.labels-list-details .labels-row-main > * { flex-shrink: 0; }
+.labels-list-details .labels-row-main > .labels-row-z { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.labels-list-details .labels-row-buttons { flex-wrap: nowrap; }
+.editor-shell .labels-list-details .labels-row-buttons button { min-height: 24px; white-space: nowrap; }
+.labels-panel .labels-row-details { padding: 1px 6px; }
+@container (max-width: 370px) {
+  .labels-list-details li[data-row], .labels-list-details li.row { grid-template-columns: 16px minmax(0, 1fr); }
+  .labels-list-details .labels-row-buttons { grid-column: 1 / -1; }
+}
+/* Narrowest columns: the layer range and "vox" stay in the row's tooltip. */
+@container (max-width: 210px) {
+  .labels-list-details li[data-row], .labels-list-details li.row { column-gap: 4px; }
+  .labels-list-details .labels-row-main { gap: 3px !important; font-size: 0.75rem; } /* over the row's inline gap */
+  .labels-list-details .labels-row-unit { display: none; }
+  .labels-list-details .labels-row-main > .labels-row-z { display: none; }
+}
+.labels-select-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.2rem 0.3rem;
+  margin: 0 0 0.3rem;
+}
+.editor-shell .labels-panel .labels-select-bar button {
+  min-height: 24px;
+  padding: 1px 6px;
+  white-space: nowrap;
 }
 .labels-scope-tabs {
   margin: 0.22rem 0 0 !important;

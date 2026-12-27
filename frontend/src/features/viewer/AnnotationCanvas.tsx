@@ -796,7 +796,9 @@ export default function AnnotationCanvas({
   const detailsStore = labelDetailsStore(`${authUser?.id ?? ""}:${taskId}`);
   const details = useLabelDetails(detailsStore, taskId, api.getLabelMeasurement);
   const canShowDetails = Boolean(api.getLabelMeasurement);
-  const { show: showLabelDetails, close: closeLabelDetails } = details;
+  const { show: showLabelDetails, close: closeLabelDetails, measureMany: measureManyLabels } = details;
+  const [selectedLabelIds, setSelectedLabelIds] = useState<ReadonlySet<number>>(() => new Set());
+  useEffect(() => setSelectedLabelIds(new Set()), [taskId]);
   const detailsOpen = details.open != null;
   const openLabelDetails = useCallback((labelId: number) => {
     setRightPanelOpen(true); // the panel lives in the right dock
@@ -1286,6 +1288,18 @@ export default function AnnotationCanvas({
   const axisLen = axisLength(meta.data?.shape, axis);
 
   useEffect(() => detailsStore.observeCounts(labelsSummaryRows), [detailsStore, labelsSummaryRows]);
+  // A label that was deleted or merged away cannot stay selected for measuring.
+  const listedLabelIdsRef = useRef<ReadonlySet<number>>(new Set());
+  useEffect(() => {
+    if (labelsSummaryRows.length === 0) return; // not loaded yet
+    const listed = new Set(labelsSummaryRows.map((row) => row.id));
+    const before = listedLabelIdsRef.current;
+    listedLabelIdsRef.current = listed;
+    setSelectedLabelIds((selected) => {
+      const kept = [...selected].filter((id) => listed.has(id) || !before.has(id));
+      return kept.length === selected.size ? selected : new Set(kept);
+    });
+  }, [labelsSummaryRows]);
 
   const labelsSummaryRequestRef = useRef(0);
   const refreshLabelsSummary = useCallback(() => {
@@ -7751,6 +7765,7 @@ export default function AnnotationCanvas({
           <div
             className="labels-panel-split"
             data-wide={canvasGrid.dockLayout === "stacked" && gridRightW >= 400}
+            data-narrow={gridRightW < 260}
           >
           <LabelsPanel
             scope={labelsScope}
@@ -7778,6 +7793,10 @@ export default function AnnotationCanvas({
             regionMemberIds={roiVolumeIds}
             onLifecycleAction={handleLifecycleAction}
             onDetails={canShowDetails ? openLabelDetails : undefined}
+            selectedIds={selectedLabelIds}
+            onSelectedIdsChange={setSelectedLabelIds}
+            onMeasureSelected={measureManyLabels}
+            measuring={details.run?.status === "running" ? details.run : null}
             lifecycleBusy={lifecycleBusy}
             keepListedVerified={keepListedVerified}
             onRefresh={() => {
@@ -7796,6 +7815,9 @@ export default function AnnotationCanvas({
               onShow={showLabelDetails}
               onRemove={details.remove}
               onClear={details.clear}
+              run={details.run}
+              onStop={details.stop}
+              onMeasureMany={measureManyLabels}
               onClose={closeLabelDetails}
             />
           )}

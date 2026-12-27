@@ -104,10 +104,11 @@ surface are of the largest one. Components smaller
 than 100 voxels count toward volume but are excluded from skeletonization, so
 an object made only of them has a volume and no length.
 
-## Measure one mitochondrion in the viewer
+## Measure mitochondria in the viewer
 
-To check a single label without a full run, right-click it in the Labels list or
-on the image and choose **Details**. Anyone signed in who can open the task can
+To check a single label without a full run, press **Details** on its row in the
+Labels list, or right-click the row or the label on the image and choose
+**Details**. Anyone signed in who can open the task can
 do this; no manager run is needed. The numbers are the same as a full run on the
 saved working draft gives for that label.
 
@@ -132,20 +133,44 @@ The same number in another volume is a different object. For Nag, these IDs are
 also **not** the `mito_id` values of the stitched delivery, which were given to
 objects after joining tiles. Do not match the two tables by ID.
 
+### Measure several at once
+
+1. In the Labels list, tick the mitochondria you want. Shift-click ticks
+   everything between two rows. **Select all shown** ticks every label listed
+   under the current tab, search and filters, also those you would have to
+   scroll to. Ticking does not change the active label or the layer.
+2. Press **Measure selected**. The Details panel opens and lists them one by one.
+
+- Rows that are already measured and up to date are skipped. Out-of-date rows are
+  measured again.
+- The panel shows progress, such as **12 of 40**. **Stop** ends the run and keeps
+  the finished rows. **Copy All Mito** is off until the run ends.
+- You can keep annotating. If you save, the rows of the labels you changed are
+  marked out of date. Closing the panel does not stop the run: press
+  **Measuring** in the Labels list to see it again. Opening another task,
+  switching between View and Annotate, or leaving the page stops it.
+- If the server is busy, the run waits and tries again. If one mitochondrion
+  fails, the run carries on, then lists the IDs that failed with **Try again**.
+- One run measures at most 200. For more, ask a manager to run the full
+  measurement on the Measurements page and export a CSV.
+
 ### Copy into a spreadsheet
 
-Each mitochondrion you open is added to a list for the task, one row per ID.
+Each mitochondrion you measure is added to a list for the task, one row per ID.
 Remove a row with **✕** or empty the list with **Clear all**. The list is kept
 while you move between View and Annotate, and is lost when you reload or close
 the browser page.
 
 The copy buttons stay at the top of the panel while the values scroll.
-**Copy this row** and **Copy all rows** copy tab-separated text for Excel or
+**Copy This Mito** and **Copy All Mito** copy tab-separated text for Excel or
 Google Sheets: click a cell and paste. **Include headers** adds a first row with
 names and units. Columns are volume name, mito ID, volume (um3), length (um),
 mean and largest width (nm), surface area (um2), sphericity, tortuosity, branch
-points, voxel count, touches edge, and a note with the remarks above.
+points, voxel count, touches edge, and a note with the remarks above. Rows are in
+order of mito ID.
 
+- Measurements are rounded to 6 significant digits. Mito ID, voxel count and
+  branch points are exact.
 - Values that are not available are empty cells.
 - Numbers use a decimal point and no thousands separators. If your spreadsheet
   is set to decimal commas, change its locale before pasting.

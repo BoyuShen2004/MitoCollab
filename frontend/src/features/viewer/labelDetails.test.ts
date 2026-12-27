@@ -1,10 +1,10 @@
 import { act, renderHook } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../api/client";
 import type { LabelMeasurement } from "../../api/measurements";
 import { labelMeasurement, NOT_MEASURED } from "../../test/labelMeasurement";
 import {
-  EDGE_NOTE, LabelDetailsStore, labelDetailsTSV, measurementNotes, OUTDATED_NOTE, plainNumber, textCell,
+  EDGE_NOTE, LabelDetailsStore, labelDetailsTSV, MAX_RUN, measurementNotes, OUTDATED_NOTE, plainNumber, textCell,
   UNSAVED_NOTE, useLabelDetails, type LabelDetailsEntry,
 } from "./labelDetails";
 
@@ -47,6 +47,20 @@ describe("copied table", () => {
     expect(plainNumber(1234567.25)).toBe("1234567.25");
     expect(plainNumber(0)).toBe("0");
     expect([plainNumber(null), plainNumber(undefined), plainNumber(NaN)]).toEqual(["", "", ""]);
+  });
+
+  it("orders the rows by mito ID", () => {
+    const text = labelDetailsTSV([12, 3, 101, 20].map((id) => entry(labelMeasurement(id))), { headers: false });
+    expect(cells(text).map((row) => row[1])).toEqual(["3", "12", "20", "101"]);
+  });
+
+  it("rounds measurements to 6 significant digits but not IDs and counts", () => {
+    const [row] = cells(labelDetailsTSV([entry(labelMeasurement(12345678, {
+      volume_um3: 0.0865440123, length_um: 1.7102977719, width_mean_nm: 258.9031730147, width_max_nm: 1234567.8,
+      surface_area_um2: 1.5e-7, sphericity: 0.66736030374, tortuosity: 1, branch_points: 0, voxel_count: 123456789,
+    }))], { headers: false }));
+    expect(row.slice(1, 11)).toEqual(["12345678", "0.086544", "1.7103", "258.903", "1234570", "0.00000015", "0.66736",
+      "1", "0", "123456789"]);
   });
 
   it.each(["=1+1", "+A1", "-2", "@SUM(A1)", " \t=1+1"])("keeps the volume name %j as text", (name) => {
@@ -203,5 +217,175 @@ describe("opening mitochondria", () => {
     await act(async () => pending.get(5)!.reject(new ApiError(404, "Label 5 is not in the saved labels.", null)));
     expect(result.current.open).toMatchObject({ error: "Label 5 is not in the saved labels.", notSaved: true });
     expect(result.current.entries[0].outdated).toBe(true);
+  });
+});
+
+describe("measuring several mitochondria", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+  const busy = () => new ApiError(503, "Another label is being measured right now.", null);
+  function setup(answer: (id: number) => Promise<LabelMeasurement> = async (id) => labelMeasurement(id)) {
+    let inFlight = 0;
+    const seen = { most: 0 };
+    const measure = vi.fn(async (_task: number, id: number, _signal?: AbortSignal) => {
+      seen.most = Math.max(seen.most, ++inFlight);
+      try { return await answer(id); } finally { inFlight -= 1; }
+    });
+    const store = new LabelDetailsStore();
+    const view = renderHook((props: { task: number; store: LabelDetailsStore }) =>
+      useLabelDetails(props.store, props.task, measure), { initialProps: { task: 4, store } });
+    return { ...view, measure, store, seen, asked: () => measure.mock.calls.map((call) => call[1]) };
+  }
+  const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const ids = (entries: LabelDetailsEntry[]) => entries.map((e) => e.id);
+
+  it("asks one at a time, with a pause, and adds every row", async () => {
+    const { result, asked, seen } = setup();
+    act(() => { void result.current.measureMany([9, 5, 7, 5]); });
+    await pass(0);
+    expect(asked()).toEqual([5]);
+    expect(result.current.open).toMatchObject({ id: null });
+    expect(result.current.run).toMatchObject({ status: "running", done: 1, total: 3 });
+    await pass(200);
+    expect(asked()).toEqual([5]);
+    await pass(100);
+    expect(asked()).toEqual([5, 7]);
+    await pass(1000);
+    expect(result.current.run).toMatchObject({ status: "finished", done: 3, total: 3, failed: [] });
+    expect(ids(result.current.entries)).toEqual([5, 7, 9]);
+    expect(seen.most).toBe(1);
+  });
+
+  it("skips rows that are up to date and measures out-of-date rows again", async () => {
+    const { result, asked, store } = setup(async (id) => labelMeasurement(id, {}, { revision: "r2" }));
+    act(() => {
+      store.observeRevision("r1");
+      for (const id of [5, 6]) store.add(id, labelMeasurement(id), store.begin());
+      store.recordSave("r1", "r2", [6]);
+    });
+    act(() => { void result.current.measureMany([5, 6, 7]); });
+    await pass(2000);
+    expect(asked()).toEqual([6, 7]);
+    expect(result.current.run).toMatchObject({ status: "finished", total: 2, skipped: 1 });
+    expect(result.current.entries.some((e) => e.outdated)).toBe(false);
+    act(() => { void result.current.measureMany([5, 6, 7]); });
+    await pass(2000);
+    expect(asked()).toEqual([6, 7]);
+    expect(result.current.run).toMatchObject({ status: "finished", total: 0, skipped: 3 });
+  });
+
+  it("marks rows a save touches during the run, and only those", async () => {
+    const { result, store } = setup();
+    act(() => store.observeRevision("r1"));
+    act(() => { void result.current.measureMany([5, 6]); });
+    await pass(0);
+    act(() => store.recordSave("r1", "r2", [5]));
+    await pass(2000);
+    expect(result.current.entries.map((e) => [e.id, e.outdated])).toEqual([[5, true], [6, false]]);
+  });
+
+  it("stops, keeps the finished rows and ignores the late response", async () => {
+    let finish!: (m: LabelMeasurement) => void;
+    const { result, asked, measure } = setup((id) =>
+      (id === 6 ? new Promise((resolve) => { finish = resolve; }) : Promise.resolve(labelMeasurement(id))));
+    act(() => { void result.current.measureMany([5, 6, 7]); });
+    await pass(1000);
+    act(() => result.current.stop());
+    expect(measure.mock.calls[1][2]?.aborted).toBe(true);
+    await act(async () => finish(labelMeasurement(6)));
+    await pass(5000);
+    expect(asked()).toEqual([5, 6]);
+    expect(ids(result.current.entries)).toEqual([5]);
+    expect(result.current.run).toMatchObject({ status: "stopped", done: 1, total: 3 });
+  });
+
+  it("waits and asks again when the server is busy", async () => {
+    let refusals = 2;
+    const { result, asked } = setup(async (id) => {
+      if (id === 6 && refusals-- > 0) throw busy();
+      return labelMeasurement(id);
+    });
+    act(() => { void result.current.measureMany([5, 6, 7]); });
+    await pass(300);
+    expect(result.current.run).toMatchObject({ waiting: true, done: 1 });
+    await pass(60_000);
+    expect(asked()).toEqual([5, 6, 6, 6, 7]);
+    expect(result.current.run).toMatchObject({ status: "finished", done: 3, failed: [], waiting: false });
+  });
+
+  it("does not wait through every mitochondrion when the server stays unavailable", async () => {
+    const { result, asked } = setup(async () => { throw busy(); });
+    act(() => { void result.current.measureMany([5, 6, 7]); });
+    await pass(60_000);
+    expect(asked()).toEqual([5, 5, 5, 5, 5, 5, 6, 7]);
+    expect(result.current.run?.failed.map((f) => f.id)).toEqual([5, 6, 7]);
+  });
+
+  it("carries on after a failure, lists it, and can try it again", async () => {
+    let broken = true;
+    const { result, asked } = setup(async (id) => {
+      if (id === 17 && broken) throw new ApiError(500, "This label could not be measured.", null);
+      return labelMeasurement(id);
+    });
+    const many = Array.from({ length: 40 }, (_, i) => i + 1);
+    act(() => { void result.current.measureMany(many); });
+    await pass(30_000);
+    expect(result.current.run).toMatchObject({
+      status: "finished", done: 40, failed: [{ id: 17, message: "This label could not be measured." }] });
+    expect(ids(result.current.entries)).toEqual(many.filter((id) => id !== 17));
+    broken = false;
+    act(() => { void result.current.measureMany(result.current.run!.failed.map((f) => f.id)); });
+    await pass(1000);
+    expect(asked().slice(40)).toEqual([17]);
+    expect(result.current.run).toMatchObject({ status: "finished", failed: [] });
+    expect(result.current.entries).toHaveLength(40);
+  });
+
+  it("measures 200 but refuses 201 before asking for any", async () => {
+    const { result, measure, store } = setup();
+    const many = Array.from({ length: MAX_RUN + 1 }, (_, i) => i + 1);
+    act(() => { void result.current.measureMany(many); });
+    await pass(1000);
+    expect(measure).not.toHaveBeenCalled();
+    expect(result.current.run).toMatchObject({ status: "too_many", total: 201 });
+    // One of them is up to date already, so 200 are left to measure.
+    act(() => store.add(1, labelMeasurement(1), store.begin()));
+    act(() => { void result.current.measureMany(many); });
+    await pass(60_000);
+    expect(measure).toHaveBeenCalledTimes(200);
+    expect(result.current.run).toMatchObject({ status: "finished", total: 200, skipped: 1 });
+  });
+
+  it.each(["another task opens", "the page is left"])("stops when %s", async (what) => {
+    const { result, rerender, unmount, asked, store, measure } = setup();
+    act(() => { void result.current.measureMany([5, 6, 7]); });
+    await pass(0);
+    const other = new LabelDetailsStore();
+    if (what === "the page is left") unmount();
+    else rerender({ task: 5, store: other });
+    await pass(5000);
+    expect(asked()).toEqual([5]);
+    expect(measure.mock.calls[0][2]?.aborted).toBe(true);
+    expect(ids(store.getSnapshot())).toEqual([5]);
+    expect(other.getSnapshot()).toEqual([]);
+    if (what !== "the page is left") expect([result.current.open, result.current.run]).toEqual([null, null]);
+  });
+
+  it("goes on when the panel closes or one mitochondrion is opened, still one request at a time", async () => {
+    const { result, seen, asked } = setup(async (id) => {
+      await new Promise((resolve) => { setTimeout(resolve, 500); });
+      return labelMeasurement(id);
+    });
+    act(() => { void result.current.measureMany([5, 6, 7]); });
+    await pass(100);
+    act(() => result.current.show(20));
+    await pass(1000);
+    expect(result.current.open).toMatchObject({ id: 20, loading: false });
+    act(() => result.current.close());
+    expect(result.current.run?.status).toBe("running");
+    await pass(5000);
+    expect(asked()).toEqual([5, 20, 6, 7]);
+    expect(seen.most).toBe(1);
+    expect(ids(result.current.entries)).toEqual([5, 6, 7, 20]);
   });
 });

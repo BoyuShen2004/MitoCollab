@@ -29,10 +29,20 @@ const STATE_ORDER: Record<LabelLifecycleState, number> = { proposed: 0, edited: 
  * only in a `title=` tooltip on "All" rows, not shown at all on "This
  * slice" rows. Compact `k` form above 10,000 (still exact below that,
  * where the digit count is short enough to just show outright). */
-function formatVoxelCount(n: number): string {
-  if (n >= 10000) return `${(n / 1000).toFixed(1)}k vox`;
-  return `${n.toLocaleString()} vox`;
+function VoxelCount({ n }: { n: number }) {
+  return (
+    <>
+      {n >= 10000 ? `${(n / 1000).toFixed(1)}k` : n.toLocaleString()}
+      <span className="labels-row-unit"> vox</span>
+    </>
+  );
 }
+
+/** A mouse click must not take the keyboard from the canvas: the next shortcut
+ * belongs to the viewer. Tab still reaches every control. */
+const keepFocus = (event: React.MouseEvent) => event.preventDefault();
+
+const NONE_SELECTED: ReadonlySet<number> = new Set();
 
 export default function LabelsPanel({
   scope,
@@ -59,6 +69,10 @@ export default function LabelsPanel({
   regionMemberIds = null,
   onLifecycleAction,
   onDetails,
+  selectedIds = NONE_SELECTED,
+  onSelectedIdsChange,
+  onMeasureSelected,
+  measuring = null,
   lifecycleBusy = null,
   keepListedVerified = null,
   focus3DId = null,
@@ -99,6 +113,12 @@ export default function LabelsPanel({
   onLifecycleAction: (labelId: number, action: LabelLifecycleAction) => void;
   /** Open a label's measurements. Absent where they are not available. */
   onDetails?: (labelId: number) => void;
+  /** Labels ticked for measuring: unrelated to the active label. */
+  selectedIds?: ReadonlySet<number>;
+  onSelectedIdsChange?: (ids: Set<number>) => void;
+  /** Measure the ticked labels; during a run, show its progress. */
+  onMeasureSelected?: (ids: number[]) => void;
+  measuring?: { done: number; total: number } | null;
   /** The label the 3D view is focused on (its 3D button is highlighted). */
   focus3DId?: number | null;
   /** Verify/Unverify request in flight: both buttons disabled, label shows progress. */
@@ -200,6 +220,51 @@ export default function LabelsPanel({
   }, [rows, filterText, hideVerified, keptId, keepListedVerified, outsideRegion, showFilter, sortMode]);
 
   const activeRow = rowsById.get(activeId);
+
+  /** What the current tab, search and filters list, also outside the scrolled part. */
+  const shownIds = useMemo(
+    () => (scope === "slice" ? filteredSlice : visibleAllRows.map((row) => row.id)),
+    [scope, filteredSlice, visibleAllRows],
+  );
+  const selectedNotShown = useMemo(() => {
+    const shown = new Set(shownIds);
+    return [...selectedIds].filter((id) => !shown.has(id)).length;
+  }, [selectedIds, shownIds]);
+  const lastTickedRef = useRef<number | null>(null);
+  const tick = (id: number, checked: boolean, range: boolean) => {
+    const next = new Set(selectedIds);
+    const from = range && lastTickedRef.current != null ? shownIds.indexOf(lastTickedRef.current) : -1;
+    const to = shownIds.indexOf(id);
+    if (from >= 0 && to >= 0) {
+      for (const each of shownIds.slice(Math.min(from, to), Math.max(from, to) + 1)) next.add(each);
+    } else if (checked) next.add(id);
+    else next.delete(id);
+    lastTickedRef.current = id;
+    onSelectedIdsChange?.(next);
+  };
+  const tickBox = (id: number) => onDetails && (
+    <input
+      type="checkbox"
+      className="labels-row-tick"
+      aria-label={`Select label ${id}`}
+      title="Select for measuring (Shift-click selects a range)"
+      checked={selectedIds.has(id)}
+      onMouseDown={keepFocus}
+      onChange={(event) => tick(id, event.target.checked, (event.nativeEvent as MouseEvent).shiftKey === true)}
+    />
+  );
+  const detailsButton = (id: number) => onDetails && (
+    <button
+      type="button"
+      className="secondary labels-row-details"
+      aria-label={`Show details of label ${id}`}
+      title="Show this label's measurements"
+      onMouseDown={keepFocus}
+      onClick={() => onDetails(id)}
+    >
+      Details
+    </button>
+  );
 
   useEffect(() => {
     if (!rowMenu) return;
@@ -490,6 +555,26 @@ export default function LabelsPanel({
         }}
         style={{ margin: "0.5rem 0" }}
       />
+      {onDetails && (
+        <div className="labels-select-bar" role="group" aria-label="Measure several labels">
+          <button type="button" className="secondary" disabled={shownIds.length === 0}
+            title="Select every label listed under the current tab, search and filters"
+            onMouseDown={keepFocus}
+            onClick={() => onSelectedIdsChange?.(new Set([...selectedIds, ...shownIds]))}>
+            Select all shown
+          </button>
+          <button type="button" className="secondary" disabled={selectedIds.size === 0}
+            onMouseDown={keepFocus} onClick={() => onSelectedIdsChange?.(new Set())}>
+            Clear selection
+          </button>
+          <button type="button" disabled={selectedIds.size === 0 && !measuring}
+            title={measuring ? "Show the progress" : "Measure the selected labels and list them in Details"}
+            onMouseDown={keepFocus} onClick={() => onMeasureSelected?.([...selectedIds])}>
+            {measuring ? `Measuring: ${measuring.done} of ${measuring.total}` : `Measure selected (${selectedIds.size})`}
+          </button>
+          {selectedNotShown > 0 && <span className="muted">{selectedNotShown} selected not shown</span>}
+        </div>
+      )}
       </div>
 
       <div className="labels-list-scroll" ref={panelRef}>
@@ -542,7 +627,7 @@ export default function LabelsPanel({
           {sliceInstances.length > 0 && filteredSlice.length === 0 && (
             <p className="muted">No instance matches "{filterText}".</p>
           )}
-          <ul className="labels-list">
+          <ul className={`labels-list${onDetails ? " labels-list-details" : ""}`}>
             {filteredSlice.map((id) => (
               <li
                 key={id}
@@ -550,8 +635,9 @@ export default function LabelsPanel({
                 ref={id === activeId ? activeRowRef : id === focusId ? focusRowRef : undefined}
                 className={`row spread${id === activeId ? " labels-row-active" : ""}`}
               >
+                {tickBox(id)}
                 <span
-                  className="row"
+                  className="row labels-row-main"
                   style={{ gap: 6, alignItems: "center" }}
                   title="Center this label in 2D"
                   onClick={() => onSelectLabel(id)}
@@ -560,10 +646,10 @@ export default function LabelsPanel({
                   {id}
                   <StateDot row={rowsById.get(id)} />
                   <span className="muted labels-row-size">
-                    {rowsById.has(id) ? formatVoxelCount(rowsById.get(id)!.voxel_count) : "—"}
+                    {rowsById.has(id) ? <VoxelCount n={rowsById.get(id)!.voxel_count} /> : "—"}
                   </span>
                 </span>
-                <span className="row" style={{ gap: 4 }}>
+                <span className="row labels-row-buttons" style={{ gap: 4 }}>
                   <LabelViewButtons
                     id={id}
                     pinnedIds={pinnedIds}
@@ -574,6 +660,7 @@ export default function LabelsPanel({
                     onToggleSolo={onToggleSolo}
                     onToggleHidden={onToggleHidden}
                   />
+                  {detailsButton(id)}
                 </span>
               </li>
             ))}
@@ -586,7 +673,7 @@ export default function LabelsPanel({
             <p className="muted">No label matches the current filters.</p>
           )}
           <ul
-            className={`labels-list${virtual.enabled ? " labels-list-virtual" : ""}`}
+            className={`labels-list${onDetails ? " labels-list-details" : ""}${virtual.enabled ? " labels-list-virtual" : ""}`}
             ref={allListRef}
           >
             {virtual.padTop > 0 && (
@@ -600,8 +687,9 @@ export default function LabelsPanel({
                 ref={row.id === activeId ? activeRowRef : row.id === focusId ? focusRowRef : undefined}
                 className={`row spread${row.id === activeId ? " labels-row-active" : ""}`}
               >
+                {tickBox(row.id)}
                 <span
-                  className="row"
+                  className="row labels-row-main"
                   style={{ gap: 6, alignItems: "center", cursor: "pointer" }}
                   title={`${row.voxel_count} voxels · z ${displayLayerRange(row.z_start, row.z_end)} · ${row.state} (${row.origin}) · Center in 2D`}
                   onClick={() => onSelectLabel(row.id)}
@@ -609,7 +697,7 @@ export default function LabelsPanel({
                   <Swatch id={row.id} />
                   {row.id}
                   <StateDot row={row} />
-                  <span className="muted labels-row-size">{formatVoxelCount(row.voxel_count)}</span>
+                  <span className="muted labels-row-size"><VoxelCount n={row.voxel_count} /></span>
                   <span
                     className="muted labels-row-z"
                     style={{ fontSize: "0.68rem", cursor: row.voxel_count > 0 ? "pointer" : "default" }}
@@ -625,7 +713,7 @@ export default function LabelsPanel({
                     {row.voxel_count > 0 ? `z${displayLayerRange(row.z_start, row.z_end)}` : "no voxels"}
                   </span>
                 </span>
-                <span className="row" style={{ gap: 4 }}>
+                <span className="row labels-row-buttons" style={{ gap: 4 }}>
                   <LabelViewButtons
                     id={row.id}
                     pinnedIds={pinnedIds}
@@ -636,6 +724,7 @@ export default function LabelsPanel({
                     onToggleSolo={onToggleSolo}
                     onToggleHidden={onToggleHidden}
                   />
+                  {detailsButton(row.id)}
                 </span>
               </li>
             ))}

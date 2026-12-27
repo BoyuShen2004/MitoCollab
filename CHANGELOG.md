@@ -5,9 +5,11 @@ follows semantic versioning for tagged releases.
 
 ## Unreleased
 
-- New **Details** in the viewer: right-click a label in the Labels list or on
-  the image to see that mitochondrion's measurements, in View and Annotate, and
-  copy them into Excel or Google Sheets. It measures the saved labels, marks
+- New **Details** in the viewer: press Details on a row of the Labels list, or
+  right-click a label there or on the image, to see that mitochondrion's
+  measurements, in View and Annotate, and copy them into Excel or Google Sheets.
+  Tick several labels and press **Measure selected** to measure up to 200 in one
+  go. It measures the saved labels, marks
   numbers out of date when the label changes, and is not offered on public
   shares, hard-case share links or submission snapshots. IDs belong to one
   volume; for Nag they are not the IDs in the stitched delivery. New read-only

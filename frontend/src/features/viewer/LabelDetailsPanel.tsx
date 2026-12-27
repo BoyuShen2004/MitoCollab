@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import {
   labelDetailsTSV,
+  MAX_RUN,
   measurementNotes,
   OUTDATED_NOTE,
   UNSAVED_NOTE,
   type LabelDetailsEntry,
+  type LabelDetailsRun,
   type OpenLabelDetails,
 } from "./labelDetails";
 
@@ -19,7 +21,9 @@ const keepFocus = (event: React.MouseEvent) => event.preventDefault();
  * One mitochondrion's measurements and the list of those opened so far, docked
  * beside the Labels list. Keys pressed inside never reach the viewer.
  */
-export default function LabelDetailsPanel({ open, entries, unsaved, onShow, onRemove, onClear, onClose }: {
+export default function LabelDetailsPanel({
+  open, entries, unsaved, onShow, onRemove, onClear, onClose, run = null, onStop, onMeasureMany,
+}: {
   open: OpenLabelDetails;
   entries: LabelDetailsEntry[];
   /** The volume has edits that are not saved yet. */
@@ -28,19 +32,33 @@ export default function LabelDetailsPanel({ open, entries, unsaved, onShow, onRe
   onRemove: (id: number) => void;
   onClear: () => void;
   onClose: () => void;
+  /** Measuring several mitochondria: its progress, or how the last run ended. */
+  run?: LabelDetailsRun | null;
+  onStop?: () => void;
+  onMeasureMany?: (ids: number[]) => void;
 }) {
   const [includeHeaders, setIncludeHeaders] = useState(true);
   const [copied, setCopied] = useState("");
   const [manualText, setManualText] = useState<string | null>(null);
   const copyRef = useRef(0);
+  const lastCopyRef = useRef<{ what: "one" | "table"; text: string } | null>(null);
   const manualRef = useRef<HTMLTextAreaElement | null>(null);
   const entry = entries.find((candidate) => candidate.id === open.id);
 
-  // What was copied no longer matches the panel once the rows change.
+  const running = run?.status === "running";
+  const textOf = (what: "one" | "table") => labelDetailsTSV(
+    what === "table" ? entries : entry ? [entry] : [], { headers: includeHeaders, unsaved });
+
+  // Drop "Copied" (or the text to copy) once it no longer matches the panel.
   useEffect(() => {
+    const last = lastCopyRef.current;
+    if (!last || textOf(last.what) === last.text) return;
+    lastCopyRef.current = null;
     copyRef.current += 1;
     setCopied("");
     setManualText(null);
+    // textOf reads exactly the values below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entries, open.id, includeHeaders, unsaved]);
 
   useEffect(() => {
@@ -49,9 +67,11 @@ export default function LabelDetailsPanel({ open, entries, unsaved, onShow, onRe
     manualRef.current?.select();
   }, [manualText]);
 
-  const copy = async (rows: LabelDetailsEntry[]) => {
+  const copy = async (what: "one" | "table") => {
     const attempt = ++copyRef.current;
-    const text = labelDetailsTSV(rows, { headers: includeHeaders, unsaved });
+    const count = what === "table" ? entries.length : 1;
+    const text = textOf(what);
+    lastCopyRef.current = { what, text };
     setCopied("");
     setManualText(null);
     let worked = true;
@@ -62,7 +82,7 @@ export default function LabelDetailsPanel({ open, entries, unsaved, onShow, onRe
       worked = false;
     }
     if (attempt !== copyRef.current) return;
-    if (worked) setCopied(rows.length === 1 ? "Copied 1 row" : `Copied ${rows.length} rows`);
+    if (worked) setCopied(count === 1 ? "Copied 1 row" : `Copied ${count} rows`);
     else setManualText(text);
   };
 
@@ -87,10 +107,11 @@ export default function LabelDetailsPanel({ open, entries, unsaved, onShow, onRe
       {/* Outside the scrolling body: copying must never need a scroll. */}
       <div className="row label-details-actions">
         <button type="button" className="label-details-copy" onMouseDown={keepFocus} disabled={!entry || open.loading}
-          onClick={() => entry && void copy([entry])}>Copy this row</button>
+          onClick={() => void copy("one")}>Copy This Mito</button>
         <button type="button" className="secondary" onMouseDown={keepFocus}
-          disabled={entries.length === 0 || open.loading}
-          onClick={() => void copy(entries)}>Copy all rows{entries.length > 0 && ` (${entries.length})`}</button>
+          disabled={entries.length === 0 || open.loading || running}
+          title={running ? "Not finished: wait for the measuring to end, or stop it" : "Copy every row in this list, by mito ID"}
+          onClick={() => void copy("table")}>Copy All Mito{entries.length > 0 && ` (${entries.length})`}</button>
         <label className="row" onMouseDown={keepFocus}>
           <input type="checkbox" checked={includeHeaders}
             onChange={(event) => setIncludeHeaders(event.target.checked)} />
@@ -106,7 +127,16 @@ export default function LabelDetailsPanel({ open, entries, unsaved, onShow, onRe
         </div>
       )}
 
+      {run && <RunStatus run={run} onStop={onStop} onMeasureMany={onMeasureMany} />}
+
       <div className="label-details-body" key={open.id}>
+        {run && run.failed.length > 0 && (
+          <div role="alert" className="label-details-warning">
+            {failuresByReason(run).map(([message, ids]) => (
+              <p key={message}>Not measured: mito {ids.join(", ")}. {message}</p>
+            ))}
+          </div>
+        )}
         {open.loading && <p role="status">{entry ? "Checking for changes…" : "Measuring…"}</p>}
         {open.error && (
           <div role="alert" className="label-details-warning">
@@ -123,7 +153,7 @@ export default function LabelDetailsPanel({ open, entries, unsaved, onShow, onRe
         )}
         {entry && <Measurement entry={entry} unsaved={unsaved} busy={open.loading}
           onRefresh={() => onShow(entry.id)} />}
-        {open.id == null && <p className="muted">Pick a mitochondrion below, or choose Details on another label.</p>}
+        {open.id == null && !running && <p className="muted">Pick a mitochondrion below, or choose Details on another label.</p>}
 
         {entries.length > 0 && (
           <>
@@ -154,6 +184,53 @@ export default function LabelDetailsPanel({ open, entries, unsaved, onShow, onRe
         )}
       </div>
     </section>
+  );
+}
+
+function failuresByReason(run: LabelDetailsRun): [string, number[]][] {
+  const reasons = new Map<string, number[]>();
+  for (const { id, message } of run.failed) reasons.set(message, [...(reasons.get(message) ?? []), id]);
+  return [...reasons];
+}
+
+/** Progress and Stop, then how the run ended. Outside the scrolling body. */
+function RunStatus({ run, onStop, onMeasureMany }: {
+  run: LabelDetailsRun; onStop?: () => void; onMeasureMany?: (ids: number[]) => void;
+}) {
+  const { status, total, done, skipped, failed, waiting } = run;
+  const already = skipped > 0 ? ` ${skipped} already up to date.` : "";
+  if (status === "too_many") {
+    return (
+      <p role="alert" className="label-details-run label-details-warning">
+        {total} to measure is too many: at most {MAX_RUN} at a time. Select fewer, or ask a manager to run the
+        full measurement on the Measurements page and export a CSV.
+      </p>
+    );
+  }
+  if (status === "running") {
+    return (
+      <div className="label-details-run">
+        <progress max={total} value={done} aria-label="Measuring progress" />
+        <span>{done} of {total}{waiting && " · server busy, waiting"}</span>
+        <button type="button" className="secondary" onMouseDown={keepFocus} onClick={onStop}>Stop</button>
+      </div>
+    );
+  }
+  const measured = done - failed.length;
+  return (
+    <div className="label-details-run">
+      <span role="status">
+        {status === "stopped" ? `Stopped. ${measured} of ${total} measured.`
+          : total === 0 ? "Nothing to measure."
+            : `Done. ${measured} of ${total} measured.`}
+        {already}
+        {failed.length > 0 && ` ${failed.length} failed.`}
+      </span>
+      {failed.length > 0 && (
+        <button type="button" className="secondary" onMouseDown={keepFocus}
+          onClick={() => onMeasureMany?.(failed.map(({ id }) => id))}>Try again</button>
+      )}
+    </div>
   );
 }
 

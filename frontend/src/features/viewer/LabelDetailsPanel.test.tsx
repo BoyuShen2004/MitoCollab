@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { labelMeasurement, NOT_MEASURED } from "../../test/labelMeasurement";
-import type { LabelDetailsEntry, OpenLabelDetails } from "./labelDetails";
+import type { LabelDetailsEntry, LabelDetailsRun, OpenLabelDetails } from "./labelDetails";
 import LabelDetailsPanel from "./LabelDetailsPanel";
 
 const entry = (id: number, row = {}, outdated = false): LabelDetailsEntry => ({
@@ -39,7 +39,7 @@ describe("LabelDetailsPanel", () => {
 
   it("copies one row or all, with or without headers", async () => {
     mount([entry(5), entry(6)]);
-    fireEvent.click(screen.getByRole("button", { name: "Copy this row" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy This Mito" }));
     expect(await screen.findByText("Copied 1 row")).toBeTruthy();
     expect(writeText.mock.calls[0][0].split("\n").map((l: string) => l.split("\t")[1])).toEqual(["Mito ID", "5"]);
 
@@ -47,7 +47,7 @@ describe("LabelDetailsPanel", () => {
     expect(headers.checked).toBe(true);
     fireEvent.click(headers);
     expect(screen.queryByText("Copied 1 row")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Copy all rows/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Copy All Mito/ }));
     expect(await screen.findByText("Copied 2 rows")).toBeTruthy();
     expect(writeText.mock.calls[1][0].split("\n").map((l: string) => l.split("\t")[1])).toEqual(["5", "6"]);
   });
@@ -56,7 +56,7 @@ describe("LabelDetailsPanel", () => {
     "selects the text for manual copying when the clipboard %s", async (_name, clipboard) => {
       Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
       mount([entry(5)]);
-      fireEvent.click(screen.getByRole("button", { name: "Copy this row" }));
+      fireEvent.click(screen.getByRole("button", { name: "Copy This Mito" }));
       const text = await screen.findByRole("textbox", { name: "Text to copy" }) as HTMLTextAreaElement;
       expect(screen.queryByText(/^Copied/)).toBeNull();
       expect(text.value.split("\n")).toHaveLength(2);
@@ -75,13 +75,13 @@ describe("LabelDetailsPanel", () => {
         .toEqual(controls.map(() => [true, null]));
     };
     const button = (name: string | RegExp) => screen.getByRole("button", { name }) as HTMLButtonElement;
-    const controls = () => [button("Copy this row"), button(/^Copy all rows/),
+    const controls = () => [button("Copy This Mito"), button(/^Copy All Mito/),
       screen.getByRole("checkbox", { name: "Include headers" }), container.querySelector<HTMLElement>(".label-details-copied")!];
     inBar(...controls());
     // The values do scroll, so the check above means something.
     expect(screen.getByText("Voxel count").closest(".label-details-body")).toBeTruthy();
 
-    fireEvent.click(button("Copy this row"));
+    fireEvent.click(button("Copy This Mito"));
     const manual = (await screen.findByRole("textbox", { name: "Text to copy" })).closest(".label-details-manual")!;
     expect(manual.previousElementSibling?.className).toContain("label-details-actions");
     expect(manual.closest(".label-details-body")).toBeNull();
@@ -89,15 +89,74 @@ describe("LabelDetailsPanel", () => {
     for (const open of [opened(7, { loading: true }), opened(null)]) {
       rerender(<LabelDetailsPanel open={open} entries={[]} unsaved={false} {...handlers} />);
       inBar(...controls());
-      expect([button("Copy this row").disabled, button("Copy all rows").disabled]).toEqual([true, true]);
+      expect([button("Copy This Mito").disabled, button("Copy All Mito").disabled]).toEqual([true, true]);
     }
+  });
+
+  describe("measuring several", () => {
+    const run = (rest: Partial<LabelDetailsRun>): LabelDetailsRun =>
+      ({ status: "running", total: 40, done: 12, skipped: 0, failed: [], waiting: false, ...rest });
+    const mountRun = (state: LabelDetailsRun, entries = [entry(5), entry(6)]) => {
+      const onStop = vi.fn();
+      const onMeasureMany = vi.fn();
+      const panel = (current: LabelDetailsRun | null, rows: LabelDetailsEntry[]) => (
+        <LabelDetailsPanel open={opened(5)} entries={rows} unsaved={false} {...handlers}
+          run={current} onStop={onStop} onMeasureMany={onMeasureMany} />);
+      const view = render(panel(state, entries));
+      return { ...view, onStop, onMeasureMany, update: (current: LabelDetailsRun | null, rows = entries) =>
+        view.rerender(panel(current, rows)) };
+    };
+
+    it("shows progress and Stop outside the scrolling body, and holds the table back", () => {
+      const { onStop, update } = mountRun(run({}));
+      const progress = screen.getByText("12 of 40");
+      const stop = screen.getByRole("button", { name: "Stop" });
+      for (const element of [progress, stop]) expect(element.closest(".label-details-body")).toBeNull();
+      const table = screen.getByRole("button", { name: /^Copy All Mito/ }) as HTMLButtonElement;
+      expect(table.disabled).toBe(true);
+      expect(table.title).toMatch(/Not finished/);
+      expect((screen.getByRole("button", { name: "Copy This Mito" }) as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(stop);
+      expect(onStop).toHaveBeenCalledOnce();
+
+      update(run({ waiting: true }));
+      expect(screen.getByText(/server busy, waiting/)).toBeTruthy();
+      update(run({ status: "stopped" }));
+      expect(screen.getByText("Stopped. 12 of 40 measured.")).toBeTruthy();
+      expect(table.disabled).toBe(false);
+    });
+
+    it("lists the failed IDs by reason and tries only those again", () => {
+      const { onMeasureMany } = mountRun(run({ status: "finished", total: 5, done: 5, skipped: 2, failed: [
+        { id: 7, message: "Gone." }, { id: 9, message: "Broken." }, { id: 12, message: "Gone." }] }));
+      expect(screen.getByText("Done. 2 of 5 measured. 2 already up to date. 3 failed.")).toBeTruthy();
+      expect(screen.getByRole("alert").textContent).toBe("Not measured: mito 7, 12. Gone.Not measured: mito 9. Broken.");
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      expect(onMeasureMany).toHaveBeenCalledWith([7, 9, 12]);
+    });
+
+    it("explains a refused run and names the Measurements page", () => {
+      mountRun(run({ status: "too_many", total: 201, done: 0 }));
+      expect(screen.getByRole("alert").textContent).toMatch(/201 to measure is too many: at most 200.*manager.*Measurements page.*CSV/);
+    });
+
+    it("keeps the text to copy while other rows arrive, and drops it when its row changes", async () => {
+      writeText.mockRejectedValue(new Error("denied"));
+      const { update } = mountRun(run({}));
+      fireEvent.click(screen.getByRole("button", { name: "Copy This Mito" }));
+      await screen.findByRole("textbox", { name: "Text to copy" });
+      update(run({ done: 13 }), [entry(5), entry(6), entry(7)]);
+      expect(screen.getByRole("textbox", { name: "Text to copy" })).toBeTruthy();
+      update(run({ done: 13 }), [entry(5, {}, true), entry(6), entry(7)]);
+      expect(screen.queryByRole("textbox", { name: "Text to copy" })).toBeNull();
+    });
   });
 
   it("does not say Copied before the write finishes", async () => {
     let finish!: () => void;
     writeText.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
     mount([entry(5)]);
-    fireEvent.click(screen.getByRole("button", { name: "Copy this row" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy This Mito" }));
     await act(async () => {});
     expect(screen.queryByText("Copied 1 row")).toBeNull();
     await act(async () => finish());
@@ -137,7 +196,7 @@ describe("LabelDetailsPanel", () => {
       expect(handlers.onRemove).toHaveBeenCalledWith(6);
       fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
       expect(handlers.onClear).toHaveBeenCalledTimes(1);
-      const copy = screen.getByRole("button", { name: "Copy this row" });
+      const copy = screen.getByRole("button", { name: "Copy This Mito" });
       fireEvent.keyDown(copy, { key: "b" });
       expect(handlers.onClose).not.toHaveBeenCalled();
       fireEvent.keyDown(copy, { key: "Escape" });
