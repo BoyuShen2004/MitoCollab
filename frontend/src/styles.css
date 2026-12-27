@@ -2298,9 +2298,12 @@ button.dev-reset-btn:hover:not(:disabled) {
 }
 .labels-panel-split > * { min-width: 0; }
 .labels-panel-split[data-wide="true"] { flex-direction: row; }
+.labels-panel-split[data-wide="true"] > .label-details { flex: 1.2; height: auto; min-height: 0; }
 .label-details {
-  flex: 1.2;
-  min-height: 0;
+  /* Never shorter than its header, copy bar and a few lines of the body. */
+  flex: 1.2 0 auto;
+  height: 0;
+  min-height: min-content;
   margin: 0;
   padding: 0.35rem 0.48rem;
   display: flex;
@@ -2311,7 +2314,15 @@ button.dev-reset-btn:hover:not(:disabled) {
 .label-details p { margin: 0.2rem 0; }
 .label-details button { padding: 1px 6px; font-size: 0.75rem; line-height: 1.4; }
 .label-details-head { flex: 0 0 auto; }
-.label-details-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.label-details-body {
+  flex: 1;
+  min-height: 3rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* Its length must not count towards the panel's minimum height. */
+  contain: size;
+}
+.label-details-manual + .label-details-body { min-height: 0; }
 .label-details-values { margin: 0.2rem 0; }
 .label-details-values > div {
   display: flex;
@@ -2323,7 +2334,21 @@ button.dev-reset-btn:hover:not(:disabled) {
 .label-details-values dd { margin: 0; font-variant-numeric: tabular-nums; }
 .label-details-stale dd { color: var(--muted); text-decoration: line-through; }
 .label-details-note, .label-details-warning { color: var(--warn); }
-.label-details-actions { flex-wrap: wrap; gap: 0.3rem; margin: 0.35rem 0; }
+.label-details-actions, .label-details-manual { flex: 0 0 auto; }
+.label-details-actions {
+  flex-wrap: wrap;
+  gap: 0.2rem 0.3rem;
+  padding: 0.2rem 0;
+  border-bottom: 1px solid var(--border);
+}
+.label-details.card :is(.label-details-head, .label-details-actions) button {
+  min-height: 24px; /* over the editor's 32px: the bar must leave room for the values */
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+.label-details button.label-details-copy { font-weight: 600; }
+.label-details-manual p { line-height: 1.25; }
+.label-details-manual textarea { display: block; padding: 2px 4px; }
 .label-details-actions label { gap: 0.25rem; }
 .label-details-copied { color: var(--ok); }
 .label-details textarea { width: 100%; font-family: var(--font-mono); font-size: 0.7rem; }

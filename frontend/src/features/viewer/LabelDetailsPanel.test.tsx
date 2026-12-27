@@ -64,6 +64,35 @@ describe("LabelDetailsPanel", () => {
       expect([text.selectionStart, text.selectionEnd]).toEqual([0, text.value.length]);
     });
 
+  it("keeps the copy controls outside the scrolling body in every state", async () => {
+    writeText.mockRejectedValue(new Error("denied"));
+    const { container, rerender } = mount([entry(5, { touches_edge: true, fragmented: true }, true), entry(6)]);
+    const inBar = (...controls: HTMLElement[]) => {
+      const [head, bar] = container.querySelector(".label-details")!.children;
+      expect(head.className).toContain("label-details-head");
+      expect(bar.className).toContain("label-details-actions");
+      expect(controls.map((control) => [bar.contains(control), control.closest(".label-details-body")]))
+        .toEqual(controls.map(() => [true, null]));
+    };
+    const button = (name: string | RegExp) => screen.getByRole("button", { name }) as HTMLButtonElement;
+    const controls = () => [button("Copy this row"), button(/^Copy all rows/),
+      screen.getByRole("checkbox", { name: "Include headers" }), container.querySelector<HTMLElement>(".label-details-copied")!];
+    inBar(...controls());
+    // The values do scroll, so the check above means something.
+    expect(screen.getByText("Voxel count").closest(".label-details-body")).toBeTruthy();
+
+    fireEvent.click(button("Copy this row"));
+    const manual = (await screen.findByRole("textbox", { name: "Text to copy" })).closest(".label-details-manual")!;
+    expect(manual.previousElementSibling?.className).toContain("label-details-actions");
+    expect(manual.closest(".label-details-body")).toBeNull();
+
+    for (const open of [opened(7, { loading: true }), opened(null)]) {
+      rerender(<LabelDetailsPanel open={open} entries={[]} unsaved={false} {...handlers} />);
+      inBar(...controls());
+      expect([button("Copy this row").disabled, button("Copy all rows").disabled]).toEqual([true, true]);
+    }
+  });
+
   it("does not say Copied before the write finishes", async () => {
     let finish!: () => void;
     writeText.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));

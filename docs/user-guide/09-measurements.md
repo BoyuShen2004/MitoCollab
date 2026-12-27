@@ -139,6 +139,7 @@ Remove a row with **✕** or empty the list with **Clear all**. The list is kept
 while you move between View and Annotate, and is lost when you reload or close
 the browser page.
 
+The copy buttons stay at the top of the panel while the values scroll.
 **Copy this row** and **Copy all rows** copy tab-separated text for Excel or
 Google Sheets: click a cell and paste. **Include headers** adds a first row with
 names and units. Columns are volume name, mito ID, volume (um3), length (um),
@@ -151,7 +152,7 @@ points, voxel count, touches edge, and a note with the remarks above.
 - A volume name starting with `=`, `+`, `-` or `@` gets a leading apostrophe so
   that it is not run as a formula. Excel may show the apostrophe.
 - **Copied** appears only when the browser confirms it. If copying is blocked,
-  the text is shown selected: press Ctrl+C (⌘C on a Mac).
+  the text is shown selected under the buttons: press Ctrl+C (⌘C on a Mac).
 
 ## Recover from failures or outdated results
 

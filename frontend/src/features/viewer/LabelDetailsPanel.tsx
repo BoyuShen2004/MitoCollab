@@ -84,6 +84,28 @@ export default function LabelDetailsPanel({ open, entries, unsaved, onShow, onRe
           onMouseDown={keepFocus} onClick={onClose}>✕</button>
       </div>
 
+      {/* Outside the scrolling body: copying must never need a scroll. */}
+      <div className="row label-details-actions">
+        <button type="button" className="label-details-copy" onMouseDown={keepFocus} disabled={!entry || open.loading}
+          onClick={() => entry && void copy([entry])}>Copy this row</button>
+        <button type="button" className="secondary" onMouseDown={keepFocus}
+          disabled={entries.length === 0 || open.loading}
+          onClick={() => void copy(entries)}>Copy all rows{entries.length > 0 && ` (${entries.length})`}</button>
+        <label className="row" onMouseDown={keepFocus}>
+          <input type="checkbox" checked={includeHeaders}
+            onChange={(event) => setIncludeHeaders(event.target.checked)} />
+          Include headers
+        </label>
+        <span role="status" className="label-details-copied">{copied}</span>
+      </div>
+      {manualText != null && (
+        <div className="label-details-manual">
+          <p role="alert">The browser blocked copying. Press Ctrl+C (⌘C on a Mac).</p>
+          <textarea ref={manualRef} readOnly rows={1} wrap="off" aria-label="Text to copy" value={manualText}
+            onFocus={(event) => event.target.select()} />
+        </div>
+      )}
+
       <div className="label-details-body" key={open.id}>
         {open.loading && <p role="status">{entry ? "Checking for changes…" : "Measuring…"}</p>}
         {open.error && (
@@ -102,27 +124,6 @@ export default function LabelDetailsPanel({ open, entries, unsaved, onShow, onRe
         {entry && <Measurement entry={entry} unsaved={unsaved} busy={open.loading}
           onRefresh={() => onShow(entry.id)} />}
         {open.id == null && <p className="muted">Pick a mitochondrion below, or choose Details on another label.</p>}
-
-        <div className="row label-details-actions">
-          <button type="button" onMouseDown={keepFocus} disabled={!entry || open.loading}
-            onClick={() => entry && void copy([entry])}>Copy this row</button>
-          <button type="button" className="secondary" onMouseDown={keepFocus}
-            disabled={entries.length === 0 || open.loading}
-            onClick={() => void copy(entries)}>Copy all rows{entries.length > 0 && ` (${entries.length})`}</button>
-          <label className="row" onMouseDown={keepFocus}>
-            <input type="checkbox" checked={includeHeaders}
-              onChange={(event) => setIncludeHeaders(event.target.checked)} />
-            Include headers
-          </label>
-          <span role="status" className="label-details-copied">{copied}</span>
-        </div>
-        {manualText != null && (
-          <div>
-            <p role="alert">The browser blocked copying. The text is selected: press Ctrl+C (⌘C on a Mac).</p>
-            <textarea ref={manualRef} readOnly rows={4} wrap="off" aria-label="Text to copy" value={manualText}
-              onFocus={(event) => event.target.select()} />
-          </div>
-        )}
 
         {entries.length > 0 && (
           <>
